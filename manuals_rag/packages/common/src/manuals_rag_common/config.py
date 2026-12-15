@@ -23,6 +23,18 @@ class Settings:
     redis_url: str = os.getenv("REDIS_URL", "redis://redis:6379/0")
     qdrant_url: str = os.getenv("QDRANT_URL", "http://qdrant:6333")
     indexed_bm25_enabled: bool = _as_bool(os.getenv("INDEXED_BM25_ENABLED"), False)
+    retrieval_branch_max_workers: int = max(
+        1,
+        int(os.getenv("RETRIEVAL_BRANCH_MAX_WORKERS", "4")),
+    )
+    retrieval_qdrant_max_concurrency: int = max(
+        1,
+        int(os.getenv("RETRIEVAL_QDRANT_MAX_CONCURRENCY", "2")),
+    )
+    visual_retrieval_enabled: bool = _as_bool(os.getenv("VISUAL_RETRIEVAL_ENABLED"), False)
+    visual_retrieval_model: str = os.getenv("VISUAL_RETRIEVAL_MODEL", "vidore/colSmol-256M")
+    visual_retrieval_prefetch_limit: int = int(os.getenv("VISUAL_RETRIEVAL_PREFETCH_LIMIT", "40"))
+    visual_retrieval_result_limit: int = int(os.getenv("VISUAL_RETRIEVAL_RESULT_LIMIT", "5"))
     minio_endpoint: str = os.getenv("MINIO_ENDPOINT", "minio:9000")
     minio_public_endpoint: str = os.getenv("MINIO_PUBLIC_ENDPOINT", os.getenv("MINIO_ENDPOINT", "minio:9000"))
     minio_access_key: str = os.getenv("MINIO_ACCESS_KEY", "minioadmin")
@@ -43,6 +55,10 @@ class Settings:
         os.getenv("OLLAMA_METADATA_TIMEOUT_SECONDS", "300")
     )
     ollama_metadata_num_batch: int = int(os.getenv("OLLAMA_METADATA_NUM_BATCH", "64"))
+    metadata_segment_chars: int = max(
+        500,
+        int(os.getenv("METADATA_SEGMENT_CHARS", "12000")),
+    )
     ollama_fast_model: str = os.getenv("OLLAMA_FAST_MODEL", "qwen3.5:4b")
     ollama_retrieval_verifier_model: str = os.getenv(
         "OLLAMA_RETRIEVAL_VERIFIER_MODEL",
@@ -54,6 +70,15 @@ class Settings:
     ollama_answer_model: str = os.getenv("OLLAMA_ANSWER_MODEL", "qwen3.5:9b")
     ollama_answer_num_predict: int = int(os.getenv("OLLAMA_ANSWER_NUM_PREDICT", "1024"))
     agentic_retrieval_enabled: bool = _as_bool(os.getenv("AGENTIC_RETRIEVAL_ENABLED"), False)
+    agent_evidence_gate_enabled: bool = _as_bool(os.getenv("AGENT_EVIDENCE_GATE_ENABLED"), False)
+    agentic_hop_max_concurrency: int = max(
+        1,
+        int(os.getenv("AGENTIC_HOP_MAX_CONCURRENCY", "2")),
+    )
+    agentic_verifier_max_concurrency: int = max(
+        1,
+        int(os.getenv("AGENTIC_VERIFIER_MAX_CONCURRENCY", "2")),
+    )
     agentic_retrieval_max_seconds: float = float(os.getenv("AGENTIC_RETRIEVAL_MAX_SECONDS", "180"))
     agentic_retrieval_planner_timeout_seconds: float = float(
         os.getenv("AGENTIC_RETRIEVAL_PLANNER_TIMEOUT_SECONDS", "45")

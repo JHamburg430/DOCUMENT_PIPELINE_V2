@@ -8,6 +8,7 @@ import pytest
 from manuals_rag_answering.generator import (
     _comparison_answer_covers_retrieved_model_sides,
     _concise_configuration_location_answer,
+    _concise_exact_control_answer,
     _concise_general_fallback_answer,
     _concise_structured_table_answer,
     _concise_structured_fact_answer,
@@ -72,6 +73,688 @@ def test_concise_answer_keeps_bullets_required_by_following_precautions_referenc
     assert "high-voltage equipment" in answer
     assert "power lines" in answer
     assert "magnetic fields" in answer
+
+
+def test_generate_answer_preserves_compound_laser_wavelength_and_output():
+    result = SearchResult(
+        chunk_id="laser-label",
+        score=0.9,
+        title="LJ-X8000 Manual.pdf",
+        document_version_id="v1",
+        source_document_id="laser-doc",
+        pages=[2],
+        section_path=["Laser safety"],
+        content=(
+            "LJ-X8000 Series LASER RADIATION CLASS 2M. "
+            "Wavelength: 405nm. Output: 10mW."
+        ),
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What wavelength and output power are specified for the LJ-X8000 Series laser radiation?",
+        [result],
+    )
+
+    assert answer.answer == "The laser wavelength is 405 nm and the output power is 10 mW."
+    assert [citation["chunk_id"] for citation in answer.citations] == ["laser-label"]
+    assert trace["final_answer"]["answer_source"] == "deterministic_compound_laser_measurement"
+
+
+def test_generate_answer_uses_exact_numerical_focus_and_brightness_relationship():
+    result = SearchResult(
+        chunk_id="line-scan-numerical-adjustment",
+        score=0.9,
+        title="XG-X VisionEditor Reference Manual.pdf",
+        document_version_id="v1",
+        source_document_id="line-scan-doc",
+        pages=[4],
+        section_path=["Line scan camera adjustment"],
+        content=(
+            "The focus and brightness are also represented numerically, allowing for "
+            "value-based adjustment. Set the X/Y ratio."
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "How can I adjust the focus and brightness of the line scan camera using numerical values?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "The focus and brightness are represented numerically, allowing for value-based "
+        "adjustment."
+    )
+    assert [citation["chunk_id"] for citation in answer.citations] == [
+        "line-scan-numerical-adjustment"
+    ]
+    assert trace["final_answer"]["answer_source"] == "deterministic_exact_control_answer"
+
+
+def test_exact_control_rejects_incomplete_focus_and_brightness_evidence():
+    result = SearchResult(
+        chunk_id="line-scan-generic-adjustment",
+        score=0.9,
+        title="XG-X VisionEditor Reference Manual.pdf",
+        document_version_id="v1",
+        source_document_id="line-scan-doc",
+        pages=[4],
+        section_path=["Line scan camera adjustment"],
+        content="Set the focus and brightness of the line scan camera using the dedicated jig.",
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "How can I adjust the focus and brightness of the line scan camera using numerical values?",
+        [result],
+    )
+
+    assert answer == ""
+    assert evidence == []
+
+
+def test_exact_control_extracts_detected_plc_diagnostics_action():
+    exact = SearchResult(
+        chunk_id="detected-plc-diagnostics",
+        score=0.9,
+        title="SR PROFINET Connection Manual",
+        document_version_id="v1",
+        source_document_id="sr-profinet-doc",
+        pages=[2],
+        section_path=["CONFIGURING SIEMENS PLC SETTINGS"],
+        content=(
+            "Open the 'Online access' branch in the 'Project tree,' and then click the "
+            "network card. When the scan completes successfully, the devices on the network "
+            "are displayed. Open the detected PLC, and then double: click "
+            "'Online & diagnostics.'"
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+    preceding_only = SearchResult(
+        chunk_id="online-access-only",
+        score=0.8,
+        title="SR PROFINET Connection Manual",
+        document_version_id="v1",
+        source_document_id="sr-profinet-doc",
+        pages=[2],
+        section_path=["CONFIGURING SIEMENS PLC SETTINGS"],
+        content="Open the 'Online access' branch and click the PC network card.",
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "How do I access the diagnostics view for a detected PLC in the project tree?",
+        [preceding_only, exact],
+    )
+
+    assert answer == "Open the detected PLC, and then double-click 'Online & diagnostics.'"
+    assert [item.chunk_id for item in evidence] == ["detected-plc-diagnostics"]
+
+
+def test_exact_control_extracts_sz_v32n_protocol_selection_requirement():
+    result = SearchResult(
+        chunk_id="sz-v32n-protocol",
+        score=0.9,
+        title="SZ-V Manual",
+        document_version_id="v1",
+        source_document_id="sz-v-doc",
+        pages=[21],
+        section_path=["HUB"],
+        content=(
+            "Communication functions that can be used simultaneously. When using the "
+            "SZ: V32N(X), it is necessary to select one of the following communication "
+            "protocols. The relation is shown in the following table."
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "Which communication protocols must be selected when using the SZ: V32N(X)?",
+        [result],
+    )
+
+    assert answer == (
+        "When using the SZ: V32N(X), it is necessary to select one of the following "
+        "communication protocols."
+    )
+    assert [item.chunk_id for item in evidence] == ["sz-v32n-protocol"]
+
+
+def test_exact_control_extracts_mu_n_section_lr_t_maximum_distance():
+    result = SearchResult(
+        chunk_id="mu-n-lr-t-distance",
+        score=0.9,
+        title="Sensors for Laser Sensor",
+        document_version_id="v1",
+        source_document_id="laser-doc",
+        pages=[11],
+        section_path=["MU-N SERIES"],
+        content=(
+            "MU-N SERIES Multi-Sensor Controller. Compatible Series LR-T/LR-W/FD-Q. "
+            "TOF LASER SENSORS LR: T Series. Detecting Distance [ 0.06 to 5 m "
+            "0.20' to 16.40' ] Max. 5 m 16.40' detecting distance."
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "In the MU-N SERIES section, what maximum detecting distance is listed for "
+        "the connected LR-T laser sensor?",
+        [result],
+    )
+
+    assert answer == (
+        "The connected LR-T laser sensor has a maximum detecting distance "
+        "of 5 m (16.40 ft)."
+    )
+    assert [item.chunk_id for item in evidence] == ["mu-n-lr-t-distance"]
+
+
+def test_exact_control_extracts_ca_en100u_pc_configuration_branch():
+    result = SearchResult(
+        chunk_id="ca-en100u-pc",
+        score=0.9,
+        title="CA-EN100U Instruction Manual",
+        document_version_id="v1",
+        source_document_id="ca-en100u-doc",
+        pages=[3],
+        section_path=["CA-EN100U Settings"],
+        content=(
+            "You can also configure the CA: EN100U settings from a device other than "
+            "a image processing system controller (a PC for example)."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_model": "CA-EN100U"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "Can I configure CA-EN100U settings using a PC instead of the image processing "
+        "system controller?",
+        [result],
+    )
+
+    assert answer == (
+        "Yes. You can configure the CA: EN100U settings from a device other than the "
+        "image processing system controller (a PC, for example)."
+    )
+    assert [item.chunk_id for item in evidence] == ["ca-en100u-pc"]
+
+
+def test_exact_control_extracts_ca_en100u_emc_standard_and_class():
+    result = SearchResult(
+        chunk_id="ca-en100u-emc",
+        score=0.9,
+        title="CA-EN100U Instruction Manual",
+        document_version_id="v1",
+        source_document_id="ca-en100u-doc",
+        pages=[1],
+        section_path=["NOTICE"],
+        content="Applicable standard (BS)EN61326: 1, Class A",
+        metadata={"chunk_type": "spec_record", "product_model": "CA-EN100U"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "What applicable standard/class designation is listed for the CA-EN100U encoder unit?",
+        [result],
+    )
+
+    assert answer == "The applicable standard is (BS)EN61326-1, Class A."
+    assert [item.chunk_id for item in evidence] == ["ca-en100u-emc"]
+
+
+def test_exact_control_extracts_only_ca_en100u_hazardous_location_rule():
+    result = SearchResult(
+        chunk_id="ca-en100u-hazard",
+        score=0.9,
+        title="CA-EN100U Instruction Manual",
+        document_version_id="v1",
+        source_document_id="ca-en100u-doc",
+        pages=[1],
+        section_path=["DANGER"],
+        content=(
+            "Column headers: This product is not intended for use as explosion-proof product. "
+            "Do not use this product in a hazardous location and/or potentially explosive "
+            "atmosphere.; Row headers: CAUTION; Cell value: You must verify that this product "
+            "is operating correctly before use."
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "CA-EN100U"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "Can the CA-EN100U be used in a hazardous location or explosive atmosphere?",
+        [result],
+    )
+
+    assert answer == (
+        "No. Do not use this product in a hazardous location and/or potentially "
+        "explosive atmosphere."
+    )
+    assert [item.chunk_id for item in evidence] == ["ca-en100u-hazard"]
+
+
+def test_exact_control_extracts_zoomtrax_before_label_scenario():
+    result = SearchResult(
+        chunk_id="zoomtrax-before",
+        score=0.9,
+        title="AS_142767 Vision-Guided Robotic Guide",
+        document_version_id="v1",
+        source_document_id="as-142767",
+        pages=[2],
+        section_path=["NEW"],
+        content=(
+            "Before ZoomTrax for inspections of multiple product types, set ups, "
+            "and fields of view"
+        ),
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "What inspection scenario is labeled 'Before ZoomTrax' in the AS_142767 "
+        "vision-guided robotic guide?",
+        [result],
+    )
+
+    assert answer == (
+        "The 'Before ZoomTrax' scenario is inspections of multiple product types, "
+        "set ups, and fields of view."
+    )
+    assert [item.chunk_id for item in evidence] == ["zoomtrax-before"]
+
+
+def test_exact_control_extracts_complete_lj_x8000_head_extension_model_list():
+    result = SearchResult(
+        chunk_id="lj-x8000-cables",
+        score=0.9,
+        title="LJ-X8000 User's Manual",
+        document_version_id="v1",
+        source_document_id="lj-x8000-doc",
+        pages=[664],
+        section_path=["Accessories"],
+        content=(
+            "Head extension cable CB-B5E 5 m CB-B10E 10 m "
+            "CB-B20E 20 m"
+        ),
+        metadata={"chunk_type": "section_window", "product_models": ["LJ-X8000"]},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "Which head connection extension cable models are listed for the LJ-X8000 Series?",
+        [result],
+    )
+
+    assert answer == (
+        "The listed head connection extension cable models are CB-B5E, CB-B10E, "
+        "and CB-B20E."
+    )
+    assert [item.chunk_id for item in evidence] == ["lj-x8000-cables"]
+
+
+def test_exact_control_extracts_sensor_controller_connector_from_models_label():
+    result = SearchResult(
+        chunk_id="lr-t-m12",
+        score=0.9,
+        title="LR-T Manual",
+        document_version_id="v1",
+        source_document_id="lr-t-doc",
+        pages=[15],
+        section_path=["24 VDC"],
+        content="Sensor-to-controller cable (4-pin M12 connector type models)",
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, evidence = _concise_exact_control_answer(
+        "What connector type is used for the LR-T sensor-to-controller cable?",
+        [result],
+    )
+
+    assert answer == "The sensor-to-controller cable uses a 4-pin M12 connector."
+    assert [item.chunk_id for item in evidence] == ["lr-t-m12"]
+
+
+def test_generate_answer_extracts_requested_off_status_state():
+    result = SearchResult(
+        chunk_id="status-row",
+        score=0.9,
+        title="IV Manual.pdf",
+        document_version_id="v1",
+        source_document_id="iv-doc",
+        pages=[4],
+        section_path=["STATUS"],
+        content=(
+            "IV-500C 4 STATUS indicates connection status. "
+            "y Green (ON): Normally connected with monitor or PC. "
+            "y Green (Blink): IP address has been retrieved but the sensor is not correctly connected. "
+            "y (OFF): IP address is not assigned. Sensor is not correctly connected with monitor or PC. "
+            "y Orange (Blink): Indicates focusing status."
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What does the OFF status indicate for the IV-500C sensor connection?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "OFF indicates: IP address is not assigned. "
+        "Sensor is not correctly connected with monitor or PC."
+    )
+    assert [citation["chunk_id"] for citation in answer.citations] == ["status-row"]
+    assert trace["final_answer"]["answer_source"] == "deterministic_status_state"
+
+
+def test_generate_answer_preserves_compound_electrical_maximum_rating():
+    result = SearchResult(
+        chunk_id="output-rating",
+        score=0.9,
+        title="Sensor Manual.pdf",
+        document_version_id="v1",
+        source_document_id="sensor-doc",
+        pages=[5],
+        section_path=["Output circuit"],
+        content=(
+            "Open collector output. Maximum rating 26.4 V 50 mA, "
+            "remaining voltage 1.5 V or lower."
+        ),
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What are the maximum voltage and current ratings for the open collector output?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "The maximum voltage rating is 26.4 V and the maximum current rating is 50 mA."
+    )
+    assert [citation["chunk_id"] for citation in answer.citations] == ["output-rating"]
+    assert trace["final_answer"]["answer_source"] == "deterministic_compound_electrical_rating"
+
+
+def test_generate_answer_extracts_named_indicator_meaning():
+    result = SearchResult(
+        chunk_id="dtm-definition",
+        score=0.9,
+        title="Monitor Manual.pdf",
+        document_version_id="v1",
+        source_document_id="monitor-doc",
+        pages=[7],
+        section_path=["Indicators"],
+        content="DTM: This lights up when datum calibration is performed.",
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What does the DTM indicator mean?",
+        [result],
+    )
+
+    assert answer.answer == "The DTM indicator lights up when datum calibration is performed."
+    assert [citation["chunk_id"] for citation in answer.citations] == ["dtm-definition"]
+    assert trace["final_answer"]["answer_source"] == "deterministic_indicator_meaning"
+
+
+def test_concise_answer_preserves_complete_bounded_measurement_row():
+    result = SearchResult(
+        chunk_id="z-range",
+        score=0.9,
+        title="3D Vision",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[22],
+        section_path=["Specifications"],
+        content=(
+            'Far Side\nZ Range (via Reference Distance) | ±2 mm ±0.08" | '
+            '±6 mm ±0.24"'
+        ),
+        metadata={"chunk_type": "table_record"},
+    )
+
+    answer = _concise_general_fallback_answer(
+        "What is the Far Side Z Range tolerance via reference distance?",
+        result,
+    )
+
+    assert answer == result.content
+
+
+def test_generate_answer_binds_standard_installed_distance_to_requested_model(monkeypatch):
+    result = SearchResult(
+        chunk_id="iv-distance",
+        score=0.9,
+        title="IV Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[378],
+        section_path=["8-12"],
+        content=(
+            "Model | | IV-H500CA | IV-H500MA | IV-H150MA | IV-H2000MA\n"
+            "Type | | Standard range | | Short range | Long range\n"
+            "Installed distance | | 50 to 500mm | | 50 to 150mm | 300 to 2000mm\n"
+            "View | | Installed distance 50 mm: 25 x 18 mm"
+        ),
+        metadata={"chunk_type": "parent_section", "product_model": "IV-H500CA"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What standard installed distance range applies to the IV-H500CA model?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "For IV-H500CA, the standard installed distance range is 50 to 500mm."
+    )
+    assert trace["final_answer"]["answer_source"] == "deterministic_installed_distance"
+
+
+def test_generate_answer_extracts_iv4_megapixel_installation_distance(monkeypatch):
+    result = SearchResult(
+        chunk_id="iv4-distance",
+        score=0.9,
+        title="IV4 Catalog",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[4],
+        section_path=["AI OCR"],
+        content=(
+            'Megapixel resolution Megapixel resolution Installation distance: 50 mm (1.97") '
+            "to > 3 m (9.8') Smart camera"
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What is the recommended installation distance range for the IV4 megapixel smart camera?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "For the IV4 megapixel-resolution smart camera, the installation distance is "
+        "50 mm (1.97 in) to over 3 m (9.8 ft)."
+    )
+    assert trace["final_answer"]["answer_source"] == "deterministic_installed_distance"
+
+
+def test_generate_answer_extracts_extension_cables_from_requested_row(monkeypatch):
+    result = SearchResult(
+        chunk_id="camera-cables",
+        score=0.9,
+        title="CV-X Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[12],
+        section_path=["Cables"],
+        content=(
+            "Cable type | Camera cable length | Extension cable\n"
+            "For high-speed transmission cameras | CA-CF3 | "
+            "CA-CF5E (5 m) CA-CF10E (10 m)"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "CA-CF3"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What extension cable should be used with the CA-CF3 camera cable?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "Use CA-CF5E or CA-CF10E as the extension cable for CA-CF3."
+    )
+    assert trace["final_answer"]["answer_source"] == "deterministic_extension_cable"
+
+
+def test_generate_answer_binds_green_blink_indicator_state(monkeypatch):
+    result = SearchResult(
+        chunk_id="status",
+        score=0.9,
+        title="IV Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[4],
+        section_path=["STATUS"],
+        content=(
+            "Green (ON): Normally connected with monitor or PC.\n"
+            "Green (Blink): IP address has been retrieved but the sensor is not correctly "
+            "connected with monitor or PC.\n"
+            "Orange (Blink): Indicates the focusing status while adjusting focus."
+        ),
+        metadata={"chunk_type": "section_window", "product_model": "IV-500C"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What does a blinking green status light indicate for the IV-500C sensor?",
+        [result],
+    )
+
+    assert "IP address has been retrieved" in answer.answer
+    assert "focusing status" not in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_indicator_state"
+
+
+def test_generate_answer_ignores_dot_leader_inside_indicator_state(monkeypatch):
+    result = SearchResult(
+        chunk_id="status-dot-leader",
+        score=0.9,
+        title="IV Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[4],
+        section_path=["STATUS"],
+        content=(
+            "Green (ON): Normally connected with monitor or PC. "
+            "Green (Blink): .... IP address has been retrieved but the sensor is not correctly "
+            "connected with monitor or PC."
+        ),
+        metadata={"chunk_type": "section_window", "product_model": "IV-500C"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What does a blinking green status light indicate for the IV-500C sensor?",
+        [result],
+    )
+
+    assert "IP address has been retrieved" in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_indicator_state"
+
+
+def test_generate_answer_preserves_both_vs_field_extremes(monkeypatch):
+    result = SearchResult(
+        chunk_id="vs-capability",
+        score=0.9,
+        title="VS Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[12],
+        section_path=["MEGA"],
+        content=(
+            "Single model handles everything from wide to: narrow fields of view. "
+            "No more lens selection or changes. "
+            "A series of mechanical zoom lenses allows a single camera to be used across "
+            "a wide range of mounting distances and fields of view without changing lenses."
+        ),
+        metadata={"chunk_type": "section_window", "product_family": "VS Series"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Does the VS Series single model support both wide and narrow fields of view without changing lenses?",
+        [result],
+    )
+
+    assert "wide to narrow fields of view" in answer.answer
+    assert "No more lens selection or changes" in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_capability"
+
+
+def test_generate_answer_treats_disabled_controls_as_negative_capability(monkeypatch):
+    results = [
+        SearchResult(
+            chunk_id="broad",
+            score=0.95,
+            title="MU-N Manual",
+            document_version_id="v1",
+            source_document_id="d1",
+            pages=[1, 2, 3],
+            section_path=["NOTICE"],
+            content=(
+                "When using the MU-N Series as the main unit, verify that expansion products "
+                "can operate within its power-supply range."
+            ),
+            metadata={"chunk_type": "section_window"},
+        ),
+        SearchResult(
+            chunk_id="controls",
+            score=0.9,
+            title="MU-N Manual",
+            document_version_id="v1",
+            source_document_id="d1",
+            pages=[3],
+            section_path=["NOTICE"],
+            content=(
+                "When the MU-N Series and an LR-W70(C) are connected, the button operations "
+                "for the LR-W70(C) main unit are disabled."
+            ),
+            metadata={"chunk_type": "spec_record"},
+        ),
+    ]
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Are the button functions on the LR-W70(C) main unit available when linked to an MU-N Series?",
+        results,
+    )
+
+    assert answer.answer.startswith("No.")
+    assert "button operations" in answer.answer
+    assert "disabled" in answer.answer
+    assert [citation["chunk_id"] for citation in answer.citations] == ["controls"]
+    assert trace["final_answer"]["answer_source"] == "deterministic_capability"
 
 
 def test_validate_answer_removes_terminal_table_coordinates():
@@ -151,6 +834,31 @@ def test_structured_table_answer_binds_value_to_terminal_model_row_header():
     assert [result.chunk_id for result in support] == ["dzw10-power"]
 
 
+def test_structured_table_answer_separates_concatenated_metric_and_inch_values():
+    result = SearchResult(
+        chunk_id="lj-s015-reference-distance",
+        score=1.0,
+        title="Laser snapshot sensor specifications",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[33],
+        section_path=["Specifications"],
+        content=(
+            'Column headers: LJ-S015; Row headers: X: Reference distance; '
+            'Cell value: 15 mm0.59"; Row: 1; Column: 2'
+        ),
+        metadata={"chunk_type": "table_record"},
+    )
+
+    answer, support = _concise_structured_table_answer(
+        "What is the X-axis reference distance for the LJ-S015 sensor?",
+        [result],
+    )
+
+    assert answer == "X: Reference distance — LJ-S015: 15 mm (0.59 in)"
+    assert [item.chunk_id for item in support] == ["lj-s015-reference-distance"]
+
+
 def test_structured_table_answer_directly_answers_sold_separately_question():
     result = SearchResult(
         chunk_id="lr-tb2000-cable",
@@ -213,6 +921,61 @@ def test_structured_fact_answer_binds_connector_type_to_requested_model():
 
     assert answer == "The LR-TB2000 cable uses an M12 connector."
     assert [item.chunk_id for item in support] == ["lr-tb2000-cable"]
+
+
+def test_structured_fact_answer_returns_ultra_narrow_field_of_view_endpoints():
+    result = SearchResult(
+        chunk_id="iv4-fov",
+        score=1.0,
+        title="IV4 specifications",
+        document_version_id="version-1",
+        source_document_id="doc-1",
+        pages=[29],
+        section_path=["Specifications"],
+        content=(
+            "Type | Ultra-narrow field of view model | Long range, narrow field of view model\n"
+            'Field of view (reference value) | Installation distance of 23 mm0.91": '
+            '9.8 (H) × 7.3 (V)mmto Installation distance of 40 mm1.57": '
+            "15 (H) × 11.2 (V)mm | Installation distance of 400 mm15.75\": "
+            "58 (H) × 44 (V)mm"
+        ),
+        metadata={"chunk_type": "parent_section"},
+    )
+
+    answer, support = _concise_structured_fact_answer(
+        "What is the field of view for the ultra-narrow model at an installation distance "
+        "of 23 mm to 40 mm?",
+        [result],
+    )
+
+    assert answer == (
+        'For the ultra-narrow model, at an installation distance of 23 mm0.91", the field '
+        'of view is 9.8 (H) × 7.3 (V) mm; at an installation distance of 40 mm1.57", '
+        'the field of view is 15 (H) × 11.2 (V) mm.'
+    )
+    assert support == [result]
+
+
+def test_structured_fact_answer_preserves_pin_count_before_connector_type():
+    result = SearchResult(
+        chunk_id="sensor-controller-cable",
+        score=1.0,
+        title="Laser sensor manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[23],
+        section_path=["Cables"],
+        content="Sensor-to-controller cable (4-pin M12 connector type)",
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, support = _concise_structured_fact_answer(
+        "What connector type is used for the sensor-to-controller cable?",
+        [result],
+    )
+
+    assert answer == "The device cable uses a 4-pin M12 connector."
+    assert [item.chunk_id for item in support] == [result.chunk_id]
 
 
 def test_structured_fact_answer_extracts_initial_output_polarity():
@@ -873,6 +1636,39 @@ def test_signal_duration_answers_bind_range_and_default(query, expected_answer):
     assert trace["final_answer"]["answer_source"] == "deterministic_structured_fact"
 
 
+def test_one_shot_time_range_preserves_range_and_terminal_behavior():
+    result = SearchResult(
+        chunk_id="one-shot-window",
+        score=1.0,
+        title="LJ: X8000 Series 3D Mode Volume Simple Setup Manual",
+        document_version_id="v1",
+        source_document_id="doc-ljx",
+        pages=[15, 16, 17, 18],
+        section_path=["OR Terminal Output Mode"],
+        content=(
+            "One Shot Output: The OR terminal is ON only for the duration set in "
+            "'One Shot Time' and it is then OFF. (1 to 9999ms)"
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        (
+            "In the LJ: X8000 Series 3D Mode Volume Simple Setup Manual, what allowable "
+            "One Shot Time range controls how long the OR terminal remains ON when One Shot "
+            "Output mode is selected?"
+        ),
+        [result],
+    )
+
+    assert answer.answer == (
+        "One Shot Output: The OR terminal is ON only for the duration set in 'One Shot Time' "
+        "and it is then OFF. (1 to 9999ms)"
+    )
+    assert answer.citations[0]["chunk_id"] == "one-shot-window"
+    assert trace["final_answer"]["answer_source"] == "deterministic_structured_fact"
+
+
 @pytest.mark.parametrize(
     ("query", "expected_answer"),
     [
@@ -1515,6 +2311,79 @@ def test_troubleshooting_descriptive_anchor_matches_cause_when_display_is_symbol
     assert [item.chunk_id for item in support] == ["overcurrent-cause"]
 
 
+def test_display_code_indicate_uses_exact_cause_cell_not_neighbor_context():
+    result = SearchResult(
+        chunk_id="erc-cause",
+        score=1.0,
+        title="LR-W500 Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[4],
+        section_path=["Troubleshooting"],
+        content=(
+            "Column headers: Cause; Row headers: ErC; Cell value: "
+            "Excessive current (overcurrent) is flowing through the output wire.; "
+            "Row: 1; Column: 1"
+        ),
+        metadata={
+            "chunk_type": "table_record",
+            "table_row": 1,
+            "table_row_headers": ["ErC"],
+            "table_column_headers": ["Cause"],
+            "context_window": (
+                "ErC | OFF | OFF | Flashing in red\n"
+                "Display: ErE; Output Condition: Normal operation; Indicator Condition: Flashing in red"
+            ),
+            "table_row_group_context": (
+                "N.O. | N.C. | N.O. | N.C.\n"
+                "ErC | OFF | OFF | Flashing in red\n"
+                "Display: ErE; Output Condition: Normal operation; Indicator Condition: Flashing in red"
+            ),
+        },
+    )
+
+    answer = generate_answer(
+        "What does the ErC display code indicate on the LR-W500?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "Cause: Excessive current (overcurrent) is flowing through the output wire."
+    )
+    assert [citation["chunk_id"] for citation in answer.citations] == ["erc-cause"]
+    assert "ErE" not in answer.answer
+
+
+def test_symbol_font_display_code_answers_exact_cause_cell():
+    result = SearchResult(
+        chunk_id="erh-cause",
+        score=1.0,
+        title="LR-W70(C) Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[12],
+        section_path=["Troubleshooting"],
+        content=(
+            "Column headers: Cause; Row headers: \uf045\uf072\uf048; Cell value: "
+            "The sensor cable is broken, or the sensor is disconnected.; Row: 1; Column: 1"
+        ),
+        metadata={
+            "chunk_type": "table_record",
+            "table_row": 1,
+            "table_row_headers": ["\uf045\uf072\uf048"],
+            "table_column_headers": ["Cause"],
+        },
+    )
+
+    answer = generate_answer(
+        "What causes the ErH error on the LR-W70(C) Edition sensor?",
+        [result],
+    )
+
+    assert answer.answer == "Cause: The sensor cable is broken, or the sensor is disconnected."
+    assert [citation["chunk_id"] for citation in answer.citations] == ["erh-cause"]
+
+
 def test_troubleshooting_recommended_adjustment_selects_matching_status_row_only():
     result = SearchResult(
         chunk_id="grouped-status-rows",
@@ -1718,6 +2587,37 @@ def test_named_selection_answer_returns_explicit_mode_from_matching_sentence():
 
     assert answer.answer == "The width extraction mode is Master Width."
     assert answer.citations[0]["chunk_id"] == "width-mode"
+    assert trace["final_answer"]["answer_source"] == "deterministic_named_selection"
+
+
+def test_named_selection_answer_returns_measured_value_tab_example():
+    result = SearchResult(
+        chunk_id="measured-value-output",
+        score=0.9,
+        title="LJ-X8000 Setup Guide",
+        document_version_id="v1",
+        source_document_id="ljx-doc",
+        pages=[19, 20, 21, 22],
+        section_path=["Configuring Output Data Settings"],
+        content=(
+            'Under "Output Item Settings," select the data to output, and then click "Add." '
+            '(For example, from the "Measured Value" tab, select "T100: Pattern Search" and '
+            '"Pattern X Position Result.") Confirm that the data has been added under "Output Data."'
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Which measured value tags can be selected from the Measured Value tab for output?",
+        [result],
+    )
+
+    assert answer.answer == (
+        'Under "Output Item Settings," select the data to output and click "Add." '
+        'For example, from the "Measured Value" tab, select "T100: Pattern Search" '
+        'and "Pattern X Position Result."'
+    )
+    assert answer.citations[0]["chunk_id"] == "measured-value-output"
     assert trace["final_answer"]["answer_source"] == "deterministic_named_selection"
 
 
@@ -3120,6 +4020,36 @@ def test_comparison_troubleshooting_fallback_prefers_side_specific_symptom_rows(
     assert "Color to Grayscale" not in "\n".join(result.content for result in selected[:2])
 
 
+def test_single_hop_fallback_scores_evidence_instead_of_blindly_using_rank_one():
+    query = "When is the green status light on an IV-500C sensor normally connected?"
+    wrong = SearchResult(
+        chunk_id="focus-status",
+        score=0.95,
+        title="IV Installation Manual",
+        document_version_id="v1",
+        source_document_id="doc-iv",
+        pages=[4],
+        section_path=["STATUS"],
+        content="Green means the focus status is OK.",
+        metadata={"chunk_type": "spec_record"},
+    )
+    correct = SearchResult(
+        chunk_id="connection-status",
+        score=0.90,
+        title="IV Installation Manual",
+        document_version_id="v1",
+        source_document_id="doc-iv",
+        pages=[4],
+        section_path=["STATUS"],
+        content="Green (ON): Normally connected with monitor or PC.",
+        metadata={"chunk_type": "spec_record"},
+    )
+
+    selected = _fallback_evidence_results(query, [wrong, correct])
+
+    assert [result.chunk_id for result in selected] == ["connection-status"]
+
+
 def test_comparison_troubleshooting_fallback_rejects_wrong_sibling_answer():
     query = (
         "Compare the corrective action for unstable gray-binary inspection on CV-X482 "
@@ -3442,6 +4372,158 @@ def test_validate_answer_comparison_fallback_when_generated_answer_cites_only_on
     assert "IV-HG500CA" in validated.answer
     assert {citation["chunk_id"] for citation in validated.citations} == {"iv4-cause", "ivh-cause"}
     assert any("not sufficiently supported" in warning for warning in validated.warnings)
+
+
+def test_validate_answer_restores_single_requested_model_scope_from_cited_evidence():
+    result = SearchResult(
+        chunk_id="transfer",
+        score=0.9,
+        title="VJ-H500CX Manual",
+        document_version_id="v1",
+        source_document_id="camera-doc",
+        pages=[12],
+        section_path=["Transfer time"],
+        content="VJ-H500CX image transfer in 5 megapixel mode takes 29.2 ms or 11.7 ms.",
+        metadata={
+            "product_model": "VJ-H500CX",
+            "agent_context_reasons": ["required_claim:lookup"],
+        },
+    )
+    generated = AnswerResponse(
+        answer="Image transfer takes 29.2 ms or 11.7 ms in 5 megapixel mode.",
+        confidence="high",
+        used_documents=[],
+        citations=[
+            {
+                "chunk_id": "transfer",
+                "document_id": "camera-doc",
+                "pages": [12],
+                "quote_span": None,
+            }
+        ],
+        warnings=[],
+        followup_questions=[],
+        insufficient_evidence=False,
+    )
+
+    validated = validate_answer(
+        generated,
+        [result],
+        query="How long does image transfer take for VJ-H500CX in 5 megapixel mode?",
+    )
+
+    assert validated.answer.startswith("For VJ-H500CX,")
+
+
+def test_validate_answer_restores_user_supplied_model_scope_when_chunk_inherits_it():
+    result = SearchResult(
+        chunk_id="transfer",
+        score=0.9,
+        title="Transfer time",
+        document_version_id="v1",
+        source_document_id="camera-doc",
+        pages=[12],
+        section_path=["Transfer time"],
+        content="Image transfer in 5 megapixel mode takes 29.2 ms or 11.7 ms.",
+        metadata={"agent_context_reasons": ["required_claim:lookup"]},
+    )
+    generated = AnswerResponse(
+        answer="Image transfer takes 29.2 ms or 11.7 ms in 5 megapixel mode.",
+        confidence="high",
+        used_documents=[],
+        citations=[
+            {
+                "chunk_id": "transfer",
+                "document_id": "camera-doc",
+                "pages": [12],
+                "quote_span": None,
+            }
+        ],
+        warnings=[],
+        followup_questions=[],
+        insufficient_evidence=False,
+    )
+
+    validated = validate_answer(
+        generated,
+        [result],
+        query="How long does image transfer take for VJ-H500CX in 5 megapixel mode?",
+    )
+
+    assert validated.answer.startswith("For VJ-H500CX,")
+
+
+def test_structured_fact_route_preserves_requested_model_scope(monkeypatch):
+    result = SearchResult(
+        chunk_id="transfer",
+        score=0.9,
+        title="VJ-H500CX Data Sheet",
+        document_version_id="v1",
+        source_document_id="camera-doc",
+        pages=[1],
+        section_path=["Document"],
+        content=(
+            "Model | | VJ-H500CX\n"
+            "Transfer time | | 5 megapixel mode: 29.2 ms "
+            "2 megapixel mode: 11.7 ms"
+        ),
+        metadata={"agent_context_reasons": ["required_claim:lookup"]},
+    )
+    monkeypatch.setattr(
+        generator_module,
+        "_concise_structured_fact_answer",
+        lambda _query, _results: (
+            "Transfer time | | 5 megapixel mode: 29.2 ms 2 megapixel mode: 11.7 ms",
+            [result],
+        ),
+    )
+
+    answer, trace = generator_module.generate_answer_with_trace(
+        "How long does image transfer take for VJ-H500CX in 5 megapixel mode?",
+        [result],
+    )
+
+    assert trace["final_answer"]["prompt_kind"] == "structured_fact"
+    assert answer.answer.startswith("For VJ-H500CX,")
+
+
+def test_validate_answer_does_not_prefix_one_side_of_multi_model_query():
+    result = SearchResult(
+        chunk_id="comparison",
+        score=0.9,
+        title="Comparison",
+        document_version_id="v1",
+        source_document_id="camera-doc",
+        pages=[12],
+        section_path=["Comparison"],
+        content="The transfer times are 29.2 ms and 11.7 ms.",
+        metadata={},
+    )
+    generated = AnswerResponse(
+        answer="The transfer times are 29.2 ms and 11.7 ms.",
+        confidence="high",
+        used_documents=[],
+        citations=[
+            {
+                "chunk_id": "comparison",
+                "document_id": "camera-doc",
+                "pages": [12],
+                "quote_span": None,
+            }
+        ],
+        warnings=[],
+        followup_questions=[],
+        insufficient_evidence=False,
+    )
+
+    validated = validate_answer(
+        generated,
+        [result],
+        query="Compare image transfer for VJ-H500CX and LJ-S8000.",
+    )
+
+    assert not validated.answer.startswith("For VJ-H500CX,")
+    assert not validated.answer.startswith("For LJ-S8000,")
 
 
 def test_comparison_fallback_keeps_second_distinct_document_when_only_one_side_match_is_exact():
@@ -3784,6 +4866,78 @@ def test_summarize_results_recognizes_legacy_chunk_family_as_structured(monkeypa
 
     assert summaries[0]["summary_source"] == "direct_evidence"
     assert "Standard Angle" in summaries[0]["summary"]
+
+
+def test_summarize_results_skips_model_for_verified_required_claim(monkeypatch):
+    result = SearchResult(
+        chunk_id="verified-parent",
+        score=1.0,
+        title="W500 Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[10],
+        section_path=["Calibration"],
+        content="Master calibration makes the default setting value 950.",
+        metadata={
+            "chunk_type": "parent_section",
+            "agent_context_reasons": ["required_claim:lookup"],
+        },
+    )
+
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("summary model must not run")),
+    )
+
+    summaries = summarize_results_for_answer(
+        "What default setting value applies after master calibration?",
+        [result],
+    )
+
+    assert summaries[0]["summary_source"] == "direct_evidence"
+    assert "950" in summaries[0]["summary"]
+
+
+def test_generate_answer_extracts_verified_single_hop_evidence_without_model(monkeypatch):
+    result = SearchResult(
+        chunk_id="verified-parent",
+        score=1.0,
+        title="W500 Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[10],
+        section_path=["Calibration"],
+        content=(
+            "When master calibration is executed, the setting value becomes 950 "
+            "(default). To change this value, open the calibration menu."
+        ),
+        metadata={
+            "chunk_type": "parent_section",
+            "agent_context_reasons": ["required_claim:lookup"],
+        },
+    )
+    summaries = summarize_results_for_answer(
+        "What default setting value applies after master calibration?",
+        [result],
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("answer model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What default setting value applies after master calibration?",
+        [result],
+        prioritized_results=[result],
+        summarized_evidence=summaries,
+    )
+
+    assert answer.answer == (
+        "When master calibration is executed, the setting value becomes 950 (default)."
+    )
+    assert answer.citations[0]["chunk_id"] == "verified-parent"
+    assert trace["final_answer"]["answer_source"] == "deterministic_verified_evidence"
+    assert trace["final_answer"]["model"] is None
 
 
 def test_prioritize_results_preserves_comparison_evidence_before_model_pruning(monkeypatch):
@@ -4219,6 +5373,96 @@ def test_validate_answer_fallback_selects_returned_quantity_evidence():
     assert "overlap lines is two" in validated.answer
     assert [citation["chunk_id"] for citation in validated.citations] == ["continuous-mode-example"]
     assert any("not sufficiently supported" in warning for warning in validated.warnings)
+
+
+def test_validate_answer_falls_back_when_range_answer_omits_endpoints():
+    query = "What length range do GL-FB models cover for robust floor mounting columns?"
+    result = SearchResult(
+        chunk_id="gl-fb-range",
+        score=1.0,
+        title="GL-R manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[1],
+        section_path=["Mounting columns"],
+        content=(
+            "GL-R Series robust floor mounting column: "
+            "GL-FB models approximately 1000 to 2400 mm"
+        ),
+        metadata={"chunk_type": "atomic_text"},
+    )
+    answer = AnswerResponse(
+        answer="For GL-FB, use the robust structure.",
+        confidence="high",
+        used_documents=[],
+        citations=[
+            {
+                "chunk_id": result.chunk_id,
+                "document_id": result.source_document_id,
+                "pages": result.pages,
+                "quote_span": None,
+            }
+        ],
+        warnings=[],
+        followup_questions=[],
+        insufficient_evidence=False,
+    )
+
+    validated = validate_answer(answer, [result], query=query)
+
+    assert "1000 to 2400 mm" in validated.answer
+    assert [citation["chunk_id"] for citation in validated.citations] == [result.chunk_id]
+
+
+def test_validate_answer_contains_lr_w70_three_dot_cause_to_selected_row():
+    query = "What causes the display to show three dots on the LR-W70(C) Edition sensor?"
+    result = SearchResult(
+        chunk_id="lr-w70-three-dots",
+        score=1.0,
+        title="LR-W70 Manual",
+        document_version_id="v1",
+        source_document_id="lr-w70-doc",
+        pages=[12],
+        section_path=["Troubleshooting"],
+        content=(
+            "Display: ; Cause: Displayed when insuf f icient light is received by the sensor "
+            "(Auto/C+I/C modes); Solution: Check whether the detection distance is within specif ied range."
+        ),
+        metadata={
+            "chunk_type": "table_record",
+            "context_window": (
+                "Display: ErH; Cause: The sensor cable is broken. "
+                "Display: ErC; Cause: Excessive current is flowing through the output wire. "
+                "Display: ; Cause: Displayed when excessive light is received by the sensor."
+            ),
+        },
+    )
+    unsupported = AnswerResponse(
+        answer="The display indicates a sensor cable fault.",
+        confidence="high",
+        used_documents=[],
+        citations=[
+            {
+                "chunk_id": result.chunk_id,
+                "document_id": result.source_document_id,
+                "pages": result.pages,
+                "quote_span": None,
+            }
+        ],
+        warnings=[],
+        followup_questions=[],
+        insufficient_evidence=False,
+    )
+
+    validated = validate_answer(unsupported, [result], query=query)
+
+    assert validated.answer == (
+        "Cause: Displayed when insufficient light is received by the sensor (Auto/C+I/C modes)."
+    )
+    assert "sensor cable" not in validated.answer.lower()
+    assert "excessive current" not in validated.answer.lower()
+    assert "excessive light" not in validated.answer.lower()
+    assert [citation["chunk_id"] for citation in validated.citations] == [result.chunk_id]
 
 
 def test_quantity_fallback_binds_the_count_to_the_asked_component_and_stays_concise():
@@ -6418,6 +7662,36 @@ def test_direct_torque_prefers_promoted_atomic_measurement_over_broad_mounting_c
     assert trace["final_answer"]["answer_source"] == "deterministic_structured_fact"
 
 
+def test_compound_mounting_hole_and_torque_answer_keeps_complete_specification():
+    result = SearchResult(
+        chunk_id="iv4-mounting-hole-spec",
+        score=0.9,
+        title="IV4-400CA Manual",
+        document_version_id="v1",
+        source_document_id="doc-iv4",
+        pages=[1],
+        section_path=["11 IP reset switch"],
+        content=(
+            "Mounting onto mounting holes. Mounting hole size: M3 depth 3.3 mm "
+            "Tightening torque: 0.5 to 0.7 N·m. In addition, the back M2.5 hole "
+            "uses 0.2 to 0.3 N·m and the front M4 hole uses 0.8 to 1.2 N·m."
+        ),
+        metadata={"chunk_type": "spec_record", "product_model": "IV4-400CA"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What mounting hole size and tightening torque apply to the IV4-400CA IP reset switch?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "Mounting hole size: M3, depth 3.3 mm; "
+        "tightening torque: 0.5 to 0.7 N·m."
+    )
+    assert answer.citations[0]["chunk_id"] == "iv4-mounting-hole-spec"
+    assert trace["final_answer"]["answer_source"] == "deterministic_structured_fact"
+
+
 def test_enumerated_options_answer_preserves_all_close_up_ring_thicknesses():
     unrelated = SearchResult(
         chunk_id="unrelated-fov",
@@ -6544,6 +7818,37 @@ def test_capture_time_segment_outranks_quantity_in_same_broad_section():
 
     assert "12 ms" in answer
     assert not answer.startswith("Utility")
+
+
+def test_horizontal_sensing_additional_distance_ignores_adjacent_approach_speed():
+    result = SearchResult(
+        chunk_id="sz-v-horizontal-distance",
+        score=1.0,
+        title="AS_124659 SZ-V Manual",
+        document_version_id="v1",
+        source_document_id="doc-sz-v",
+        pages=[27, 28],
+        section_path=["Safety distance"],
+        content=(
+            'Dpf: Additional distance for horizontal sensing field applications without '
+            'vertical sensing: 1200 mm / 48". A: Additional safety distance (mm inch) '
+            'Example of safety distance calculation K = 1600 mm/s 62.99 inch/s.'
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+
+    answer = _concise_general_fallback_answer(
+        "For the SZ-V safety scanner, what additional distance applies to horizontal "
+        "sensing without vertical sensing?",
+        result,
+    )
+
+    assert answer == (
+        'Dpf: Additional distance for horizontal sensing field applications without '
+        'vertical sensing: 1200 mm / 48".'
+    )
+    assert "1600" not in answer
+    assert "62.99" not in answer
 
 
 def test_temperature_measurement_handles_concatenated_table_header():
@@ -6808,6 +8113,84 @@ def test_capability_answer_treats_eliminated_need_as_no_requirement():
     assert trace["final_answer"]["answer_source"] == "deterministic_capability"
 
 
+def test_benefit_answer_uses_exact_auto_image_selector_learning_statement():
+    exact = SearchResult(
+        chunk_id="auto-image-selector-learning",
+        score=0.9,
+        title="VS Series",
+        document_version_id="v1",
+        source_document_id="vs-doc",
+        pages=[11],
+        section_path=["KEYENCE AI"],
+        content=(
+            "With AI Auto Image Selector, the software automatically selects the images "
+            "for learning, eliminating the need for specialized skills and significantly "
+            "reducing the time needed for learning."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_family": "VS Series"},
+    )
+    distractor = exact.model_copy(
+        update={
+            "chunk_id": "auto-image-selector-promo",
+            "score": 1.0,
+            "content": "Significantly reduced startup time. Automatic selection of images for learning.",
+            "metadata": {"chunk_type": "section_window", "product_family": "VS Series"},
+        }
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "How does AI Auto Image Selector reduce learning time on the VS Series?",
+        [distractor, exact],
+    )
+
+    assert "automatically selects the images for learning" in answer.answer
+    assert "reducing the time needed for learning" in answer.answer
+    assert answer.citations[0]["chunk_id"] == "auto-image-selector-learning"
+    assert trace["final_answer"]["answer_source"] == "deterministic_benefit"
+
+
+def test_listed_benefits_answer_prefers_direct_named_benefit_statement():
+    direct = SearchResult(
+        chunk_id="shapetrax-guided-robot-benefit",
+        score=0.9,
+        title="Guided Robot Systems",
+        document_version_id="v1",
+        source_document_id="guided-robot-doc",
+        pages=[3],
+        section_path=["NEW"],
+        content=(
+            "Key Functions for Advanced Vision-Guided Robot Systems\n\n"
+            "Powerful search tool ShapeTrax™3A, a highly evolved search that provides "
+            "excellent performance and stable operation"
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+    broader = SearchResult(
+        chunk_id="shapetrax-general-benefits",
+        score=1.0,
+        title="Alignment/Dimension Measurement",
+        document_version_id="v1",
+        source_document_id="general-doc",
+        pages=[18, 19],
+        section_path=["ALIGNMENT/DIMENSION MEASUREMENT"],
+        content=(
+            "ShapeTrax TM 3A Search tool with ultimate performance, speed, and accuracy "
+            "under poor conditions."
+        ),
+        metadata={"chunk_type": "parent_section"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What benefits does the ShapeTrax 3A search tool provide for Guided Robotic systems?",
+        [direct, broader],
+    )
+
+    assert answer.answer.startswith("Powerful search tool ShapeTrax")
+    assert "excellent performance and stable operation" in answer.answer
+    assert answer.citations[0]["chunk_id"] == "shapetrax-guided-robot-benefit"
+    assert trace["final_answer"]["answer_source"] == "deterministic_benefit"
+
+
 def test_troubleshooting_answer_extracts_prose_remedy_after_symptom():
     result = SearchResult(
         chunk_id="one-spot-remedy",
@@ -6891,6 +8274,48 @@ def test_instruction_answer_keeps_character_limit_setup_sequence_and_exact_produ
     assert trace["final_answer"]["answer_source"] == "deterministic_instruction"
 
 
+def test_creation_answer_uses_source_controls_instead_of_see_method_above():
+    source = SearchResult(
+        chunk_id="adding-pages", score=1.0, title="VS User Manual",
+        document_version_id="v1", source_document_id="vs-doc", pages=[1238, 1239],
+        section_path=["Custom Screen", "Adding Pages"],
+        content=(
+            "Right-click the page to add and set parts from [Add] in the context menu.\n"
+            "Add pages in one of the following ways. Click the (Add Page) icon on the toolbar of the [Custom Screen] view.\n"
+            "Click the [Add] button in [Page List].\n"
+            "Click the icons or buttons above to display the [Create New] dialog. "
+            "Set the ID and name of the page to be created.\n"
+            "Add a page using the method above to set a custom screen."
+        ),
+        metadata={"chunk_type": "section_window"},
+    )
+    answer, trace = generate_answer_with_trace(
+        "How do I create a custom screen on a VS camera?", [source],
+    )
+    assert "(Add Page)" in answer.answer
+    assert "[Page List]" in answer.answer
+    assert "alternatively" in answer.answer
+    assert "[Create New]" in answer.answer
+    assert "ID and name" in answer.answer
+    assert answer.citations[0]["chunk_id"] == "adding-pages"
+    assert trace["final_answer"]["answer_source"] == "deterministic_ui_creation_steps"
+
+
+def test_creation_answer_does_not_promote_viewer_overview_to_steps():
+    viewer = SearchResult(
+        chunk_id="viewer", score=1.0, title="VS Brochure",
+        document_version_id="v1", source_document_id="vs-doc", pages=[138],
+        section_path=["Viewer"],
+        content="You can display an existing custom screen in the web browser.",
+        metadata={"chunk_type": "table_record"},
+    )
+    extracted, used = generator_module._concise_ui_creation_steps_answer(
+        "How do I create a custom screen on a VS camera?", [viewer],
+    )
+    assert extracted == ""
+    assert used == []
+
+
 def test_display_location_fact_returns_named_ui_field():
     exact = SearchResult(
         chunk_id="vs-current-value",
@@ -6966,6 +8391,36 @@ def test_instruction_answer_respects_disable_polarity():
     assert answer.answer == "If '0' is selected, the password will not be required."
     assert answer.citations[0]["chunk_id"] == "w500-password"
     assert trace["final_answer"]["answer_source"] == "deterministic_instruction"
+
+
+def test_password_range_answer_covers_range_and_zero_behavior():
+    result = SearchResult(
+        chunk_id="w500-password-range",
+        score=0.9,
+        title="LR-W500 Instruction Manual",
+        document_version_id="v1",
+        source_document_id="w500-doc",
+        pages=[3],
+        section_path=["Password"],
+        content=(
+            "An optional password can be set for the 6-1 Key Lock. Select a value from 1 to 999 "
+            "for this setting. If '0' is selected, the password will not be required."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_model": "W500"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What password values can be set for the W500 Key Lock, and what does selecting 0 do?",
+        [result],
+    )
+
+    assert answer.answer == (
+        "The Key Lock password can be set from 1 to 999. Selecting 0 means the password is not "
+        "required."
+    )
+    assert answer.citations[0]["chunk_id"] == "w500-password-range"
+    assert not answer.insufficient_evidence
+    assert trace["final_answer"]["answer_source"] == "deterministic_password_range"
 
 
 def test_structured_table_answer_binds_repeated_wiring_record():
@@ -7048,6 +8503,15 @@ def test_structured_table_answer_prefers_range_over_measurement_test_point():
     assert "60 to 2000 mm" in answer.answer
     assert "Response Time" not in answer.answer
     assert answer.citations[0]["chunk_id"] == "detectable-range"
+
+    production_wording_answer, _production_wording_trace = generate_answer_with_trace(
+        "What detecting distance range do LR-TB2000 laser sensors cover?",
+        [test_point, range_record],
+    )
+
+    assert "60 to 2000 mm" in production_wording_answer.answer
+    assert "Response Time" not in production_wording_answer.answer
+    assert production_wording_answer.citations[0]["chunk_id"] == "detectable-range"
 
 
 def test_structured_table_answer_binds_model_to_requested_connector_field():
@@ -7295,6 +8759,73 @@ def test_part_number_answer_selects_code_nearest_requested_component():
     assert trace["final_answer"]["answer_source"] == "deterministic_part_number"
 
 
+@pytest.mark.parametrize(
+    ("material", "expected_code"),
+    [("PVC", "OP-88029"), ("PUR", "OP-88030")],
+)
+def test_part_number_answer_binds_mu_n_cable_material_to_its_code(material, expected_code):
+    result = SearchResult(
+        chunk_id="mu-n-connector-cable",
+        score=0.9,
+        title="MU-N Manual",
+        document_version_id="v1",
+        source_document_id="mu-n-doc",
+        pages=[2],
+        section_path=["MU-N"],
+        content="OP: 88029 (for PVC cable) / OP-88030 (for PUR cable) Connector cable for MU-N",
+        metadata={"chunk_type": "spec_record", "product_model": "MU-N"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        f"Which connector cable part number should I order for the MU-N series if I am using {material} insulation?",
+        [result],
+    )
+
+    assert answer.answer == f"The required connector cable part number is {expected_code}."
+    assert answer.citations[0]["chunk_id"] == "mu-n-connector-cable"
+    assert trace["final_answer"]["answer_source"] == "deterministic_part_number"
+
+
+def test_instruction_answer_prefers_bounded_light_shielding_record():
+    section = SearchResult(
+        chunk_id="lj-s8000-section",
+        score=1.0,
+        title="LJ-S8000 Manual",
+        document_version_id="v1",
+        source_document_id="lj-s8000",
+        pages=[4],
+        section_path=["Precautions"],
+        content=(
+            "Do not operate this device near lighting fixtures. If the unit must be used in such "
+            "a location, install a light shielding board or similar device so that the light will "
+            "not affect the measurement. Wait approximately 30 minutes after power-on."
+        ),
+        metadata={"chunk_type": "section_window", "product_model": "LJ-S8000"},
+    )
+    atomic = section.model_copy(
+        update={
+            "chunk_id": "lj-s8000-light-shielding",
+            "score": 0.9,
+            "content": (
+                "Do not operate this device near lighting fixtures. If the unit must be used in "
+                "such a location, install a light shielding board or similar device so that the "
+                "light will not affect the measurement."
+            ),
+            "metadata": {"chunk_type": "atomic_text", "product_model": "LJ-S8000"},
+        }
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "How should I shield the LJ-S8000 head from nearby lighting fixtures?",
+        [section, atomic],
+    )
+
+    assert "light shielding board" in answer.answer
+    assert "30 minutes" not in answer.answer
+    assert answer.citations[0]["chunk_id"] == "lj-s8000-light-shielding"
+    assert trace["final_answer"]["answer_source"] == "deterministic_instruction"
+
+
 def test_calibration_instruction_prefers_concrete_sensor_steps_over_controller_capability():
     controller = SearchResult(
         chunk_id="controller",
@@ -7336,6 +8867,47 @@ def test_calibration_instruction_prefers_concrete_sensor_steps_over_controller_c
     assert "target" in answer.answer
     assert "present" in answer.answer and "absent" in answer.answer
     assert answer.citations[0]["chunk_id"] == "calibration"
+    assert trace["final_answer"]["answer_source"] == "deterministic_instruction"
+
+
+def test_master_addition_calibration_uses_bounded_procedure_window():
+    procedure_window = (
+        "W500 | Master addition calibration (when adding workpieces to be permitted). "
+        "Position a workpiece which is to be judged the same as the current registered color. "
+        "Then press and hold the [SET] button and the [down] button. When the added "
+        "registration is successful, the setting value flashes three times."
+    )
+    parent = SearchResult(
+        chunk_id="w500-parent",
+        score=0.95,
+        title="W500 Manual",
+        document_version_id="v1",
+        source_document_id="w500-doc",
+        pages=[2, 3],
+        section_path=["950"],
+        content=(
+            "If the master calibration is performed again, the registered contents from the "
+            "first master calibration will be overwritten. To add an allowable range after "
+            "the master calibration, perform the master addition calibration. "
+            + procedure_window
+        ),
+        metadata={
+            "chunk_type": "parent_section",
+            "product_model": "W500",
+            "context_window": procedure_window,
+        },
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "How do I perform master addition calibration on the W500 sensor?",
+        [parent],
+    )
+
+    assert "Position a workpiece" in answer.answer
+    assert "registered color" in answer.answer
+    assert "press and hold" in answer.answer
+    assert "will be overwritten" not in answer.answer
+    assert answer.citations[0]["chunk_id"] == parent.chunk_id
     assert trace["final_answer"]["answer_source"] == "deterministic_instruction"
 
 
@@ -8251,6 +9823,49 @@ def test_conditioned_measurement_limit_uses_condition_and_rated_value():
     assert trace["final_answer"]["answer_source"] == "deterministic_conditioned_measurement"
 
 
+def test_conditioned_measurement_prefers_matching_bound_over_inverse_equivalent():
+    inverse = SearchResult(
+        chunk_id="inverse-height-condition",
+        score=0.99,
+        title="Sibling safety manual",
+        document_version_id="v2",
+        source_document_id="d2",
+        pages=[31],
+        section_path=["Area protection"],
+        content=(
+            "If you select the minimum detectable object size of 150 mm 5.91 inches, "
+            "the height of the detection plane exceeds 1000 mm 39.37 inches. "
+            "Select 70 mm 2.76 inches or less for area protection."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_model": "SZ-V"},
+    )
+    exact = SearchResult(
+        chunk_id="exact-height-condition",
+        score=0.9,
+        title="SZ-V safety manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[28],
+        section_path=["Area protection"],
+        content=(
+            "You cannot select the object size of 150 mm 5.91 inches when the height of "
+            "the detection plane is 1000 mm 39.37 inches or less. You must select the "
+            "object size of 70 mm 2.76 inches or smaller for area protection."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_model": "SZ-V"},
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "What object size limit applies when the SZ-V detection plane height is 1000 mm or less?",
+        [inverse, exact],
+    )
+
+    assert answer.citations[0]["chunk_id"] == "exact-height-condition"
+    assert "cannot select" in answer.answer.lower()
+    assert "70 mm" in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_conditioned_measurement"
+
+
 def test_physical_measurement_location_uses_location_sentence():
     result = SearchResult(
         chunk_id="temperature-location",
@@ -8870,6 +10485,17 @@ def test_docling_pipeline_enables_tableformer_for_standard_manuals():
     assert options.accelerator_options.device == "cuda"
 
 
+def test_docling_pipeline_can_enable_full_page_ocr(monkeypatch):
+    monkeypatch.setattr("manuals_rag_parsers.docling_parser.DOCLING_ENABLE_OCR", True)
+    monkeypatch.setattr("manuals_rag_parsers.docling_parser.DOCLING_FORCE_FULL_PAGE_OCR", True)
+
+    options = _docling_pipeline_options(ParseProfile.standard_manual, device="cuda")
+
+    assert options.do_ocr is True
+    assert options.ocr_options.force_full_page_ocr is True
+    assert options.force_backend_text is False
+
+
 def _read_pdf(pdf_path: Path) -> bytes:
     return pdf_path.read_bytes()
 
@@ -9082,3 +10708,143 @@ def test_summary_recovery_cannot_override_missing_dependent_fact():
                           section_path=[], content="AB-100 uses cable OP-12345.", metadata={})
     summaries = [{"chunk_id": "port", "summary": result.content}]
     assert generator_module._fallback_answer_from_summaries(query, summaries, [result]) is None
+
+
+def test_structured_table_answer_binds_model_name_pivot_row():
+    result = SearchResult(
+        chunk_id="y-reference-distance",
+        score=0.9,
+        title="LJ-S8000 Easy Configuration Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[3],
+        section_path=["Specifications"],
+        content=(
+            "Model name: Y Reference distance; LJ-S015: 25mm; LJ-S025: 51.2mm; "
+            "LJ-S040: 80mm; LJ-S080: 160mm"
+        ),
+        metadata={"chunk_type": "table_record", "product_models": ["LJ-S8000"]},
+    )
+
+    answer, support = _concise_structured_table_answer(
+        "What is the Y-axis reference distance for the LJ-S080 model?",
+        [result],
+    )
+
+    assert answer == "Y Reference distance — LJ-S080: 160mm"
+    assert [item.chunk_id for item in support] == [result.chunk_id]
+
+
+@pytest.mark.parametrize(
+    ("query", "content", "expected"),
+    [
+        (
+            "In the VS Series KUKA robot connection manual, after pressing Save and selecting "
+            "Yes, what must be done to enable the changed settings?",
+            "Press the 'Save' button, and then select 'Yes'. Restart the device to enable the "
+            "changed settings.",
+            "Restart the device to enable the changed settings.",
+        ),
+        (
+            "Which menu path transfers data from the PC to the PLC?",
+            'Select "Communications" > "Download" to transfer the data to the PLC.',
+            'Select "Communications" > "Download" to transfer the data to the PLC.',
+        ),
+        (
+            "How is the WM-C6010 powered?",
+            "model | | WM-C6010 | WM-C6025\nPower supply | | Supplied from dedicated AC | adapter",
+            "WM-C6010 is supplied from dedicated AC.",
+        ),
+        (
+            "How does the LJ-S8000 display height differences within a selected rectangle region?",
+            "Click 2 points on the screen. The range of heights between the height of the 2 "
+            "points specified will be displayed gradationally from orange to light blue.",
+            "It displays the range of heights between the two specified points gradationally "
+            "from orange to light blue.",
+        ),
+        (
+            "What installation precaution applies when adjusting an IV-500C manual-focus "
+            "sensor after installation?",
+            "Manual focus type needs to adjust the focusing position after installed. "
+            "Reserve enough space to adjust and install it.",
+            "The manual-focus sensor needs its focusing position adjusted after installation; "
+            "reserve enough space to make that adjustment.",
+        ),
+        (
+            "What is the horizontal travel distance per turn for the CA-S20D left/right "
+            "rotation adjustment screw?",
+            "Model | | CA-S20D *1\nAdjustment screw pitch | Left/right rotation |\n"
+            " | Horizontal travel | 10 mm 0.39\" /turn",
+            'CA-S20D horizontal travel is 10 mm (0.39") per turn.',
+        ),
+        (
+            "What connector type is used for the sensor to-controller cable?",
+            "Sensor: to-controller cable (4-pin M12 connector type)",
+            "The sensor-to-controller cable uses a 4-pin M12 connector.",
+        ),
+        (
+            "What is the field of view size for the VJ-3302 inspection system?",
+            'Acquire High: Precision, Actual Size 3D Images. 60 mm 2.36" field of view, '
+            '1 µm 0.000039" precision repeatability, 0.6-second inspection intervals.',
+            'The VJ-3302 field of view is 60 mm (2.36").',
+        ),
+        (
+            "Which software version of XG VisionEditor supports uploading the global setting "
+            "file with IoFilter.lua?",
+            "Method 1: Put IoFilter.lua into SD1:xg/setting/. Method 2: Using the XG "
+            "VisionEditor(Ver.5.1.0020, Ver.4.2.0020 or later), upload the global setting "
+            "file onto the controller. IoFilter.lua is uploaded together with it.",
+            "Method 2 uses XG VisionEditor Ver.5.1.0020 or Ver.4.2.0020 or later to upload "
+            "the global setting file with IoFilter.lua.",
+        ),
+        (
+            "How can I adjust the defect recognition threshold for non-defective workpieces "
+            "in the Subtraction filter?",
+            "Compares the current image with a previously registered master image. It is "
+            "also possible to take individual differences in non-defective workpieces into "
+            "account and adjust how much differences should be recognized as defective.",
+            "It is also possible to take individual differences in non-defective workpieces "
+            "into account and adjust how much differences should be recognized as defective.",
+        ),
+        (
+            "How should I adjust the sensor position if the view and optical axis differ "
+            "during installation?",
+            "This chapter explains how to mount the sensor, how to set up the PC, and how "
+            "to connect the cables. View and optical axis have individual differences. "
+            "Adjust the position by checking the actual image at the time of installation.",
+            "View and optical axis have individual differences. Adjust the position by "
+            "checking the actual image at the time of installation.",
+        ),
+    ],
+)
+def test_generate_answer_uses_exact_control_evidence_without_model(
+    monkeypatch,
+    query,
+    content,
+    expected,
+):
+    result = SearchResult(
+        chunk_id="exact-control",
+        score=0.9,
+        title="Control manual",
+        document_version_id="v1",
+        source_document_id="control-doc",
+        pages=[1],
+        section_path=["Setup"],
+        content=content,
+        metadata={"chunk_type": "section_window"},
+    )
+    monkeypatch.setattr(
+        generator_module,
+        "chat_json",
+        lambda **kwargs: (_ for _ in ()).throw(
+            AssertionError(f"exact control evidence should not call a model: {kwargs['purpose']}")
+        ),
+    )
+
+    answer, trace = generate_answer_with_trace(query, [result])
+
+    assert answer.answer == expected
+    assert [citation["chunk_id"] for citation in answer.citations] == ["exact-control"]
+    assert answer.insufficient_evidence is False
+    assert trace["final_answer"]["answer_source"] == "deterministic_exact_control_answer"

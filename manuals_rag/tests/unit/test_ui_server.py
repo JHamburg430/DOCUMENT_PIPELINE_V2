@@ -2,9 +2,12 @@ from __future__ import annotations
 
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from http.client import RemoteDisconnected
-from json import loads
+from json import dumps, loads
 from pathlib import Path
+import os
 import re
+import subprocess
+import sys
 from threading import Thread
 from time import monotonic
 from time import sleep
@@ -80,6 +83,63 @@ def test_index_cache_buster_matches_app_asset_version():
     assert f"/styles.css?v={asset_version}" in index_html
 
 
+def test_production_readiness_timeline_is_top_level_and_live():
+    app_js = (UI_DIR / "app.js").read_text()
+    index_html = (UI_DIR / "index.html").read_text()
+    styles_css = (UI_DIR / "styles.css").read_text()
+
+    assert index_html.index('class="production-readiness"') < index_html.index('id="evaluation"')
+    assert 'id="production-readiness-timeline"' in index_html
+    assert 'id="production-readiness-summary"' in index_html
+    assert "/local/production-readiness" in app_js
+    assert "renderProductionReadiness" in app_js
+    assert "updateProductionReadinessAgentProgress(job)" in app_js
+    assert "results remain provisional until reconciliation" in app_js
+    assert ".readiness-timeline" in styles_css
+    assert ".readiness-step.running" in styles_css
+    assert "overflow-x: auto" in styles_css
+
+
+def test_production_readiness_snapshot_uses_verified_artifacts_and_live_matrix(tmp_path, monkeypatch):
+    reports = tmp_path / "test_reports"
+    evidence = reports / "retrieval_improvement"
+    evidence.mkdir(parents=True)
+    (reports / "document_metadata_backfill_20260928_v7_literal.audit.json").write_text(dumps({
+        "checks_passed": True,
+        "documents": [
+            {"audited_grounded_items": 12, "checks_passed": True},
+            {"audited_grounded_items": 8, "checks_passed": True},
+        ],
+    }))
+    (evidence / "production_acceptance_test.json").write_text(dumps({
+        "accepted": True,
+        "dataset": {"case_count": 200},
+        "source": {"revision": "abcdef123456"},
+    }))
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "_external_agent_matrix_run", lambda: {
+        "artifact_run_id": "agent-matrix-live",
+        "status": "running",
+        "completed": 81,
+        "total": 200,
+    })
+    monkeypatch.setenv("AGENTIC_RETRIEVAL_ENABLED", "false")
+
+    snapshot = ui_server._build_production_readiness()
+
+    assert snapshot["schema"] == "manuals-rag-production-readiness-v1"
+    assert snapshot["complete_count"] == 2
+    assert snapshot["active_milestone_id"] == "agent-validation"
+    milestones = {item["id"]: item for item in snapshot["milestones"]}
+    assert milestones["corpus-metadata"]["status"] == "complete"
+    assert milestones["heldout-benchmark"]["status"] == "complete"
+    assert milestones["agent-validation"]["status"] == "running"
+    assert milestones["agent-validation"]["completed"] == 81
+    assert milestones["agent-validation"]["total"] == 200
+    assert milestones["production-enable"]["status"] == "pending"
+
+
 def test_progress_steps_have_clickable_detail_disclosures():
     app_js = (UI_DIR / "app.js").read_text()
     styles_css = (UI_DIR / "styles.css").read_text()
@@ -102,9 +162,12 @@ def test_eval_matrix_view_is_available():
     index_html = (UI_DIR / "index.html").read_text()
     styles_css = (UI_DIR / "styles.css").read_text()
 
-    assert 'data-tab="matrix"' in index_html
-    assert 'class="tab active" data-tab="matrix"' in index_html
-    assert 'id="matrix" class="tab-panel active"' in index_html
+    assert 'class="tab active" data-tab="evaluation">Evaluation</button>' in index_html
+    assert 'id="evaluation" class="tab-panel active"' in index_html
+    assert 'id="question-matrix-workspace"' in index_html
+    assert 'id="agent-lab"' in index_html
+    assert 'id="agent-matrix-workspace"' in index_html
+    assert 'data-tab="matrix"' not in index_html
     assert "End-to-End Eval" not in index_html
     assert 'data-tab="eval"' not in index_html
     assert 'id="eval"' not in index_html
@@ -244,6 +307,37 @@ def test_agent_evaluation_matrix_view_exposes_independent_backend_layers():
     assert ".agent-matrix-grid" in styles_css
 
 
+def test_evaluation_workflows_use_sse_first_with_polling_fallback_and_terminal_reconciliation():
+    app_js = (UI_DIR / "app.js").read_text()
+
+    assert "new EventSource(" in app_js
+    assert "/local/run-events/subscribe?run_id=" in app_js
+    assert 'source.addEventListener("snapshot"' in app_js
+    assert 'source.addEventListener("run-event"' in app_js
+    assert "Native EventSource reconnects with Last-Event-ID" in app_js
+    assert "consecutiveErrors >= 3" in app_js
+    assert "finish(fallback)" in app_js
+    assert "finish(reconcile)" in app_js
+    assert "streamEvalRunToCompletion" in app_js
+    assert "watchMatrixJob" in app_js
+    assert "watchExternalEvaluation" in app_js
+    assert 'streamKey: "external-evaluation"' in app_js
+    assert "current-run questions" in app_js
+    assert "watchAgentChatJob" in app_js
+    assert "watchAgentLiveJob" in app_js
+    assert "watchAgentMatrixJob" in app_js
+    assert 'envelope.phase === "agent_matrix_progress"' in app_js
+    assert "event.completed_questions != null" in app_js
+    assert 'status: "provisional"' in app_js
+    assert "provisional until terminal reconciliation" in app_js
+    matrix_stage_block = re.search(
+        r"const MATRIX_STAGES = \[(?P<body>.*?)\n\];",
+        app_js,
+        re.S,
+    ).group("body")
+    assert len(re.findall(r'^\s+key: "', matrix_stage_block, re.M)) == 17
+
+
 def test_agent_live_runs_are_server_owned_and_reattachable(monkeypatch):
     requests = []
 
@@ -308,15 +402,78 @@ def test_agent_chat_page_exposes_grounded_conversation_controls():
     assert 'id="agent-chat-query"' in index_html
     assert 'id="agent-chat-backend"' in index_html
     assert 'id="agent-chat-show-trace"' in index_html
+    assert 'id="agent-chat-max-hops" type="number" min="1" max="8" value="6"' in index_html
+    assert 'id="agent-chat-max-tools" type="number" min="1" max="6" value="4"' in index_html
+    assert 'id="agent-chat-memory-enabled" type="checkbox" checked' in index_html
+    assert 'id="agent-chat-clear-memory"' in index_html
+    assert 'id="agent-chat-release-status"' in index_html
+    assert "What input voltage range does the CA-U5 power supply accept?" in index_html
+    assert 'id="agent-max-hops" type="number" min="1" max="8" value="6"' in index_html
     assert "Show live retrieval trace" in index_html
     assert "/local/agent-chat/run" in app_js
     assert "/local/agent-chat/current" in app_js
+    assert "/local/agent-chat/session" in app_js
+    assert 'tool === "manuals_rag" ? "Manuals RAG" : "Calculator"' in app_js
+    assert "Accepted ${validation.completed}/${validation.total} on LangGraph and LlamaIndex" in app_js
     assert "sendAgentChatMessage" in app_js
     assert "hydrateAgentChatJob" in app_js
     assert "renderAgentChatTrace" in app_js
+    assert "function agentChecklist(run)" in app_js
+    assert "function renderAgentChecklist(run)" in app_js
+    assert 'aria-label="Agent checklist"' in app_js
+    assert '"in_progress"' in app_js
+    assert '"completed"' in app_js
+    assert '"pending"' in app_js
+    assert ".agent-checklist" in styles_css
     assert ".agent-chat-shell" in styles_css
     assert ".agent-chat-composer" in styles_css
     assert "#agent-chat.tab-panel.active" in styles_css
+
+
+def test_agent_chat_session_memory_is_bounded_and_clearable():
+    with ui_server.AGENT_CHAT_SESSION_LOCK:
+        ui_server.AGENT_CHAT_SESSIONS.clear()
+    session = ui_server._agent_chat_session()
+    for index in range(25):
+        session = ui_server._update_agent_chat_session(
+            session["id"],
+            f"question {index}",
+            {"answer": f"answer {index}", "memory_updates": [f"memory {index}"]},
+            memory_enabled=True,
+        )
+
+    assert len(session["history"]) == 12
+    assert len(session["memory"]) == 20
+    assert session["memory"][0] == "memory 5"
+
+
+def test_agent_chat_job_carries_session_and_react_controls(monkeypatch):
+    class NoopThread:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def start(self):
+            pass
+
+    monkeypatch.setattr(ui_server, "Thread", NoopThread)
+    with ui_server.AGENT_LIVE_LOCK:
+        ui_server.AGENT_LIVE_JOBS.clear()
+    with ui_server.AGENT_CHAT_SESSION_LOCK:
+        ui_server.AGENT_CHAT_SESSIONS.clear()
+
+    job = ui_server._start_agent_live_job(
+        {
+            "query": "Use the manuals to answer this.",
+            "backends": ["langgraph_agent"],
+            "max_tool_calls": 5,
+            "memory_enabled": False,
+        },
+        surface="chat",
+    )
+
+    assert job["session_id"].startswith("agent-session-")
+    assert job["max_tool_calls"] == 5
+    assert job["memory_enabled"] is False
 
 
 def test_agent_chat_and_lab_reattach_to_their_own_latest_jobs():
@@ -403,6 +560,58 @@ def test_agent_evaluation_matrix_joins_question_rows_to_backend_results(monkeypa
     ]
 
 
+def test_agent_evaluation_matrix_omits_heavy_unrendered_artifact_fields(monkeypatch, tmp_path):
+    dataset = tmp_path / "agent-cases.jsonl"
+    report = tmp_path / "agent-report.json"
+    dataset.write_text(
+        ui_server.json.dumps({"case_id": "case-1", "query": "Question?"}) + "\n",
+        encoding="utf-8",
+    )
+    report.write_text(
+        ui_server.json.dumps(
+            {
+                "dataset": str(dataset),
+                "items": [
+                    {
+                        "case_id": "case-1",
+                        "agent_case_category": "exact_structured_lookup",
+                        "expected_evidence_graph": {"category": "exact_structured_lookup", "mode": "single"},
+                        "stage_snapshots": {"huge": "unused" * 1000},
+                        "baseline": {"results": ["unused"]},
+                        "langgraph": {
+                            "stage_snapshots": {"huge": "unused" * 1000},
+                            "results": ["unused"],
+                            "agent_evaluation": {
+                                "passed": True,
+                                "cells": {"tool_selection": {"status": "pass", "label": "PASS"}},
+                            },
+                            "answer": {"answer": "Supported answer"},
+                            "elapsed_ms": 123,
+                            "trace": {"steps": ["retrieve"]},
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "AGENT_MATRIX_REPORT", report)
+
+    result = ui_server._build_agent_matrix()["rows"][0]["result"]
+
+    assert result["langgraph"]["agent_evaluation"]["cells"]["tool_selection"]["status"] == "pass"
+    assert result["langgraph"]["answer"]["answer"] == "Supported answer"
+    assert result["langgraph"]["trace"] == {"steps": ["retrieve"]}
+    assert "stage_snapshots" not in result
+    assert "baseline" not in result
+    assert "stage_snapshots" not in result["langgraph"]
+    assert "results" not in result["langgraph"]
+    row = ui_server._build_agent_matrix()["rows"][0]
+    assert row["agent_case_category"] == "exact_structured_lookup"
+    assert row["expected_graph_mode"] == "single"
+
+
 def test_ingestion_ui_supports_multi_upload_filtering_and_step_details():
     app_js = (UI_DIR / "app.js").read_text()
     index_html = (UI_DIR / "index.html").read_text()
@@ -424,6 +633,51 @@ def test_ingestion_ui_supports_multi_upload_filtering_and_step_details():
     assert "detail_json" in app_js
     assert ".ingestion-step-track" in styles_css
     assert ".ingestion-step-detail" in styles_css
+
+
+def test_ingestion_ui_uses_sse_updates_with_polling_fallback_and_step_following():
+    app_js = (UI_DIR / "app.js").read_text()
+
+    assert "function watchIngestionRun(runId)" in app_js
+    assert "function applyIngestionSnapshot(snapshot)" in app_js
+    assert "new EventSource(`/local/ingestion-runs/" in app_js
+    assert 'source.addEventListener("ingestion-update", applySnapshot)' in app_js
+    assert "applyIngestionSnapshot(snapshot)" in app_js
+    assert "scheduleIngestionPoll(INGESTION_FALLBACK_POLL_MS)" in app_js
+    assert "state.ingestion.followProgress = true" in app_js
+    assert 'steps.find((step) => step.status === "running" || step.status === "failed")' in app_js
+    assert "setInterval(maybePollIngestion, 5000)" not in app_js
+
+
+def test_ingestion_sse_stream_emits_changed_snapshots_until_terminal(monkeypatch):
+    snapshots = iter([
+        {"run_id": "run-1", "status": "queued", "steps": []},
+        {"run_id": "run-1", "status": "running", "steps": [{"step_key": "parse", "status": "running"}]},
+        {"run_id": "run-1", "status": "completed", "steps": [{"step_key": "parse", "status": "completed"}]},
+    ])
+    latest = {"value": None}
+
+    def snapshot(_handler, _run_id):
+        try:
+            latest["value"] = next(snapshots)
+        except StopIteration:
+            pass
+        return latest["value"]
+
+    monkeypatch.setattr(UiHandler, "_query_ingestion_run_snapshot", snapshot)
+    monkeypatch.setattr(ui_server, "RUN_EVENT_POLL_SECONDS", 0.01)
+    monkeypatch.setattr(ui_server, "RUN_EVENT_STREAM_MAX_SECONDS", 1)
+    httpd = _serve(UiHandler)
+    try:
+        with urlopen(f"http://127.0.0.1:{httpd.server_port}/local/ingestion-runs/run-1/subscribe", timeout=5) as response:
+            body = response.read().decode("utf-8")
+        assert response.headers["Content-Type"] == "text/event-stream; charset=utf-8"
+        assert "event: snapshot" in body
+        assert body.count("event: ingestion-update") == 2
+        assert '"status":"running"' in body
+        assert '"status":"completed"' in body
+    finally:
+        httpd.shutdown()
 
 
 def test_question_matrix_loads_active_bank_and_latest_results(monkeypatch, tmp_path):
@@ -513,6 +767,522 @@ def test_question_matrix_loads_active_bank_and_latest_results(monkeypatch, tmp_p
     assert payload["rows"][0]["cells"]["answer"]["status"] == "fail"
     assert payload["rows"][0]["latest_result"]["answer"]["answer"] == "Reset the trigger signal error."
     assert payload["rows"][0]["latest_result"]["query_debug_result"]["answer"]["answer"] == "Reset the trigger signal error."
+
+
+def test_question_matrix_prefers_current_external_200_question_run(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    reports.mkdir()
+    bank = reports / "bank.jsonl"
+    bank.write_text("\n".join(ui_server.json.dumps({"case_id": f"old-{index}", "query": "old"}) for index in range(198)) + "\n", encoding="utf-8")
+    (reports / "retrieval_accuracy_question_bank_manifest.json").write_text(
+        ui_server.json.dumps(
+            {"question_bank": {"total_questions": 198, "datasets": [{"path": "test_reports/bank.jsonl", "status": "generated"}]}}
+        ),
+        encoding="utf-8",
+    )
+    cases = [{"case_id": f"current-{index}", "query": f"Current question {index}?"} for index in range(200)]
+    dataset = reports / "retrieval_eval_dataset_20260924_192816.jsonl"
+    dataset.write_text("\n".join(ui_server.json.dumps(case) for case in cases) + "\n", encoding="utf-8")
+    partial = reports / "retrieval_eval_results_20260924_192816.partial.jsonl"
+    partial.write_text(
+        "\n".join(
+            ui_server.json.dumps({"case": case, "evaluation": {"passed": True, "rank": 1}})
+            for case in cases[:2]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+
+    payload = ui_server._build_question_matrix()
+
+    assert payload["loaded_questions"] == 200
+    assert payload["current_run"]["id"] == "external-eval-20260924_192816"
+    assert payload["current_run"]["status"] == "running"
+    assert payload["current_run"]["completed"] == 2
+    assert payload["rows"][0]["latest_result"]["run_id"] == "20260924_192816"
+    assert payload["rows"][0]["cells"]["retrieval"]["status"] == "provisional"
+    assert payload["rows"][0]["cells"]["retrieval"]["final_status"] == "pass"
+    assert payload["rows"][2]["latest_result"] is None
+
+    (reports / "retrieval_eval_results_20260924_192816.jsonl").write_text(
+        "\n".join(
+            ui_server.json.dumps({"case": case, "evaluation": {"passed": True, "rank": 1}})
+            for case in cases
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    (reports / "retrieval_eval_summary_20260924_192816.json").write_text('{"total_queries":200}', encoding="utf-8")
+    reconciled = ui_server._build_question_matrix()
+
+    assert reconciled["current_run"]["status"] == "completed"
+    assert reconciled["rows"][0]["cells"]["retrieval"]["status"] == "pass"
+    assert "final_status" not in reconciled["rows"][0]["cells"]["retrieval"]
+
+
+def test_question_matrix_ignores_stale_partial_and_uses_latest_completed_run(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    reports.mkdir()
+    bank = reports / "bank.jsonl"
+    bank.write_text(ui_server.json.dumps({"case_id": "bank-case", "query": "Bank question?"}) + "\n", encoding="utf-8")
+    (reports / "retrieval_accuracy_question_bank_manifest.json").write_text(
+        ui_server.json.dumps(
+            {"question_bank": {"total_questions": 1, "datasets": [{"path": "test_reports/bank.jsonl", "status": "generated"}]}}
+        ),
+        encoding="utf-8",
+    )
+    stale_cases = [{"case_id": "stale-case", "query": "Abandoned question?"}]
+    stale_dataset = reports / "retrieval_eval_dataset_stale.jsonl"
+    stale_partial = reports / "retrieval_eval_results_stale.partial.jsonl"
+    stale_dataset.write_text(ui_server.json.dumps(stale_cases[0]) + "\n", encoding="utf-8")
+    stale_partial.write_text("", encoding="utf-8")
+    old = 1_600_000_000
+    import os
+    os.utime(stale_dataset, (old, old))
+    os.utime(stale_partial, (old, old))
+
+    completed_cases = [{"case_id": "done-case", "query": "Completed question?"}]
+    completed_dataset = reports / "retrieval_eval_dataset_done.jsonl"
+    completed_results = reports / "retrieval_eval_results_done.jsonl"
+    completed_summary = reports / "retrieval_eval_summary_done.json"
+    completed_dataset.write_text(ui_server.json.dumps(completed_cases[0]) + "\n", encoding="utf-8")
+    completed_results.write_text(
+        ui_server.json.dumps({"case": completed_cases[0], "evaluation": {"passed": True}}) + "\n",
+        encoding="utf-8",
+    )
+    completed_summary.write_text('{"total_queries":1}', encoding="utf-8")
+
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+
+    payload = ui_server._build_question_matrix()
+
+    assert payload["current_run"]["artifact_run_id"] == "done"
+    assert payload["current_run"]["status"] == "completed"
+    assert payload["rows"][0]["latest_result"]["run_id"] == "done"
+
+
+def test_external_evaluation_progress_events_are_change_driven_and_terminal(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    reports.mkdir()
+    cases = [{"case_id": f"case-{index}", "query": f"Question {index}?"} for index in range(3)]
+    dataset = reports / "retrieval_eval_dataset_live.jsonl"
+    dataset.write_text("\n".join(ui_server.json.dumps(case) for case in cases) + "\n", encoding="utf-8")
+    partial = reports / "retrieval_eval_results_live.partial.jsonl"
+    partial.write_text(ui_server.json.dumps({"case": cases[0], "evaluation": {"passed": True}}) + "\n", encoding="utf-8")
+    journal = ui_server.SQLiteEventJournal(tmp_path / "events.sqlite3")
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "UI_EVENT_JOURNAL", journal)
+    with ui_server.EXTERNAL_EVAL_LOCK:
+        ui_server.EXTERNAL_EVAL_OBSERVATIONS.clear()
+
+    run_id = "external-eval-live"
+    ui_server._sync_external_eval_event(run_id)
+    ui_server._sync_external_eval_event(run_id)
+    first_page = journal.replay(run_id)
+    assert len(first_page.events) == 1
+    assert first_page.events[0].phase == "evaluation_progress"
+    assert first_page.events[0].payload["completed_questions"] == 1
+    assert first_page.events[0].artifact_ref is None
+
+    (reports / "retrieval_eval_results_live.jsonl").write_text(
+        "\n".join(ui_server.json.dumps({"case": case, "evaluation": {"passed": True}}) for case in cases) + "\n",
+        encoding="utf-8",
+    )
+    (reports / "retrieval_eval_summary_live.json").write_text('{"total_queries":3}', encoding="utf-8")
+    ui_server._sync_external_eval_event(run_id)
+    final_page = journal.replay(run_id)
+    assert [event.phase for event in final_page.events] == ["evaluation_progress", "job_completed"]
+    assert final_page.events[-1].completed is True
+    assert final_page.events[-1].provisional is False
+    assert final_page.events[-1].artifact_ref == "test_reports/retrieval_eval_results_live.jsonl"
+    journal.close()
+
+
+def test_external_agent_matrix_artifacts_bridge_running_48_of_200_and_reconcile(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    artifacts = reports / "retrieval_improvement"
+    dataset_dir = tmp_path / "datasets"
+    artifacts.mkdir(parents=True)
+    dataset_dir.mkdir()
+    cases = [
+        {
+            "case_id": f"case-{index}",
+            "query": f"Question {index}?",
+            "expected_evidence_graph": {"category": "single_hop", "mode": "single"},
+        }
+        for index in range(200)
+    ]
+    dataset_path = dataset_dir / "heldout-v54.jsonl"
+    dataset_path.write_text("\n".join(ui_server.json.dumps(case) for case in cases) + "\n", encoding="utf-8")
+    digest = ui_server.hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    keys = [f"{digest}:case-{index}" for index in range(200)]
+
+    def item(index):
+        cells = {"tool_selection": {"status": "pass", "label": "PASS", "detail": "tool selected"}}
+        return {
+            "case_id": f"case-{index}",
+            "agent_case_category": "single_hop",
+            "langgraph": {"agent_evaluation": {"passed": True, "cells": ui_server.deepcopy(cells)}},
+            "llamaindex": {"agent_evaluation": {"passed": True, "cells": ui_server.deepcopy(cells)}},
+        }
+
+    def provenance(run_id, offset, ordered_keys):
+        return {
+            "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+            "run_id": run_id,
+            "dataset": {
+                "path": str(dataset_path),
+                "sha256": digest,
+                "offset": offset,
+                "limit": len(ordered_keys),
+                "ordered_case_keys": ordered_keys,
+            },
+        }
+
+    prior = provenance("agent_matrix_v54-first43", 0, keys[:43])
+    (artifacts / "agent_matrix_v54-first43.json").write_text(
+        ui_server.json.dumps(
+            {
+                **prior,
+                "complete": True,
+                "provenance": prior,
+                "case_count": 43,
+                "items": [item(index) for index in range(43)],
+                "process_exit_status": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    decoy = artifacts / "unrelated_historical_matrix.json"
+    decoy.write_text("{not-json", encoding="utf-8")
+
+    run_id = "agent_matrix_v54-remainder43-f5d8a11"
+    launch = provenance(run_id, 43, keys[43:])
+    (artifacts / f"{run_id}.launch.json").write_text(
+        ui_server.json.dumps({**launch, "state": "launched"}),
+        encoding="utf-8",
+    )
+    (artifacts / f"{run_id}.lock").write_text(
+        ui_server.json.dumps({"run_id": run_id, "pid": 12345}),
+        encoding="utf-8",
+    )
+    partial_items = [item(index) for index in range(43, 48)]
+    (artifacts / f"{run_id}.partial.json").write_text(
+        ui_server.json.dumps(
+            {
+                "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+                "run_id": run_id,
+                "complete": False,
+                "completed_cases": 5,
+                "expected_cases": 157,
+                "completed_case_keys": keys[43:48],
+                "provenance": launch,
+                "items": partial_items,
+            }
+        ),
+        encoding="utf-8",
+    )
+    live = {"value": True}
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "_agent_matrix_lock_is_live", lambda path, artifact_run_id: live["value"])
+    original_artifact_reader = ui_server._agent_matrix_artifact_json
+    inspected_paths = []
+
+    def tracking_artifact_reader(path):
+        inspected_paths.append(path)
+        return original_artifact_reader(path)
+
+    monkeypatch.setattr(ui_server, "_agent_matrix_artifact_json", tracking_artifact_reader)
+
+    snapshot = ui_server._external_agent_matrix_run()
+    assert snapshot["id"] == f"external-eval-{run_id}"
+    assert snapshot["status"] == "running"
+    assert snapshot["completed_questions"] == 48
+    assert snapshot["limit"] == 200
+    assert snapshot["segment_completed"] == 5
+    assert decoy not in inspected_paths
+    matrix = ui_server._build_agent_matrix()
+    assert matrix["active_job"]["id"] == snapshot["id"]
+    assert matrix["latest_job"]["id"] == snapshot["id"]
+    assert len(matrix["rows"]) == 200
+    assert matrix["rows"][0]["result"]["langgraph"]["agent_evaluation"]["cells"]["tool_selection"]["status"] == "pass"
+    live_cell = matrix["rows"][43]["result"]["langgraph"]["agent_evaluation"]["cells"]["tool_selection"]
+    assert live_cell["status"] == "provisional"
+    assert live_cell["final_status"] == "pass"
+
+    journal = ui_server.SQLiteEventJournal(tmp_path / "events.sqlite3")
+    monkeypatch.setattr(ui_server, "UI_EVENT_JOURNAL", journal)
+    with ui_server.EXTERNAL_EVAL_LOCK:
+        ui_server.EXTERNAL_EVAL_OBSERVATIONS.clear()
+    ui_server._sync_external_eval_event(snapshot["id"])
+    progress = journal.replay(snapshot["id"]).events
+    assert len(progress) == 1
+    assert progress[0].workflow == "agent_matrix"
+    assert progress[0].phase == "agent_matrix_progress"
+    assert progress[0].payload["completed_questions"] == 48
+
+    final_items = [item(index) for index in range(43, 200)]
+    (artifacts / f"{run_id}.json").write_text(
+        ui_server.json.dumps(
+            {
+                "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+                "run_id": run_id,
+                "complete": True,
+                "provenance": launch,
+                "case_count": 157,
+                "items": final_items,
+                "summary": {"langgraph": {"agent_matrix_passed": 157}},
+                "process_exit_status": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (artifacts / f"{run_id}.exit").write_text("0\n", encoding="utf-8")
+    live["value"] = False
+    reconciled = ui_server._external_agent_matrix_run(snapshot["id"])
+    assert reconciled["status"] == "completed"
+    assert reconciled["completed_questions"] == 200
+    final_matrix = ui_server._build_agent_matrix()
+    assert final_matrix["active_job"] is None
+    assert final_matrix["latest_job"]["status"] == "completed"
+    final_cell = final_matrix["rows"][43]["result"]["langgraph"]["agent_evaluation"]["cells"]["tool_selection"]
+    assert final_cell["status"] == "pass"
+    assert "final_status" not in final_cell
+    ui_server._sync_external_eval_event(snapshot["id"])
+    replay = journal.replay(snapshot["id"]).events
+    assert [event.phase for event in replay] == ["agent_matrix_progress", "job_completed"]
+    assert replay[-1].completed is True
+    journal.close()
+
+
+def test_agent_matrix_surfaces_latest_failed_external_run(monkeypatch):
+    snapshot = {
+        "id": "external-eval-agent_matrix_failed",
+        "status": "failed",
+        "completed_questions": 7,
+        "limit": 200,
+        "exit_code": 137,
+        "dataset_path": "tests/fixtures/heldout.jsonl",
+        "updated_at": "2026-09-28T19:58:19Z",
+    }
+    monkeypatch.setattr(ui_server, "_external_agent_matrix_run", lambda: snapshot)
+    monkeypatch.setattr(
+        ui_server,
+        "_external_agent_matrix_report",
+        lambda value: {"dataset": value["dataset_path"], "items": []},
+    )
+    monkeypatch.setattr(ui_server, "_read_jsonl", lambda path: [])
+
+    matrix = ui_server._build_agent_matrix()
+
+    assert matrix["active_job"] is None
+    assert matrix["latest_job"] == snapshot
+
+
+def test_external_agent_matrix_resume_surfaces_predecessor_partial_as_checkpoint(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    artifacts = reports / "retrieval_improvement"
+    datasets = tmp_path / "datasets"
+    artifacts.mkdir(parents=True)
+    datasets.mkdir()
+    cases = [{"case_id": f"case-{index}", "query": f"Question {index}?"} for index in range(8)]
+    dataset_path = datasets / "heldout-v99.jsonl"
+    dataset_path.write_text("\n".join(ui_server.json.dumps(case) for case in cases) + "\n", encoding="utf-8")
+    digest = ui_server.hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    keys = [f"{digest}:case-{index}" for index in range(8)]
+
+    def provenance(run_id, offset, ordered_keys, revision):
+        return {
+            "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+            "run_id": run_id,
+            "source": {"revision": revision, "dirty": False},
+            "dataset": {
+                "path": str(dataset_path),
+                "sha256": digest,
+                "offset": offset,
+                "limit": len(ordered_keys),
+                "ordered_case_keys": ordered_keys,
+            },
+        }
+
+    def item(index):
+        cells = {"tool_selection": {"status": "pass", "label": "PASS", "detail": "tool selected"}}
+        return {
+            "case_id": f"case-{index}",
+            "langgraph": {"agent_evaluation": {"passed": True, "cells": ui_server.deepcopy(cells)}},
+            "llamaindex": {"agent_evaluation": {"passed": True, "cells": ui_server.deepcopy(cells)}},
+        }
+
+    predecessor_id = "agent_matrix_v99"
+    predecessor = provenance(predecessor_id, 0, keys, "old-revision")
+    (artifacts / f"{predecessor_id}.launch.json").write_text(
+        ui_server.json.dumps({**predecessor, "state": "launched"}), encoding="utf-8"
+    )
+    (artifacts / f"{predecessor_id}.partial.json").write_text(
+        ui_server.json.dumps(
+            {
+                "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+                "run_id": predecessor_id,
+                "complete": False,
+                "completed_cases": 4,
+                "expected_cases": 8,
+                "completed_case_keys": keys[:4],
+                "provenance": predecessor,
+                "items": [item(index) for index in range(4)],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    current_id = "agent_matrix_v99-remainder-newrev"
+    current = provenance(current_id, 4, keys[4:], "new-revision")
+    current_launch_path = artifacts / f"{current_id}.launch.json"
+    current_launch_path.write_text(ui_server.json.dumps({**current, "state": "launched"}), encoding="utf-8")
+    (artifacts / f"{current_id}.partial.json").write_text(
+        ui_server.json.dumps(
+            {
+                "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+                "run_id": current_id,
+                "complete": False,
+                "completed_cases": 1,
+                "expected_cases": 4,
+                "completed_case_keys": keys[4:5],
+                "provenance": current,
+                "items": [item(4)],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "_agent_matrix_lock_is_live", lambda path, artifact_run_id: artifact_run_id == current_id)
+
+    snapshot = ui_server._external_agent_matrix_candidate(current_launch_path)
+    assert snapshot["checkpoint_report_path"].endswith(f"{predecessor_id}.partial.json")
+    assert snapshot["completed_questions"] == 5
+    report = ui_server._external_agent_matrix_report(snapshot)
+    by_case = {item["case_id"]: item for item in report["items"]}
+    assert by_case["case-3"]["_ui_artifact_state"] == "checkpoint"
+    assert by_case["case-3"]["_ui_source_revision"] == "old-revision"
+    assert by_case["case-4"]["_ui_artifact_state"] == "current"
+    assert report["summary"]["langgraph"]["cases"] == 1
+    assert report["summary"]["langgraph"]["agent_matrix_passed"] == 1
+
+
+def test_external_agent_matrix_excludes_stale_and_malformed_artifacts(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    artifacts = reports / "retrieval_improvement"
+    artifacts.mkdir(parents=True)
+    dataset = tmp_path / "dataset.jsonl"
+    dataset.write_text('{"case_id":"case-1","query":"Question?"}\n', encoding="utf-8")
+    digest = ui_server.hashlib.sha256(dataset.read_bytes()).hexdigest()
+    run_id = "stale-run"
+    launch = {
+        "artifact_schema_version": ui_server.AGENT_MATRIX_ARTIFACT_SCHEMA,
+        "run_id": run_id,
+        "state": "launched",
+        "dataset": {
+            "path": str(dataset),
+            "sha256": digest,
+            "offset": 0,
+            "limit": 1,
+            "ordered_case_keys": [f"{digest}:case-1"],
+        },
+    }
+    (artifacts / f"{run_id}.launch.json").write_text(ui_server.json.dumps(launch), encoding="utf-8")
+    (artifacts / f"{run_id}.lock").write_text(ui_server.json.dumps({"run_id": run_id, "pid": 1}), encoding="utf-8")
+    monkeypatch.setattr(ui_server, "MANUALS_ROOT", tmp_path)
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "_agent_matrix_lock_is_live", lambda path, artifact_run_id: False)
+    assert ui_server._external_agent_matrix_run() is None
+
+    (artifacts / f"{run_id}.partial.json").write_text('{"complete":false}', encoding="utf-8")
+    monkeypatch.setattr(ui_server, "_agent_matrix_lock_is_live", lambda path, artifact_run_id: True)
+    assert ui_server._external_agent_matrix_run() is None
+
+
+def test_external_agent_matrix_stops_after_newest_valid_terminal_candidate(monkeypatch, tmp_path):
+    reports = tmp_path / "test_reports"
+    artifacts = reports / "retrieval_improvement"
+    artifacts.mkdir(parents=True)
+    older = artifacts / "older.launch.json"
+    newer = artifacts / "newer.launch.json"
+    older.write_text("{}", encoding="utf-8")
+    newer.write_text("{}", encoding="utf-8")
+    os.utime(older, (1, 1))
+    os.utime(newer, (2, 2))
+    calls = []
+
+    def candidate(path):
+        calls.append(path.name)
+        if path == newer:
+            return {"artifact_run_id": "newer", "status": "completed"}
+        raise AssertionError("older history should not be parsed after the newest valid result")
+
+    monkeypatch.setattr(ui_server, "TEST_REPORTS_DIR", reports)
+    monkeypatch.setattr(ui_server, "_agent_matrix_lock_is_live", lambda path, artifact_run_id: False)
+    monkeypatch.setattr(ui_server, "_external_agent_matrix_candidate", candidate)
+
+    assert ui_server._external_agent_matrix_run()["artifact_run_id"] == "newer"
+    assert calls == ["newer.launch.json"]
+
+
+def test_external_agent_matrix_lock_requires_live_validated_writer(tmp_path):
+    run_id = "live-lock-run"
+    lock_path = tmp_path / f"{run_id}.lock"
+    script = (
+        "import fcntl,json,os,sys,time;"
+        "path=sys.argv[1];run_id=sys.argv[2];"
+        "handle=open(path,'w+',encoding='utf-8');"
+        "fcntl.flock(handle.fileno(),fcntl.LOCK_EX);"
+        "handle.write(json.dumps({'run_id':run_id,'pid':os.getpid()}));"
+        "handle.flush();os.fsync(handle.fileno());"
+        "print('ready',flush=True);time.sleep(30)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path), run_id, "compare_agentic_retrieval.py"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        assert ui_server._agent_matrix_lock_is_live(lock_path, run_id) is True
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert ui_server._agent_matrix_lock_is_live(lock_path, run_id) is False
+
+
+def test_external_agent_matrix_lock_resolves_container_pid_namespace(tmp_path):
+    run_id = "container-lock-run"
+    lock_path = tmp_path / f"{run_id}.lock"
+    script = (
+        "import fcntl,json,sys,time;"
+        "path=sys.argv[1];run_id=sys.argv[2];"
+        "handle=open(path,'w+',encoding='utf-8');"
+        "fcntl.flock(handle.fileno(),fcntl.LOCK_EX);"
+        "handle.write(json.dumps({'run_id':run_id,'pid':999999999}));"
+        "handle.flush();print('ready',flush=True);time.sleep(30)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(lock_path), run_id, "compare_agentic_retrieval.py"],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        assert ui_server._agent_matrix_lock_is_live(lock_path, run_id) is True
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+    assert ui_server._agent_matrix_lock_is_live(lock_path, run_id) is False
 
 
 def test_question_matrix_qualifies_duplicate_case_ids_by_dataset(monkeypatch, tmp_path):
@@ -960,7 +1730,8 @@ def test_question_matrix_job_preserves_failed_answer_row_for_polling(monkeypatch
     assert job["current_row_key"] == "test_reports/dataset.jsonl::case-1"
     assert job["current_question_number"] == 1
     assert "expected_terms_missing" in job["error"]
-    assert job["events"][-2]["event"] == "job_stopped_on_answer_failure"
+    assert [event["event"] for event in job["events"][:2]] == ["job_queued", "job_started"]
+    assert job["events"][-1]["event"] == "job_stopped_on_answer_failure"
 
 
 def test_question_matrix_retrieval_column_uses_retrieval_only(monkeypatch, tmp_path):

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Manuals RAG Console</title>
-    <link rel="stylesheet" href="/styles.css?v=20260911-agent-chat" />
+    <link rel="stylesheet" href="/styles.css?v=20260929-agent-repair-handoff" />
   </head>
   <body>
     <main class="app-shell">
@@ -14,42 +14,77 @@
           <p id="connection-status">Connecting to API...</p>
         </div>
         <nav class="tabs" aria-label="Views">
-          <button class="tab active" data-tab="matrix">Eval Matrix</button>
+          <button class="tab active" data-tab="evaluation">Evaluation</button>
           <button class="tab" data-tab="agent-chat">Agent</button>
           <button class="tab" data-tab="search">Search</button>
-          <button class="tab" data-tab="agent-lab">Agent Lab</button>
           <button class="tab" data-tab="ingestion">Ingestion</button>
           <button class="tab" data-tab="history">Run History</button>
         </nav>
       </header>
 
-      <section id="matrix" class="tab-panel active">
-        <section class="panel">
+      <section class="production-readiness" aria-labelledby="production-readiness-heading">
+        <header class="production-readiness-header">
+          <div>
+            <span class="readiness-eyebrow">Release path</span>
+            <h2 id="production-readiness-heading">Production readiness</h2>
+          </div>
+          <p id="production-readiness-summary" aria-live="polite">Loading verified readiness evidence…</p>
+        </header>
+        <div id="production-readiness-timeline" class="readiness-timeline" aria-live="polite">
+          <div class="readiness-loading">Synchronizing readiness gates…</div>
+        </div>
+      </section>
+
+      <section id="evaluation" class="tab-panel active">
+        <header class="panel evaluation-workspace-header">
+          <div>
+            <h2>Evaluation workspace</h2>
+            <p class="muted">Question-bank diagnostics, live agent traces, and agent scoring in one workspace.</p>
+          </div>
+          <nav class="evaluation-jump-links" aria-label="Evaluation workspace sections">
+            <a href="#agent-matrix-workspace">Current agent matrix</a>
+            <a href="#research-agent-matrix-workspace">Research-agent acceptance</a>
+            <a href="#onsite-agent-eval">Keyence onsite evaluation</a>
+            <a href="#question-matrix-workspace">Question matrix</a>
+            <a href="#agent-lab">Live agent lab</a>
+          </nav>
+        </header>
+        <section id="question-matrix-workspace" class="panel evaluation-section">
           <div class="section-heading">
             <h2>Eval Matrix</h2>
             <span id="matrix-run-id" class="muted">Loading question-bank matrix...</span>
           </div>
-          <div class="matrix-actions">
-            <button id="matrix-run-all-bank" type="button">Run All Bank</button>
-            <label>
-              Column
-              <select id="matrix-column"></select>
-            </label>
-            <button id="matrix-run-column" type="button">Evaluate Column</button>
-            <label class="inline-check">
-              <input id="matrix-use-model-judge" type="checkbox" />
-              <span>Use diagnostic model judge for answer information</span>
-            </label>
-            <label class="inline-check">
-              <input id="matrix-stop-on-answer-failure" type="checkbox" checked />
-              <span>Stop on first answer failure</span>
-            </label>
-            <button id="matrix-refresh" type="button">Refresh</button>
-            <button id="matrix-clear-results" type="button">Clear Results</button>
-            <button id="matrix-stop" type="button" disabled>Stop</button>
-          </div>
-          <details class="matrix-generation-controls" open>
-            <summary>Question generation</summary>
+          <section id="matrix-run-overview" class="matrix-run-overview idle" aria-live="polite">
+            <div>
+              <span class="run-overview-eyebrow">Current activity</span>
+              <strong>No evaluation is running</strong>
+              <small>Start a matrix run or refresh to synchronize.</small>
+            </div>
+          </section>
+          <details class="evaluation-disclosure matrix-run-controls">
+            <summary><span>Run controls</span><small>Start, refresh, or stop an evaluation</small></summary>
+            <div class="matrix-actions">
+              <button id="matrix-run-all-bank" type="button">Run All Bank</button>
+              <label>
+                Column
+                <select id="matrix-column"></select>
+              </label>
+              <button id="matrix-run-column" type="button">Evaluate Column</button>
+              <label class="inline-check">
+                <input id="matrix-use-model-judge" type="checkbox" />
+                <span>Use diagnostic model judge for answer information</span>
+              </label>
+              <label class="inline-check">
+                <input id="matrix-stop-on-answer-failure" type="checkbox" checked />
+                <span>Stop on first answer failure</span>
+              </label>
+              <button id="matrix-refresh" type="button">Refresh</button>
+              <button id="matrix-clear-results" type="button">Clear Results</button>
+              <button id="matrix-stop" type="button" disabled>Stop</button>
+            </div>
+          </details>
+          <details class="matrix-generation-controls evaluation-disclosure">
+            <summary><span>Question generation</span><small>Create or reset source-backed questions</small></summary>
             <div class="matrix-generation-grid">
               <label data-generation-field="always">
                 Type
@@ -107,43 +142,62 @@
               </div>
             </div>
           </details>
-          <div id="matrix-action-status" class="empty-state">No matrix job running.</div>
-          <div class="matrix-view-controls">
-            <label>
-              Find
-              <input id="matrix-filter-text" placeholder="Question, dataset, source, answer..." />
-            </label>
-            <label>
-              Run or Analysis
-              <input id="matrix-filter-run" placeholder="Run id, live job id, dataset..." />
-            </label>
-            <label>
-              Type
-              <select id="matrix-filter-type">
-                <option value="">All types</option>
-                <option value="single">Single</option>
-                <option value="multi_step">Multi-step</option>
-                <option value="multi_doc">Multi-doc</option>
-              </select>
-            </label>
-            <label>
-              Any Stage
-              <select id="matrix-filter-status">
-                <option value="">Any status</option>
-                <option value="pass">Pass</option>
-                <option value="fail">Fail</option>
-                <option value="blank">Blank</option>
-              </select>
-            </label>
-            <button id="matrix-clear-filters" type="button">Clear Filters</button>
-          </div>
-          <details class="matrix-column-picker">
-            <summary>Columns and stage filters</summary>
-            <div id="matrix-column-picker"></div>
+          <details class="evaluation-disclosure matrix-activity-disclosure">
+            <summary><span>Live activity</span><small>Recent events and generated questions</small></summary>
+            <div id="matrix-action-status" class="empty-state">No matrix job running.</div>
           </details>
+          <details class="evaluation-disclosure matrix-view-disclosure">
+            <summary><span>Find and filter</span><small>Narrow rows or choose visible stages</small></summary>
+            <div class="matrix-view-controls">
+              <label>
+                Find
+                <input id="matrix-filter-text" placeholder="Question, dataset, source, answer..." />
+              </label>
+              <label>
+                Run or Analysis
+                <input id="matrix-filter-run" placeholder="Run id, live job id, dataset..." />
+              </label>
+              <label>
+                Type
+                <select id="matrix-filter-type">
+                  <option value="">All types</option>
+                  <option value="single">Single</option>
+                  <option value="multi_step">Multi-step</option>
+                  <option value="multi_doc">Multi-doc</option>
+                </select>
+              </label>
+              <label>
+                Any Stage
+                <select id="matrix-filter-status">
+                  <option value="">Any status</option>
+                  <option value="pass">Pass</option>
+                  <option value="fail">Fail</option>
+                  <option value="blank">Blank</option>
+                </select>
+              </label>
+              <button id="matrix-clear-filters" type="button">Clear Filters</button>
+            </div>
+            <details class="matrix-column-picker">
+              <summary>Columns and stage filters</summary>
+              <div id="matrix-column-picker"></div>
+            </details>
+          </details>
+          <div class="matrix-progress-heading">
+            <div>
+              <h3>Question-pipeline diagnostics</h3>
+              <p>Only stages scored by the selected run are shown. Unscored stages stay hidden until an evaluation records a result for them.</p>
+            </div>
+            <small>Swipe to see scored stages</small>
+          </div>
           <div id="matrix-summary" class="matrix-summary empty-state">No evaluation loaded.</div>
-          <div id="matrix-table"></div>
-          <div id="matrix-detail"></div>
+          <details class="evaluation-disclosure matrix-results-disclosure" open>
+            <summary><span>Matrix rows</span><small>Scored columns only · tap a row for details</small></summary>
+            <div id="matrix-table" class="matrix-table-shell"></div>
+          </details>
+          <details class="evaluation-disclosure matrix-detail-disclosure">
+            <summary><span>Selected question details</span><small>Evidence, stage outcomes, and live events</small></summary>
+            <div id="matrix-detail"></div>
+          </details>
         </section>
       </section>
 
@@ -152,7 +206,8 @@
           <header class="panel agent-chat-header">
             <div>
               <h2>Manuals Agent</h2>
-              <p class="muted">Ask a technical question and get a grounded answer with source citations. Each question is independently verified against the selected corpus.</p>
+              <p class="muted">A tool-using ReAct agent that can remember session context, call the grounded manuals RAG agent multiple times, calculate from retrieved values, and return source citations.</p>
+              <p id="agent-chat-release-status" class="muted">Loading current acceptance and enablement status…</p>
             </div>
             <div class="agent-chat-actions">
               <span id="agent-chat-status" class="status-pill">Ready</span>
@@ -176,8 +231,24 @@
               </label>
               <label>
                 Maximum hops
-                <input id="agent-chat-max-hops" type="number" min="1" max="8" value="4" />
+                <input id="agent-chat-max-hops" type="number" min="1" max="8" value="6" />
               </label>
+              <label>
+                Maximum tool calls
+                <input id="agent-chat-max-tools" type="number" min="1" max="6" value="4" />
+              </label>
+              <label>
+                Maximum wait (seconds)
+                <input id="agent-chat-max-wait" type="number" min="15" max="900" step="15" value="300" />
+              </label>
+              <label class="inline-check agent-chat-memory-toggle">
+                <input id="agent-chat-memory-enabled" type="checkbox" checked />
+                <span>Use session memory</span>
+              </label>
+              <div class="agent-chat-memory-control">
+                <span id="agent-chat-memory-status" class="model-meta">Session memory empty</span>
+                <button id="agent-chat-clear-memory" class="secondary-button" type="button">Clear memory</button>
+              </div>
               <label class="inline-check agent-chat-trace-toggle">
                 <input id="agent-chat-show-trace" type="checkbox" checked />
                 <span>Show live retrieval trace</span>
@@ -190,7 +261,7 @@
               <h3>What do you need to find?</h3>
               <p>Ask about setup, wiring, specifications, troubleshooting, compatibility, or procedures in the indexed manuals.</p>
               <div class="agent-chat-suggestions">
-                <button type="button" data-agent-suggestion="Which cable model connects the LJ-X8000 RS-232C port, and what is its connector orientation?">Find a cable and orientation</button>
+                <button type="button" data-agent-suggestion="What input voltage range does the CA-U5 power supply accept?">Check a power specification</button>
                 <button type="button" data-agent-suggestion="Compare the key commissioning requirements for the SV2 and LJ-S8000 systems.">Compare two products</button>
                 <button type="button" data-agent-suggestion="What should I check when a trigger signal error occurs?">Troubleshoot an error</button>
               </div>
@@ -209,14 +280,9 @@
       </section>
 
       <section id="agent-lab" class="tab-panel">
-        <section class="panel agent-lab-controls">
-          <div class="section-heading">
-            <div>
-              <h2>Live Agent Retrieval Lab</h2>
-              <p class="muted">Watch planning, strategy selection, dependent-query refinement, evidence sufficiency, recovery, and answer generation as they happen.</p>
-            </div>
-            <span id="agent-lab-status" class="status-pill">Ready</span>
-          </div>
+        <details class="panel agent-lab-controls evaluation-section evaluation-disclosure">
+          <summary><span>Live Agent Retrieval Lab</span><span id="agent-lab-status" class="status-pill">Ready</span></summary>
+          <p class="muted">Watch planning, strategy selection, dependent-query refinement, evidence sufficiency, recovery, and answer generation as they happen.</p>
           <div class="agent-control-grid">
             <label class="agent-query-field">
               Multi-hop question
@@ -236,35 +302,62 @@
             </label>
             <label>
               Maximum hops
-              <input id="agent-max-hops" type="number" min="1" max="8" value="4" />
+              <input id="agent-max-hops" type="number" min="1" max="8" value="6" />
             </label>
             <button id="run-agent-test" type="button">Run Live Test</button>
           </div>
-        </section>
-        <section id="agent-results" class="agent-results" aria-live="polite">
-          <div class="empty-state">Run a question to compare the agent backends and inspect every retrieval hop.</div>
-        </section>
-        <section class="panel agent-matrix-panel">
-          <div class="section-heading">
-            <div>
-              <h2>Agent Evaluation Matrix</h2>
-              <p class="muted">Each row is a test question. Columns isolate tool routing, retrieval coverage, reasoning dependencies, evidence sufficiency, grounded synthesis, and operating cost.</p>
-            </div>
-            <span id="agent-matrix-status" class="status-pill">Not run</span>
-          </div>
-          <div class="matrix-actions">
-            <label>Dataset <input id="agent-matrix-dataset" value="tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl" /></label>
-            <label>Questions <input id="agent-matrix-limit" type="number" min="1" max="1000" value="48" /></label>
-            <label>Max hops <input id="agent-matrix-hops" type="number" min="1" max="8" value="6" /></label>
-            <label>Corpus <input id="agent-matrix-corpus" value="manuals_vendor_keyence" /></label>
-            <label class="inline-check"><input id="agent-matrix-no-llm" type="checkbox" /><span>Deterministic planners</span></label>
-            <button id="run-agent-matrix" type="button">Run Agent Matrix</button>
-            <button id="refresh-agent-matrix" type="button">Refresh</button>
-          </div>
+        </details>
+        <details id="agent-results-disclosure" class="panel evaluation-disclosure agent-results-disclosure">
+          <summary><span>Live agent trace</span><small>Planning, retrieval hops, verification, and answer</small></summary>
+          <section id="agent-results" class="agent-results" aria-live="polite">
+            <div class="empty-state">Run a question to compare the agent backends and inspect every retrieval hop.</div>
+          </section>
+        </details>
+        <details id="agent-matrix-workspace" class="panel agent-matrix-panel evaluation-section evaluation-disclosure" open>
+          <summary><span>Current Agent Evaluation Matrix</span><span id="agent-matrix-status" class="status-pill">Loading</span></summary>
+          <p class="muted">Each row is a test question. Columns isolate tool routing, retrieval coverage, reasoning dependencies, evidence sufficiency, grounded synthesis, and operating cost.</p>
           <div id="agent-matrix-summary" class="matrix-summary empty-state">No agent evaluation loaded.</div>
-          <div id="agent-matrix-table"></div>
+          <div id="agent-matrix-table" class="matrix-table-shell"></div>
           <div id="agent-matrix-detail"></div>
-        </section>
+          <details class="evaluation-disclosure agent-matrix-controls">
+            <summary><span>Run controls</span><small>Start or refresh an agent matrix</small></summary>
+            <div class="matrix-actions">
+              <label>Dataset <input id="agent-matrix-dataset" value="tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl" /></label>
+              <label>Questions <input id="agent-matrix-limit" type="number" min="1" max="1000" value="48" /></label>
+              <label>Max hops <input id="agent-matrix-hops" type="number" min="1" max="8" value="6" /></label>
+              <label>Corpus <input id="agent-matrix-corpus" value="manuals_vendor_keyence" /></label>
+              <label class="inline-check"><input id="agent-matrix-no-llm" type="checkbox" /><span>Deterministic planners</span></label>
+              <button id="run-agent-matrix" type="button">Run Agent Matrix</button>
+              <button id="refresh-agent-matrix" type="button">Refresh</button>
+              <button id="replay-agent-matrix-fixture" class="secondary-button" type="button">Replay Live Fixture</button>
+            </div>
+          </details>
+        </details>
+        <details id="research-agent-matrix-workspace" class="panel agent-matrix-panel evaluation-section evaluation-disclosure" open>
+          <summary><span>Evidence-Aware Research-Agent Matrix</span><span id="research-agent-matrix-status" class="status-pill">Not run</span></summary>
+          <p class="muted">This is the acceptance matrix for the additional ReAct controller: 18 deterministic controller-contract cases plus 3 live-corpus cases. Contract validation executes the real loop; live rows remain explicitly not-run until both production backends are exercised.</p>
+          <div id="research-agent-matrix-summary" class="matrix-summary empty-state">No research-agent evaluation artifact loaded.</div>
+          <div id="research-agent-matrix-table" class="matrix-table-shell"></div>
+          <div class="matrix-actions">
+            <label>Layer
+              <select id="research-agent-matrix-layer"><option value="all">All 21 cases</option><option value="controller_contract">18 controller cases</option><option value="live_corpus">3 live cases</option></select>
+            </label>
+            <button id="run-research-agent-matrix" type="button">Run Research-Agent Matrix</button>
+            <button id="refresh-research-agent-matrix" type="button">Refresh</button>
+          </div>
+        </details>
+        <details id="onsite-agent-eval" class="panel agent-matrix-panel evaluation-section evaluation-disclosure" open>
+          <summary><span>Keyence Onsite Agent Evaluation</span><span id="onsite-agent-eval-status" class="status-pill">Not run</span></summary>
+          <p class="muted">Source-anchored installation, setup, troubleshooting, and integration questions run through the same ReAct Agent endpoint as the Agent page. Both retrieval backends are scored for a grounded answer and a citation to the expected manual. This suite is separate from the existing matrices.</p>
+          <div id="onsite-agent-eval-summary" class="matrix-summary empty-state">Loading onsite question bank…</div>
+          <div class="matrix-actions">
+            <label>Questions <input id="onsite-agent-eval-limit" type="number" min="1" value="20" /></label>
+            <button id="run-onsite-agent-eval" type="button">Run Onsite Evaluation</button>
+            <button id="refresh-onsite-agent-eval" type="button">Refresh</button>
+          </div>
+          <div id="onsite-agent-eval-table" class="matrix-table-shell"></div>
+          <div id="onsite-agent-eval-detail"></div>
+        </details>
       </section>
 
       <section id="search" class="tab-panel">
@@ -366,6 +459,6 @@
         </section>
       </section>
     </main>
-    <script src="/app.js?v=20260911-agent-chat"></script>
+    <script src="/app.js?v=20260929-agent-repair-handoff"></script>
   </body>
 </html>

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import fcntl
+import hashlib
 import os
 import json
 import re
@@ -24,6 +26,31 @@ from urllib.parse import parse_qs, urlparse
 
 import psycopg
 from psycopg.rows import dict_row
+
+try:
+    from .repair_store import get_case as _db_get_agent_repair_case, save_case as _db_save_agent_repair_case, enqueue_handoff as _db_enqueue_agent_repair_handoff
+    from .durable_journal import ProgressJsonlBridge, SQLiteEventJournal
+    from .run_registry import RunRegistry
+    from .sse_replay import (
+        ReplayRequestError,
+        encode_heartbeat,
+        encode_snapshot,
+        encode_sse,
+        envelope_from_persisted_row,
+        parse_replay_cursor,
+    )
+except ImportError:  # pragma: no cover - direct ``python apps/ui/server.py`` execution
+    from repair_store import get_case as _db_get_agent_repair_case, save_case as _db_save_agent_repair_case, enqueue_handoff as _db_enqueue_agent_repair_handoff
+    from durable_journal import ProgressJsonlBridge, SQLiteEventJournal
+    from run_registry import RunRegistry
+    from sse_replay import (
+        ReplayRequestError,
+        encode_heartbeat,
+        encode_snapshot,
+        encode_sse,
+        envelope_from_persisted_row,
+        parse_replay_cursor,
+    )
 
 
 API_BASE = os.getenv("MANUALS_RAG_API_BASE", "http://api:8600").rstrip("/")
@@ -85,13 +112,46 @@ RESULT_STAGE_STEPS = {
     "assemble_context",
 }
 AGENT_MATRIX_REPORT = TEST_REPORTS_DIR / "agent_evaluation_matrix_latest.json"
+RESEARCH_AGENT_MATRIX_REPORT = TEST_REPORTS_DIR / "research_agent_matrix_latest.json"
+ONSITE_AGENT_EVAL_DATASET = MANUALS_ROOT / "tests" / "fixtures" / "keyence_onsite_agent_eval_v2.jsonl"
+ONSITE_AGENT_EVAL_MANIFEST = MANUALS_ROOT / "tests" / "fixtures" / "keyence_onsite_agent_eval_v2.manifest.json"
+ONSITE_AGENT_EVAL_JOBS: dict[str, dict] = {}
+ONSITE_AGENT_EVAL_LOCK = Lock()
+RESEARCH_AGENT_MATRIX_DATASET = MANUALS_ROOT / "tests" / "fixtures" / "research_agent_validation_matrix_v1.jsonl"
+RESEARCH_AGENT_MATRIX_MANIFEST = MANUALS_ROOT / "tests" / "fixtures" / "research_agent_validation_matrix_v1.manifest.json"
 AGENT_MATRIX_JOBS: dict[str, dict] = {}
 AGENT_MATRIX_LOCK = Lock()
+RESEARCH_AGENT_MATRIX_JOBS: dict[str, dict] = {}
+RESEARCH_AGENT_MATRIX_LOCK = Lock()
 AGENT_LIVE_JOBS: dict[str, dict] = {}
 AGENT_LIVE_LOCK = Lock()
 AGENT_LIVE_LATEST_ID: str | None = None
 AGENT_LIVE_JOB_LIMIT = 10
+AGENT_CHAT_SESSIONS: dict[str, dict] = {}
+AGENT_CHAT_SESSION_LOCK = Lock()
+AGENT_CHAT_SESSION_LIMIT = 50
 UI_AUTH_TOKEN = os.getenv("MANUALS_RAG_AUTH_TOKEN", "admin-token")
+RUN_EVENT_REGISTRY = RunRegistry()
+RUN_EVENT_POLL_SECONDS = max(0.05, float(os.getenv("MANUALS_RAG_EVENT_POLL_SECONDS", "0.2")))
+RUN_EVENT_HEARTBEAT_SECONDS = max(1.0, float(os.getenv("MANUALS_RAG_EVENT_HEARTBEAT_SECONDS", "15")))
+RUN_EVENT_STREAM_MAX_SECONDS = max(1.0, float(os.getenv("MANUALS_RAG_EVENT_STREAM_MAX_SECONDS", "3600")))
+UI_EVENT_JOURNAL_PATH = os.getenv("MANUALS_RAG_UI_EVENT_JOURNAL")
+UI_EVENT_JOURNAL_MAX_EVENTS = max(100, int(os.getenv("MANUALS_RAG_UI_EVENT_MAX_EVENTS", "4000")))
+UI_EVENT_JOURNAL: SQLiteEventJournal | None = None
+UI_EVENT_JOURNAL_LOCK = Lock()
+EXTERNAL_EVAL_RUN_PREFIX = "external-eval-"
+# Legacy evaluators do not publish a durable lock that the UI can inspect.  A
+# partial file is therefore only evidence of an active run while it has been
+# updated recently.  Older partials are historical/incomplete artifacts and
+# must not be presented as a live evaluation.
+EXTERNAL_EVAL_ACTIVE_WINDOW_SECONDS = 15 * 60
+LOCAL_EVENT_RUN_PREFIXES = ("matrix-", "agent-run-", "agent-matrix-", EXTERNAL_EVAL_RUN_PREFIX)
+EXTERNAL_EVAL_OBSERVATIONS: dict[str, tuple[int, str]] = {}
+EXTERNAL_EVAL_FILE_COUNTS: dict[str, tuple[int, int, int]] = {}
+EXTERNAL_EVAL_LOCK = Lock()
+TERMINAL_RUN_STATUSES = {"completed", "succeeded", "failed", "cancelled", "canceled", "stopped"}
+PRODUCTION_ACCEPTANCE_GLOB = "production_acceptance*.json"
+METADATA_AUDIT_GLOB = "document_metadata_backfill_*literal.audit.json"
 
 
 class MatrixJobCancelled(RuntimeError):
@@ -100,6 +160,171 @@ class MatrixJobCancelled(RuntimeError):
 
 class MatrixAnswerFailure(RuntimeError):
     pass
+
+
+def _read_agent_repair_request(job_id: str) -> dict | None:
+    return _db_get_agent_repair_case(POSTGRES_DSN, job_id)
+
+
+def _save_agent_repair_request(job_id: str) -> dict:
+    """Freeze the server-owned run in the app database for gateway repair."""
+    existing = _read_agent_repair_request(job_id)
+    if existing:
+        return _db_enqueue_agent_repair_handoff(POSTGRES_DSN, job_id)
+    with AGENT_LIVE_LOCK:
+        job = deepcopy(AGENT_LIVE_JOBS.get(job_id))
+    if not job or job.get("surface") != "chat":
+        raise ValueError("Agent run not found. Only Agent page runs can be sent for repair.")
+    return _db_save_agent_repair_case(POSTGRES_DSN, job)
+
+
+def _agent_chat_session(session_id: str | None = None) -> dict:
+    """Return a bounded server-owned chat session; callers receive a copy."""
+    normalized = re.sub(r"[^a-zA-Z0-9_-]", "", str(session_id or ""))[:120]
+    with AGENT_CHAT_SESSION_LOCK:
+        if not normalized or normalized not in AGENT_CHAT_SESSIONS:
+            normalized = normalized or f"agent-session-{uuid.uuid4().hex[:16]}"
+            AGENT_CHAT_SESSIONS[normalized] = {
+                "id": normalized,
+                "history": [],
+                "memory": [],
+                "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+        while len(AGENT_CHAT_SESSIONS) > AGENT_CHAT_SESSION_LIMIT:
+            oldest = next(iter(AGENT_CHAT_SESSIONS))
+            if oldest == normalized:
+                break
+            AGENT_CHAT_SESSIONS.pop(oldest, None)
+        return deepcopy(AGENT_CHAT_SESSIONS[normalized])
+
+
+def _update_agent_chat_session(session_id: str, query: str, result: dict, *, memory_enabled: bool) -> dict:
+    with AGENT_CHAT_SESSION_LOCK:
+        session = AGENT_CHAT_SESSIONS.setdefault(
+            session_id,
+            {"id": session_id, "history": [], "memory": [], "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+        )
+        session["history"] = [
+            *list(session.get("history") or []),
+            {"role": "user", "content": query[:12000]},
+            {"role": "assistant", "content": str(result.get("answer") or "")[:12000]},
+        ][-12:]
+        if memory_enabled:
+            memory = list(session.get("memory") or [])
+            for item in result.get("memory_updates", []) or []:
+                value = str(item).strip()[:500]
+                if value and value not in memory:
+                    memory.append(value)
+            session["memory"] = memory[-20:]
+        session["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        return deepcopy(session)
+
+
+def _ui_event_journal() -> SQLiteEventJournal:
+    """Open the private UI journal lazily; importing this module creates no files."""
+    global UI_EVENT_JOURNAL
+    with UI_EVENT_JOURNAL_LOCK:
+        if UI_EVENT_JOURNAL is None:
+            UI_EVENT_JOURNAL = SQLiteEventJournal(
+                Path(UI_EVENT_JOURNAL_PATH) if UI_EVENT_JOURNAL_PATH else TEST_REPORTS_DIR / ".ui_run_events.sqlite3",
+                max_events_per_run=UI_EVENT_JOURNAL_MAX_EVENTS,
+            )
+        return UI_EVENT_JOURNAL
+
+
+def _is_component_event_run(run_id: str) -> bool:
+    return run_id.startswith(LOCAL_EVENT_RUN_PREFIXES)
+
+
+def _component_run_snapshot(run_id: str) -> dict | None:
+    if run_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+        return _external_eval_run(run_id)
+    if run_id.startswith("agent-matrix-"):
+        with AGENT_MATRIX_LOCK:
+            job = deepcopy(AGENT_MATRIX_JOBS.get(run_id))
+        return job
+    if run_id.startswith("agent-run-"):
+        with AGENT_LIVE_LOCK:
+            job = deepcopy(AGENT_LIVE_JOBS.get(run_id))
+        return job
+    if run_id.startswith("matrix-"):
+        _load_question_matrix_jobs_if_needed()
+        with MATRIX_JOBS_LOCK:
+            job = deepcopy(MATRIX_JOBS.get(run_id))
+        return job
+    return None
+
+
+def _component_workflow(run_id: str, snapshot: dict | None = None) -> str:
+    if run_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+        return str((snapshot or {}).get("workflow") or "evaluation")
+    if run_id.startswith("agent-matrix-"):
+        return "agent_matrix"
+    if run_id.startswith("agent-run-"):
+        return "agent_chat" if (snapshot or {}).get("surface") == "chat" else "agent_lab"
+    return "question_matrix"
+
+
+def _publish_component_event(
+    run_id: str,
+    *,
+    workflow: str,
+    phase: str,
+    status: str,
+    entity_type: str = "run",
+    entity_id: str | None = None,
+    provisional: bool = True,
+    payload: dict | None = None,
+    total: int | None = None,
+    artifact_ref: str | None = None,
+) -> None:
+    completed = status.lower() in TERMINAL_RUN_STATUSES
+    event = _ui_event_journal().publish(
+        run_id=run_id,
+        workflow=workflow,
+        phase=phase,
+        entity_type=entity_type,
+        entity_id=entity_id or run_id,
+        status=status,
+        completed=completed,
+        total=total,
+        provisional=provisional and not completed,
+        payload=payload or {},
+        artifact_ref=artifact_ref,
+    )
+    RUN_EVENT_REGISTRY.observe(
+        run_id,
+        workflow=workflow,
+        status=status,
+        last_sequence=event.sequence,
+        metadata=_component_run_snapshot(run_id) or {},
+    )
+
+
+def _try_publish_component_event(run_id: str, **kwargs: object) -> None:
+    """Keep observability failures from changing evaluator outcomes."""
+    try:
+        _publish_component_event(run_id, **kwargs)
+    except Exception as error:  # pragma: no cover - exercised through degraded-host behavior
+        print(
+            f"UI event journal publish failed for {run_id}: {error.__class__.__name__}: {error}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
+def _component_event_rows(run_id: str, *, after: int, limit: int) -> list[dict]:
+    page = _ui_event_journal().replay(run_id, after=after, limit=limit)
+    return [
+        {
+            "event_index": event.sequence,
+            "event_json": {"event": event.phase, **deepcopy(event.payload)},
+            "created_at": event.timestamp,
+            "envelope": event.to_dict(),
+        }
+        for event in page.events
+    ]
 
 
 class ManualsRagUiHandler(SimpleHTTPRequestHandler):
@@ -114,6 +339,12 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path.startswith("/local/agent-runs/repair-requests/"):
+            self._local_agent_repair_request(parsed.path.rsplit("/", 1)[-1])
+            return
+        if parsed.path == "/local/production-readiness":
+            self._local_production_readiness()
+            return
         if parsed.path == "/local/agent-chat/current":
             self._local_current_agent_chat_job()
             return
@@ -129,8 +360,20 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
         if parsed.path == "/local/agent-matrix":
             self._local_agent_matrix()
             return
+        if parsed.path.startswith("/local/research-agent-matrix/jobs/"):
+            self._local_research_agent_matrix_job(parsed.path.rsplit("/", 1)[-1])
+            return
+        if parsed.path == "/local/research-agent-matrix":
+            self._local_research_agent_matrix()
+            return
+        if parsed.path == "/local/onsite-agent-eval":
+            self._send_json_response(200, _build_onsite_agent_eval())
+            return
         if parsed.path.startswith("/local/question-matrix/jobs/"):
             self._local_question_matrix_job(parsed.path.rsplit("/", 1)[-1])
+            return
+        if parsed.path.startswith("/local/ingestion-runs/") and parsed.path.endswith("/subscribe"):
+            self._local_ingestion_run_stream(parsed.path.split("/")[-2])
             return
         if parsed.path == "/local/question-matrix":
             self._local_question_matrix()
@@ -151,6 +394,12 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
+        if parsed.path == "/local/agent-runs/repair-requests":
+            self._create_agent_repair_request()
+            return
+        if parsed.path == "/local/agent-chat/session":
+            self._agent_chat_session_control()
+            return
         if parsed.path == "/local/agent-chat/run":
             self._start_local_agent_chat_run()
             return
@@ -159,6 +408,17 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             return
         if parsed.path == "/local/agent-matrix/run":
             self._start_local_agent_matrix_run()
+            return
+        if parsed.path == "/local/research-agent-matrix/run":
+            self._start_local_research_agent_matrix_run()
+            return
+        if parsed.path == "/local/onsite-agent-eval/run":
+            try:
+                content_length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(content_length) if content_length else b"{}"
+                self._send_json_response(202, _start_onsite_agent_eval(json.loads(body.decode("utf-8") or "{}")))
+            except ValueError as error:
+                self._send_json_error(400, str(error))
             return
         if parsed.path == "/local/question-matrix/run":
             self._start_local_question_matrix_run()
@@ -260,30 +520,46 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             self.send_error(400, "run_id is required")
             return
         try:
-            after = max(0, int((query.get("after") or ["0"])[0]))
+            after = parse_replay_cursor(
+                self.headers.get("Last-Event-ID"),
+                (query.get("after") or [None])[0],
+            )
             limit = max(1, min(int((query.get("limit") or ["1000"])[0]), 2000))
-        except ValueError:
-            self.send_error(400, "after and limit must be integers")
+        except (ReplayRequestError, ValueError) as error:
+            self.send_error(400, str(error))
+            return
+        if parsed.path == "/local/run-events/subscribe":
+            self._local_run_event_stream(run_id, after=after, limit=limit)
+            return
+        if parsed.path != "/local/run-events":
+            self.send_error(404, "Not found")
             return
         try:
-            with psycopg.connect(POSTGRES_DSN, row_factory=dict_row) as conn:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        select event_index, event_json, created_at
-                        from app_run_events
-                        where run_id = %s
-                          and event_index > %s
-                          and coalesce(event_json #>> '{query_event,event}', '') <> 'llm_token'
-                        order by event_index asc
-                        limit %s
-                        """,
-                        (run_id, after, limit),
-                    )
-                    rows = cur.fetchall()
+            if _is_component_event_run(run_id):
+                if run_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+                    _sync_external_eval_event(run_id)
+                snapshot = _component_run_snapshot(run_id)
+                rows = _component_event_rows(run_id, after=after, limit=limit)
+                workflow = _component_workflow(run_id, snapshot)
+            else:
+                rows = self._query_run_events(run_id, after=after, limit=limit)
+                snapshot = self._query_run_snapshot(run_id)
+                workflow = str((snapshot or {}).get("run_type") or "application")
+                for row in rows:
+                    row["envelope"] = envelope_from_persisted_row(run_id, row, workflow=workflow).to_dict()
+            last_sequence = int(rows[-1]["event_index"]) if rows else after
+            RUN_EVENT_REGISTRY.observe(
+                run_id,
+                workflow=workflow,
+                status=str((snapshot or {}).get("status") or "unknown"),
+                last_sequence=last_sequence,
+                metadata=snapshot or {},
+            )
             payload = json.dumps(rows, default=str).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
+            self.send_header("X-Event-Replay-After", str(after))
+            self.send_header("X-Event-Replay-Cursor", str(last_sequence))
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self._write(payload)
@@ -294,6 +570,217 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
             self._write(payload)
+
+    def _query_run_events(self, run_id: str, *, after: int, limit: int) -> list[dict]:
+        """Read the inspected application-owned event schema without mutating it."""
+        with psycopg.connect(POSTGRES_DSN, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select event_index, event_json, created_at
+                    from app_run_events
+                    where run_id = %s
+                      and event_index > %s
+                      and coalesce(event_json #>> '{query_event,event}', '') <> 'llm_token'
+                    order by event_index asc
+                    limit %s
+                    """,
+                    (run_id, after, limit),
+                )
+                return [dict(row) for row in cur.fetchall()]
+
+    def _query_run_snapshot(self, run_id: str) -> dict | None:
+        with psycopg.connect(POSTGRES_DSN, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select id, run_type, status, progress_json, error, created_at, updated_at
+                    from app_runs
+                    where id = %s
+                    """,
+                    (run_id,),
+                )
+                row = cur.fetchone()
+                return dict(row) if row else None
+
+    def _query_ingestion_run_snapshot(self, run_id: str) -> dict | None:
+        """Read the current ingestion run and its ordered steps without mutating application state."""
+        with psycopg.connect(POSTGRES_DSN, row_factory=dict_row) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    select ir.id as run_id, ir.status, ir.failure_class, ir.failure_reason,
+                           ir.created_at, ir.updated_at, sd.id as document_id,
+                           sd.corpus_id, sd.source_filename, sd.ingest_status
+                    from ingestion_runs ir
+                    join source_documents sd on sd.id = ir.source_document_id
+                    where ir.id = %s
+                    """,
+                    (run_id,),
+                )
+                row = cur.fetchone()
+                if row is None:
+                    return None
+                snapshot = dict(row)
+                cur.execute(
+                    """
+                    select step_key, sequence, label, status, started_at, completed_at,
+                           duration_ms, detail_json, error
+                    from ingestion_run_steps
+                    where run_id = %s
+                    order by sequence
+                    """,
+                    (run_id,),
+                )
+                snapshot["steps"] = [dict(step) for step in cur.fetchall()]
+                return snapshot
+
+    def _local_ingestion_run_stream(self, run_id: str) -> None:
+        try:
+            snapshot = self._query_ingestion_run_snapshot(run_id)
+        except Exception as error:
+            self.send_error(500, f"Ingestion run lookup failed: {error.__class__.__name__}: {error}")
+            return
+        if snapshot is None:
+            self.send_error(404, "Ingestion run not found")
+            return
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        sequence = 1
+        started = time.monotonic()
+        last_write = started
+        previous_payload = json.dumps(snapshot, default=str, sort_keys=True, separators=(",", ":"))
+
+        def write_snapshot(event_name: str, payload: dict) -> bool:
+            body = json.dumps(payload, default=str, separators=(",", ":"))
+            return self._write(f"id: {sequence}\nevent: {event_name}\ndata: {body}\n\n".encode("utf-8"))
+
+        try:
+            if not write_snapshot("snapshot", snapshot):
+                return
+            if str(snapshot.get("status") or "").lower() in TERMINAL_RUN_STATUSES:
+                return
+            while time.monotonic() - started < RUN_EVENT_STREAM_MAX_SECONDS:
+                time.sleep(RUN_EVENT_POLL_SECONDS)
+                current = self._query_ingestion_run_snapshot(run_id)
+                if current is None:
+                    return
+                current_payload = json.dumps(current, default=str, sort_keys=True, separators=(",", ":"))
+                if current_payload != previous_payload:
+                    sequence += 1
+                    if not write_snapshot("ingestion-update", current):
+                        return
+                    previous_payload = current_payload
+                    last_write = time.monotonic()
+                    if str(current.get("status") or "").lower() in TERMINAL_RUN_STATUSES:
+                        return
+                elif time.monotonic() - last_write >= RUN_EVENT_HEARTBEAT_SECONDS:
+                    if not self._write(encode_heartbeat()):
+                        return
+                    last_write = time.monotonic()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:
+            error_payload = json.dumps(
+                {"detail": f"Ingestion event stream failed: {error.__class__.__name__}: {error}"},
+                separators=(",", ":"),
+            )
+            self._write(f"event: error\ndata: {error_payload}\n\n".encode("utf-8"))
+        finally:
+            self.close_connection = True
+
+    def _local_run_event_stream(self, run_id: str, *, after: int, limit: int) -> None:
+        try:
+            if run_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+                _sync_external_eval_event(run_id)
+            snapshot = (
+                _component_run_snapshot(run_id)
+                if _is_component_event_run(run_id)
+                else self._query_run_snapshot(run_id)
+            )
+        except Exception as error:
+            self.send_error(500, f"Run snapshot lookup failed: {error.__class__.__name__}: {error}")
+            return
+        if snapshot is None:
+            self.send_error(404, "Run not found")
+            return
+
+        workflow = (
+            _component_workflow(run_id, snapshot)
+            if _is_component_event_run(run_id)
+            else str(snapshot.get("run_type") or "application")
+        )
+        registry_snapshot = RUN_EVENT_REGISTRY.observe(
+            run_id,
+            workflow=workflow,
+            status=str(snapshot.get("status") or "unknown"),
+            last_sequence=after,
+            metadata=snapshot,
+        )
+        RUN_EVENT_REGISTRY.subscriber_opened(run_id)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Event-Replay-After", str(after))
+        self.end_headers()
+
+        cursor = after
+        started = time.monotonic()
+        last_write = started
+        try:
+            if not self._write(encode_snapshot(registry_snapshot.to_dict())):
+                return
+            while time.monotonic() - started < RUN_EVENT_STREAM_MAX_SECONDS:
+                if run_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+                    _sync_external_eval_event(run_id)
+                if _is_component_event_run(run_id):
+                    envelopes = list(_ui_event_journal().replay(run_id, after=cursor, limit=limit).events)
+                else:
+                    rows = self._query_run_events(run_id, after=cursor, limit=limit)
+                    envelopes = [envelope_from_persisted_row(run_id, row, workflow=workflow) for row in rows]
+                for envelope in envelopes:
+                    if not self._write(encode_sse(envelope)):
+                        return
+                    cursor = envelope.sequence
+                    last_write = time.monotonic()
+                snapshot = (
+                    _component_run_snapshot(run_id)
+                    if _is_component_event_run(run_id)
+                    else self._query_run_snapshot(run_id)
+                ) or snapshot
+                observed = RUN_EVENT_REGISTRY.observe(
+                    run_id,
+                    workflow=workflow,
+                    status=str(snapshot.get("status") or "unknown"),
+                    last_sequence=cursor,
+                    metadata=snapshot,
+                )
+                if observed.terminal and not envelopes:
+                    return
+                if time.monotonic() - last_write >= RUN_EVENT_HEARTBEAT_SECONDS:
+                    if not self._write(encode_heartbeat()):
+                        return
+                    last_write = time.monotonic()
+                time.sleep(RUN_EVENT_POLL_SECONDS)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception as error:
+            error_payload = json.dumps(
+                {"detail": f"Run event stream failed: {error.__class__.__name__}: {error}"},
+                separators=(",", ":"),
+            )
+            self._write(f"event: error\ndata: {error_payload}\n\n".encode("utf-8"))
+        finally:
+            RUN_EVENT_REGISTRY.subscriber_closed(run_id)
+            self.close_connection = True
 
     def _local_question_matrix(self) -> None:
         try:
@@ -321,6 +808,38 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             self._write(payload)
         except Exception as error:
             payload = dumps({"detail": f"Agent matrix lookup failed: {error.__class__.__name__}: {error}"}).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+
+    def _local_research_agent_matrix(self) -> None:
+        try:
+            payload = json.dumps(_build_research_agent_matrix(), default=str).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+        except Exception as error:
+            payload = dumps({"detail": f"Research-agent matrix lookup failed: {error.__class__.__name__}: {error}"}).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+
+    def _local_production_readiness(self) -> None:
+        try:
+            payload = json.dumps(_build_production_readiness(), default=str).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+        except Exception as error:
+            payload = dumps({"detail": f"Production readiness lookup failed: {error.__class__.__name__}: {error}"}).encode("utf-8")
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -369,6 +888,44 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self._write(payload)
+
+    def _local_agent_repair_request(self, job_id: str) -> None:
+        try:
+            request = _read_agent_repair_request(job_id)
+        except ValueError as error:
+            self._send_json_error(400, str(error))
+            return
+        except psycopg.Error as error:
+            self._send_json_error(503, f"Repair database unavailable: {error.__class__.__name__}")
+            return
+        if request is None:
+            self._send_json_error(404, "No repair request is saved for this run.")
+            return
+        self._send_json_response(200, request)
+
+    def _create_agent_repair_request(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+            if content_length < 1 or content_length > 4096:
+                raise ValueError("A small JSON request body is required.")
+            body = json.loads(self.rfile.read(content_length).decode("utf-8"))
+            request = _save_agent_repair_request(str(body.get("run_id") or ""))
+            self._send_json_response(201, request)
+        except (ValueError, json.JSONDecodeError) as error:
+            self._send_json_error(400, str(error))
+        except psycopg.Error as error:
+            self._send_json_error(503, f"Repair database unavailable: {error.__class__.__name__}")
+
+    def _send_json_response(self, status: int, data: dict) -> None:
+        payload = json.dumps(data).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self._write(payload)
+
+    def _send_json_error(self, status: int, detail: str) -> None:
+        self._send_json_response(status, {"detail": detail})
 
     def _start_local_agent_live_run(self) -> None:
         try:
@@ -422,11 +979,59 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self._write(payload)
 
+    def _agent_chat_session_control(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(content_length) if content_length else b"{}"
+            request = json.loads(body.decode("utf-8") or "{}")
+            action = str(request.get("action") or "new")
+            if action == "new":
+                session = _agent_chat_session()
+            elif action == "clear_memory":
+                session = _agent_chat_session(str(request.get("session_id") or ""))
+                with AGENT_CHAT_SESSION_LOCK:
+                    AGENT_CHAT_SESSIONS[session["id"]]["memory"] = []
+                    AGENT_CHAT_SESSIONS[session["id"]]["updated_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%SZ", time.gmtime()
+                    )
+                    session = deepcopy(AGENT_CHAT_SESSIONS[session["id"]])
+            else:
+                raise ValueError("Agent session action must be new or clear_memory.")
+            payload = json.dumps({"session": session}, default=str).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+        except ValueError as error:
+            payload = dumps({"detail": str(error)}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+
     def _local_agent_matrix_job(self, job_id: str) -> None:
-        with AGENT_MATRIX_LOCK:
-            job = dict(AGENT_MATRIX_JOBS.get(job_id) or {})
+        if job_id.startswith(EXTERNAL_EVAL_RUN_PREFIX):
+            job = dict(_external_agent_matrix_run(job_id) or {})
+        else:
+            with AGENT_MATRIX_LOCK:
+                job = dict(AGENT_MATRIX_JOBS.get(job_id) or {})
         if not job:
             self.send_error(404, "Agent matrix job not found")
+            return
+        payload = json.dumps(job, default=str).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self._write(payload)
+
+    def _local_research_agent_matrix_job(self, job_id: str) -> None:
+        with RESEARCH_AGENT_MATRIX_LOCK:
+            job = dict(RESEARCH_AGENT_MATRIX_JOBS.get(job_id) or {})
+        if not job:
+            self.send_error(404, "Research-agent matrix job not found")
             return
         payload = json.dumps(job, default=str).encode("utf-8")
         self.send_response(200)
@@ -455,6 +1060,32 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             self._write(payload)
         except Exception as error:
             payload = dumps({"detail": f"Agent matrix run failed to start: {error.__class__.__name__}: {error}"}).encode("utf-8")
+            self.send_response(500)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+
+    def _start_local_research_agent_matrix_run(self) -> None:
+        try:
+            content_length = int(self.headers.get("Content-Length") or "0")
+            body = self.rfile.read(content_length) if content_length else b"{}"
+            job = _start_research_agent_matrix_job(json.loads(body.decode("utf-8") or "{}"))
+            payload = json.dumps(job, default=str).encode("utf-8")
+            self.send_response(202)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+        except ValueError as error:
+            payload = dumps({"detail": str(error)}).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self._write(payload)
+        except Exception as error:
+            payload = dumps({"detail": f"Research-agent matrix run failed to start: {error.__class__.__name__}: {error}"}).encode("utf-8")
             self.send_response(500)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
@@ -628,18 +1259,138 @@ def _read_jsonl(path: Path) -> list[dict]:
     return rows
 
 
+def _external_agent_matrix_report(snapshot: dict) -> dict:
+    merged_items: dict[str, dict] = {}
+    summary: dict = {}
+    category_summary: dict = {}
+    checkpoint_path = snapshot.get("checkpoint_report_path")
+    if checkpoint_path:
+        checkpoint = _agent_matrix_artifact_json(MANUALS_ROOT / str(checkpoint_path)) or {}
+        checkpoint_limit = max(0, int(snapshot.get("segment_offset") or 0))
+        checkpoint_revision = str(((checkpoint.get("provenance") or {}).get("source") or {}).get("revision") or "")
+        for item in (checkpoint.get("items") or [])[:checkpoint_limit]:
+            if not isinstance(item, dict) or not item.get("case_id"):
+                continue
+            projected = deepcopy(item)
+            projected["_ui_artifact_state"] = "checkpoint"
+            projected["_ui_artifact_run_id"] = str(checkpoint.get("run_id") or "")
+            projected["_ui_source_revision"] = checkpoint_revision
+            merged_items[str(item["case_id"])] = projected
+    for relative_path in snapshot.get("report_paths") or []:
+        path = MANUALS_ROOT / str(relative_path)
+        report = _agent_matrix_artifact_json(path) or {}
+        for item in report.get("items") or []:
+            if isinstance(item, dict) and item.get("case_id"):
+                projected = deepcopy(item)
+                projected["_ui_artifact_state"] = (
+                    "current" if str(relative_path) == str(snapshot.get("results_path") or "") else "completed_segment"
+                )
+                projected["_ui_artifact_run_id"] = str(report.get("run_id") or "")
+                projected["_ui_source_revision"] = str(
+                    (((report.get("provenance") or {}).get("source") or {}).get("revision") or "")
+                )
+                merged_items[str(item["case_id"])] = projected
+        if report.get("complete"):
+            summary = deepcopy(report.get("summary") or summary)
+            category_summary = deepcopy(report.get("category_summary") or category_summary)
+    provisional_ids = set(snapshot.get("provisional_case_ids") or [])
+    if snapshot.get("status") == "running":
+        for case_id in provisional_ids:
+            item = merged_items.get(str(case_id)) or {}
+            for backend in ("langgraph", "llamaindex"):
+                cells = (((item.get(backend) or {}).get("agent_evaluation") or {}).get("cells") or {})
+                for cell in cells.values():
+                    if not isinstance(cell, dict) or cell.get("status") not in {"pass", "fail"}:
+                        continue
+                    cell["final_status"] = cell["status"]
+                    cell["status"] = "provisional"
+                    cell["label"] = f"{cell['final_status'].upper()}*"
+                    cell["detail"] = f"{cell.get('detail') or cell['final_status']} · provisional until terminal reconciliation"
+    category_counts: dict[str, int] = {}
+    for item in merged_items.values():
+        category = str(item.get("agent_case_category") or "unknown")
+        category_counts[category] = category_counts.get(category, 0) + 1
+    for backend in ("baseline", "langgraph", "llamaindex"):
+        backend_items = [
+            item.get(backend)
+            for item in merged_items.values()
+            if item.get("_ui_artifact_state") != "checkpoint" and isinstance(item.get(backend), dict)
+        ]
+        backend_summary = dict(summary.get(backend) or {})
+        backend_summary["cases"] = len(backend_items)
+        backend_summary["agent_matrix_passed"] = sum(
+            1 for item in backend_items if (item.get("agent_evaluation") or {}).get("passed")
+        )
+        summary[backend] = backend_summary
+    return {
+        "dataset": snapshot["dataset_path"],
+        "items": list(merged_items.values()),
+        "summary": summary,
+        "category_summary": category_summary,
+        "category_counts": category_counts,
+        "dataset_sha256": None,
+    }
+
+
+def _agent_matrix_ui_result(item: dict | None) -> dict | None:
+    """Project a persisted matrix item down to fields rendered by the browser.
+
+    Full evaluation artifacts include retrieval results and stage snapshots that can
+    make the 200-row response exceed 100 MB.  The matrix only needs terminal cells,
+    the generated answer, elapsed time, and the compact trace shown in row details.
+    """
+    if not isinstance(item, dict):
+        return None
+    projected = {
+        key: deepcopy(item[key])
+        for key in ("case_id", "query", "retrieval_task", "agent_case_category")
+        if key in item
+    }
+    projected["artifact_state"] = str(item.get("_ui_artifact_state") or "current")
+    projected["artifact_run_id"] = str(item.get("_ui_artifact_run_id") or "")
+    projected["source_revision"] = str(item.get("_ui_source_revision") or "")
+    for backend in ("langgraph", "llamaindex"):
+        result = item.get(backend)
+        if not isinstance(result, dict):
+            continue
+        projected[backend] = {
+            key: deepcopy(result[key])
+            for key in ("agent_evaluation", "answer", "elapsed_ms", "trace")
+            if key in result
+        }
+    return projected
+
+
 def _build_agent_matrix() -> dict:
-    report = _read_json(AGENT_MATRIX_REPORT) if AGENT_MATRIX_REPORT.exists() else {}
+    external_snapshot = _external_agent_matrix_run()
+    report = (
+        _external_agent_matrix_report(external_snapshot)
+        if external_snapshot is not None
+        else (_read_json(AGENT_MATRIX_REPORT) if AGENT_MATRIX_REPORT.exists() else {})
+    )
     dataset_value = str(report.get("dataset") or "tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl")
     dataset_path = Path(dataset_value)
     if not dataset_path.is_absolute():
         dataset_path = MANUALS_ROOT / dataset_path
     cases = _read_jsonl(dataset_path) if dataset_path.exists() else []
     report_items = {str(item.get("case_id") or ""): item for item in report.get("items") or []}
+    with AGENT_MATRIX_LOCK:
+        active_job = next(
+            (deepcopy(job) for job in AGENT_MATRIX_JOBS.values() if job.get("status") in {"queued", "running"}),
+            None,
+        )
+    if active_job is None and external_snapshot is not None and external_snapshot.get("status") == "running":
+        active_job = deepcopy(external_snapshot)
     rows = []
     for number, record in enumerate(cases, start=1):
         case = record.get("case") if isinstance(record.get("case"), dict) else record
         case_id = str(case.get("case_id") or f"question-{number}")
+        report_item = report_items.get(case_id)
+        report_graph = (
+            report_item.get("expected_evidence_graph")
+            if isinstance(report_item, dict) and isinstance(report_item.get("expected_evidence_graph"), dict)
+            else {}
+        )
         rows.append(
             {
                 "number": number,
@@ -649,9 +1400,15 @@ def _build_agent_matrix() -> dict:
                 "agent_case_category": (
                     (case.get("expected_evidence_graph") or {}).get("category")
                     or (case.get("source_metadata") or {}).get("agent_case_category")
+                    or (report_item or {}).get("agent_case_category")
+                    or report_graph.get("category")
                     or "unknown"
                 ),
-                "expected_graph_mode": (case.get("expected_evidence_graph") or {}).get("mode") or "",
+                "expected_graph_mode": (
+                    (case.get("expected_evidence_graph") or {}).get("mode")
+                    or report_graph.get("mode")
+                    or ""
+                ),
                 "expected_evidence_count": len(case.get("expected_evidence") or []),
                 "expected_document_count": len(
                     {
@@ -664,17 +1421,23 @@ def _build_agent_matrix() -> dict:
                     }
                     - {""}
                 ),
-                "result": report_items.get(case_id),
+                "result": _agent_matrix_ui_result(report_item),
             }
         )
     return {
         "schema": "manuals-rag-agent-evaluation-matrix-v2",
         "dataset": str(dataset_path.relative_to(MANUALS_ROOT)) if dataset_path.is_relative_to(MANUALS_ROOT) else str(dataset_path),
-        "generated_at": AGENT_MATRIX_REPORT.stat().st_mtime if AGENT_MATRIX_REPORT.exists() else None,
+        "generated_at": (
+            external_snapshot.get("updated_at")
+            if external_snapshot is not None
+            else (AGENT_MATRIX_REPORT.stat().st_mtime if AGENT_MATRIX_REPORT.exists() else None)
+        ),
         "summary": report.get("summary") or {},
         "category_summary": report.get("category_summary") or {},
         "category_counts": report.get("category_counts") or {},
         "dataset_sha256": report.get("dataset_sha256"),
+        "active_job": active_job,
+        "latest_job": deepcopy(external_snapshot) if external_snapshot is not None else None,
         "rows": rows,
         "layers": [
             "tool_selection",
@@ -688,13 +1451,155 @@ def _build_agent_matrix() -> dict:
     }
 
 
+def _latest_json(paths) -> tuple[Path | None, dict]:
+    candidates = []
+    for path in paths:
+        try:
+            candidates.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            payload = _read_json(path)
+        except (OSError, json.JSONDecodeError, TypeError):
+            continue
+        if isinstance(payload, dict):
+            return path, payload
+    return None, {}
+
+
+def _build_production_readiness() -> dict:
+    """Return one evidence-backed release path for the top-level UI timeline."""
+    metadata_path, metadata_audit = _latest_json(TEST_REPORTS_DIR.glob(METADATA_AUDIT_GLOB))
+    metadata_documents = metadata_audit.get("documents") or []
+    metadata_passed = bool(metadata_audit.get("checks_passed")) and bool(metadata_documents)
+    metadata_grounded = sum(int(item.get("audited_grounded_items") or 0) for item in metadata_documents if isinstance(item, dict))
+
+    acceptance_dir = TEST_REPORTS_DIR / "retrieval_improvement"
+    acceptance_path, acceptance = _latest_json(acceptance_dir.glob(PRODUCTION_ACCEPTANCE_GLOB))
+    acceptance_dataset = acceptance.get("dataset") or {}
+    acceptance_total = int(acceptance_dataset.get("case_count") or 0)
+    acceptance_passed = bool(acceptance.get("accepted")) and acceptance_total >= 200
+    acceptance_revision = str((acceptance.get("source") or {}).get("revision") or "")
+
+    agent_snapshot = _external_agent_matrix_run()
+    agent_status = "pending"
+    agent_completed = 0
+    agent_total = 200
+    agent_detail = "Waiting for a clean full-matrix run on the current release revision."
+    agent_run_id = None
+    if agent_snapshot:
+        agent_run_id = str(agent_snapshot.get("artifact_run_id") or "")
+        agent_completed = int(agent_snapshot.get("completed") or agent_snapshot.get("completed_questions") or 0)
+        agent_total = int(agent_snapshot.get("total") or agent_snapshot.get("limit") or 200)
+        snapshot_status = str(agent_snapshot.get("status") or "pending").lower()
+        if snapshot_status in {"queued", "running"}:
+            agent_status = "running"
+            agent_detail = f"{agent_completed}/{agent_total} cases complete; results remain provisional until reconciliation."
+        elif snapshot_status == "completed":
+            report = _external_agent_matrix_report(agent_snapshot)
+            summary = report.get("summary") or {}
+            langgraph_passed = int((summary.get("langgraph") or {}).get("agent_matrix_passed") or 0)
+            llamaindex_passed = int((summary.get("llamaindex") or {}).get("agent_matrix_passed") or 0)
+            fully_passed = agent_completed == agent_total and min(langgraph_passed, llamaindex_passed) == agent_total
+            agent_status = "complete" if fully_passed else "blocked"
+            agent_detail = (
+                f"Reconciled {agent_completed}/{agent_total}; LangGraph {langgraph_passed}/{agent_total}, "
+                f"LlamaIndex {llamaindex_passed}/{agent_total}."
+            )
+        else:
+            agent_status = "blocked"
+            agent_detail = f"Latest full-matrix run stopped with status {snapshot_status} at {agent_completed}/{agent_total}."
+
+    agentic_enabled = str(os.getenv("AGENTIC_RETRIEVAL_ENABLED", "false")).strip().lower() in {"1", "true", "yes", "on"}
+    release_gate_status = "pending" if agent_status != "complete" else "running"
+    release_gate_detail = (
+        "Complete and reconcile the full matrix before enabled canary, latency, and rollback checks."
+        if agent_status != "complete"
+        else "Full matrix passed; enabled canary, latency, and rollback-drill evidence is next."
+    )
+    milestones = [
+        {
+            "id": "corpus-metadata",
+            "label": "Corpus + metadata",
+            "status": "complete" if metadata_passed else "blocked",
+            "completed": len(metadata_documents) if metadata_passed else 0,
+            "total": len(metadata_documents) or 8,
+            "detail": (
+                f"{len(metadata_documents)}/{len(metadata_documents)} rollout documents audited; "
+                f"{metadata_grounded:,} grounded items."
+                if metadata_passed
+                else "A passing literal-evidence metadata audit is required."
+            ),
+            "evidence": str(metadata_path.relative_to(MANUALS_ROOT)) if metadata_path else None,
+            "target": "ingestion",
+        },
+        {
+            "id": "heldout-benchmark",
+            "label": "Held-out benchmark",
+            "status": "complete" if acceptance_passed else "blocked",
+            "completed": acceptance_total if acceptance_passed else 0,
+            "total": max(200, acceptance_total),
+            "detail": (
+                f"Accepted {acceptance_total}-case clean benchmark at {acceptance_revision[:7]}."
+                if acceptance_passed
+                else "A clean, independently reconciled 200-case acceptance artifact is required."
+            ),
+            "evidence": str(acceptance_path.relative_to(MANUALS_ROOT)) if acceptance_path else None,
+            "target": "question-matrix-workspace",
+        },
+        {
+            "id": "agent-validation",
+            "label": "Current agent validation",
+            "status": agent_status,
+            "completed": agent_completed,
+            "total": agent_total,
+            "detail": agent_detail,
+            "run_id": agent_run_id,
+            "target": "agent-matrix-workspace",
+        },
+        {
+            "id": "release-gates",
+            "label": "Canary + rollback",
+            "status": release_gate_status,
+            "completed": 0,
+            "total": 3,
+            "detail": release_gate_detail,
+            "target": "agent-matrix-workspace",
+        },
+        {
+            "id": "production-enable",
+            "label": "Production enablement",
+            "status": "complete" if agentic_enabled else "pending",
+            "completed": 1 if agentic_enabled else 0,
+            "total": 1,
+            "detail": (
+                "Agentic retrieval is enabled in the deployed runtime."
+                if agentic_enabled
+                else "Agentic retrieval remains intentionally disabled until every prior gate is verified."
+            ),
+            "target": "agent-chat",
+        },
+    ]
+    complete_count = sum(1 for milestone in milestones if milestone["status"] == "complete")
+    active = next((milestone for milestone in milestones if milestone["status"] != "complete"), milestones[-1])
+    return {
+        "schema": "manuals-rag-production-readiness-v1",
+        "observed_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "complete_count": complete_count,
+        "total_count": len(milestones),
+        "active_milestone_id": active["id"],
+        "milestones": milestones,
+    }
+
+
 def _start_agent_matrix_job(payload: dict) -> dict:
     dataset_value = str(payload.get("dataset") or "tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl")
     dataset_path = (MANUALS_ROOT / dataset_value).resolve()
     if not dataset_path.is_relative_to(MANUALS_ROOT) or not dataset_path.exists():
         raise ValueError("Agent matrix dataset must be an existing file inside the repository.")
     limit = _as_positive_int(payload.get("limit"), 10, maximum=1000)
-    max_hops = _as_positive_int(payload.get("max_hops"), 4, maximum=8)
+    max_hops = _as_positive_int(payload.get("max_hops"), 6, maximum=8)
     corpus_id = str(payload.get("corpus_id") or DEFAULT_CORPUS_ID)
     no_llm = bool(payload.get("no_llm"))
     with AGENT_MATRIX_LOCK:
@@ -718,8 +1623,185 @@ def _start_agent_matrix_job(payload: dict) -> dict:
             "completed_at": None,
         }
         AGENT_MATRIX_JOBS[job_id] = job
+    _try_publish_component_event(
+        job_id,
+        workflow="agent_matrix",
+        phase="job_queued",
+        status="queued",
+        payload={"dataset": job["dataset"], "limit": limit, "max_hops": max_hops},
+        total=limit,
+    )
     Thread(target=_run_agent_matrix_job, args=(job_id, dataset_path), daemon=True).start()
     return dict(job)
+
+
+def _build_onsite_agent_eval() -> dict:
+    manifest = _read_json(ONSITE_AGENT_EVAL_MANIFEST) if ONSITE_AGENT_EVAL_MANIFEST.exists() else {}
+    cases = _read_jsonl(ONSITE_AGENT_EVAL_DATASET) if ONSITE_AGENT_EVAL_DATASET.exists() else []
+    with ONSITE_AGENT_EVAL_LOCK:
+        jobs = [deepcopy(job) for job in ONSITE_AGENT_EVAL_JOBS.values()]
+    active = next((job for job in jobs if job["status"] in {"queued", "running"}), None)
+    reports = sorted(
+        (path for path in TEST_REPORTS_DIR.glob("keyence_onsite_agent_eval_*.json") if re.fullmatch(r"keyence_onsite_agent_eval_\d{8}T\d{6}Z_[0-9a-f]{8}\.json", path.name)),
+        key=lambda path: path.stat().st_mtime, reverse=True,
+    )
+    latest = _read_json(reports[0]) if reports else None
+    if active:
+        partial_path = TEST_REPORTS_DIR / f"{active['id']}.partial.json"
+        if partial_path.exists():
+            latest = _read_json(partial_path)
+    return {
+        "schema": "manuals-rag-onsite-agent-eval-ui-v1",
+        "manifest": manifest,
+        "cases": cases,
+        "active_job": active,
+        "latest_report": latest,
+    }
+
+
+def _start_onsite_agent_eval(payload: dict) -> dict:
+    if not ONSITE_AGENT_EVAL_DATASET.exists() or not ONSITE_AGENT_EVAL_MANIFEST.exists():
+        raise ValueError("Onsite evaluation bank is unavailable")
+    total = len(_read_jsonl(ONSITE_AGENT_EVAL_DATASET))
+    limit = int(payload.get("limit") or total)
+    if limit < 1 or limit > total:
+        raise ValueError(f"Question limit must be between 1 and {total}")
+    with ONSITE_AGENT_EVAL_LOCK:
+        if any(job["status"] in {"queued", "running"} for job in ONSITE_AGENT_EVAL_JOBS.values()):
+            raise ValueError("An onsite evaluation is already running")
+        job_id = f"keyence_onsite_agent_eval_{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}_{uuid.uuid4().hex[:8]}"
+        job = {"id": job_id, "status": "queued", "completed_cells": 0, "total_cells": limit * 2, "limit": limit, "error": None}
+        ONSITE_AGENT_EVAL_JOBS[job_id] = job
+    Thread(target=_run_onsite_agent_eval, args=(job_id,), daemon=True).start()
+    return deepcopy(job)
+
+
+def _run_onsite_agent_eval(job_id: str) -> None:
+    with ONSITE_AGENT_EVAL_LOCK:
+        job = ONSITE_AGENT_EVAL_JOBS[job_id]
+        job["status"] = "running"
+        job["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        limit = job["limit"]
+    output = TEST_REPORTS_DIR / f"{job_id}.json"
+    command = [sys.executable, str(MANUALS_ROOT / "scripts/benchmark/run_onsite_agent_eval.py"),
+               "--dataset", str(ONSITE_AGENT_EVAL_DATASET), "--manifest", str(ONSITE_AGENT_EVAL_MANIFEST),
+               "--output", str(output), "--limit", str(limit)]
+    try:
+        process = subprocess.Popen(command, cwd=MANUALS_ROOT, env={**os.environ, "MANUALS_RAG_API_BASE": API_BASE},
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+        assert process.stdout is not None
+        for line in process.stdout:
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if event.get("event") == "onsite_cell_completed":
+                with ONSITE_AGENT_EVAL_LOCK:
+                    job = ONSITE_AGENT_EVAL_JOBS[job_id]
+                    job["completed_cells"] += 1
+                    job["last_case_id"] = event.get("case_id")
+                    job["last_backend"] = event.get("backend")
+                    job["last_status"] = event.get("status")
+            elif event.get("event") == "onsite_failed":
+                with ONSITE_AGENT_EVAL_LOCK:
+                    ONSITE_AGENT_EVAL_JOBS[job_id]["error"] = event.get("error")
+        exit_code = process.wait(timeout=MATRIX_JOB_TIMEOUT_SECONDS)
+        with ONSITE_AGENT_EVAL_LOCK:
+            job = ONSITE_AGENT_EVAL_JOBS[job_id]
+            job["exit_code"] = exit_code
+            job["status"] = "completed" if output.exists() else "failed"
+            job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            if not output.exists() and not job["error"]:
+                job["error"] = f"Evaluator exited {exit_code} without a final artifact"
+    except Exception as error:
+        with ONSITE_AGENT_EVAL_LOCK:
+            job = ONSITE_AGENT_EVAL_JOBS[job_id]
+            job["status"] = "failed"
+            job["error"] = f"{type(error).__name__}: {error}"
+            job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _build_research_agent_matrix() -> dict:
+    report = _read_json(RESEARCH_AGENT_MATRIX_REPORT) if RESEARCH_AGENT_MATRIX_REPORT.exists() else None
+    with RESEARCH_AGENT_MATRIX_LOCK:
+        active = [deepcopy(job) for job in RESEARCH_AGENT_MATRIX_JOBS.values() if job.get("status") in {"queued", "running"}]
+        latest = [deepcopy(job) for job in RESEARCH_AGENT_MATRIX_JOBS.values()]
+    latest_job = max(latest, key=lambda item: str(item.get("started_at") or ""), default=None)
+    return {
+        "schema": "manuals-rag-research-agent-matrix-ui-v1",
+        "dataset": str(RESEARCH_AGENT_MATRIX_DATASET.relative_to(MANUALS_ROOT)),
+        "manifest": str(RESEARCH_AGENT_MATRIX_MANIFEST.relative_to(MANUALS_ROOT)),
+        "contract": {
+            "case_count": 21,
+            "controller_contract_cases": 18,
+            "live_corpus_cases": 3,
+            "live_cases_require_real_corpus_runs": True,
+        },
+        "report": report,
+        "active_job": active[0] if active else None,
+        "latest_job": latest_job,
+    }
+
+
+def _start_research_agent_matrix_job(payload: dict) -> dict:
+    layer = str(payload.get("layer") or "all")
+    if layer not in {"all", "controller_contract", "live_corpus"}:
+        raise ValueError("Research-agent matrix layer must be all, controller_contract, or live_corpus.")
+    with RESEARCH_AGENT_MATRIX_LOCK:
+        active = next((job for job in RESEARCH_AGENT_MATRIX_JOBS.values() if job.get("status") in {"queued", "running"}), None)
+        if active:
+            raise ValueError(f"Research-agent matrix job {active['id']} is already running.")
+        job_id = f"research-agent-matrix-{uuid.uuid4().hex[:12]}"
+        job = {
+            "id": job_id,
+            "status": "queued",
+            "layer": layer,
+            "dataset": str(RESEARCH_AGENT_MATRIX_DATASET.relative_to(MANUALS_ROOT)),
+            "report": str(RESEARCH_AGENT_MATRIX_REPORT.relative_to(MANUALS_ROOT)),
+            "error": None,
+            "started_at": None,
+            "completed_at": None,
+        }
+        RESEARCH_AGENT_MATRIX_JOBS[job_id] = job
+    Thread(target=_run_research_agent_matrix_job, args=(job_id, layer), daemon=True).start()
+    return dict(job)
+
+
+def _run_research_agent_matrix_job(job_id: str, layer: str) -> None:
+    with RESEARCH_AGENT_MATRIX_LOCK:
+        job = RESEARCH_AGENT_MATRIX_JOBS[job_id]
+        job["status"] = "running"
+        job["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    cmd = [
+        sys.executable,
+        str(MANUALS_ROOT / "scripts" / "benchmark" / "run_research_agent_matrix.py"),
+        "--dataset", str(RESEARCH_AGENT_MATRIX_DATASET),
+        "--manifest", str(RESEARCH_AGENT_MATRIX_MANIFEST),
+        "--output", str(RESEARCH_AGENT_MATRIX_REPORT),
+        "--layer", layer,
+    ]
+    try:
+        completed = subprocess.run(cmd, cwd=MANUALS_ROOT, capture_output=True, text=True, timeout=MATRIX_JOB_TIMEOUT_SECONDS)
+        if completed.returncode not in {0, 1}:
+            raise RuntimeError((completed.stdout or completed.stderr or f"exit {completed.returncode}")[-4000:])
+        with RESEARCH_AGENT_MATRIX_LOCK:
+            job = RESEARCH_AGENT_MATRIX_JOBS[job_id]
+            # Exit 1 means the matrix ran and found acceptance failures. Keep
+            # that distinct from a clean completed run so the UI cannot imply
+            # that a failed acceptance gate is merely informational.
+            job["status"] = "completed" if completed.returncode == 0 else "failed"
+            job["exit_code"] = completed.returncode
+            job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            job["report"] = str(RESEARCH_AGENT_MATRIX_REPORT.relative_to(MANUALS_ROOT))
+            if completed.returncode != 0:
+                report = _read_json(RESEARCH_AGENT_MATRIX_REPORT) if RESEARCH_AGENT_MATRIX_REPORT.exists() else {}
+                job["error"] = str(report.get("status") or "matrix acceptance gate failed")
+    except Exception as error:
+        with RESEARCH_AGENT_MATRIX_LOCK:
+            job = RESEARCH_AGENT_MATRIX_JOBS[job_id]
+            job["status"] = "failed"
+            job["error"] = f"{error.__class__.__name__}: {error}"
+            job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
 def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
@@ -740,7 +1822,11 @@ def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
     corpus_ids = [str(item).strip() for item in corpus_ids if str(item).strip()]
     if not corpus_ids:
         corpus_ids = [DEFAULT_CORPUS_ID]
-    max_hops = _as_positive_int(payload.get("max_retrieval_hops"), 4, maximum=8)
+    max_hops = _as_positive_int(payload.get("max_retrieval_hops"), 6, maximum=8)
+    max_tool_calls = _as_positive_int(payload.get("max_tool_calls"), 4, maximum=6)
+    max_wait_seconds = _as_positive_int(payload.get("max_wait_seconds"), 300, minimum=15, maximum=900)
+    memory_enabled = bool(payload.get("memory_enabled", True))
+    session = _agent_chat_session(str(payload.get("session_id") or "")) if surface == "chat" else None
     with AGENT_LIVE_LOCK:
         active = next((job for job in AGENT_LIVE_JOBS.values() if job.get("status") in {"queued", "running"}), None)
         if active:
@@ -756,6 +1842,11 @@ def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
             "corpus_ids": corpus_ids,
             "backends": backends,
             "max_retrieval_hops": max_hops,
+            "max_tool_calls": max_tool_calls,
+            "max_wait_seconds": max_wait_seconds,
+            "session_id": session["id"] if session else None,
+            "memory_enabled": memory_enabled,
+            "session_memory_count": len(session.get("memory") or []) if session else 0,
             "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(started_epoch)),
             "started_at_epoch": started_epoch,
             "completed_at": None,
@@ -774,6 +1865,15 @@ def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
                 break
             AGENT_LIVE_JOBS.pop(oldest, None)
         snapshot = deepcopy(job)
+    workflow = "agent_chat" if surface == "chat" else "agent_lab"
+    _try_publish_component_event(
+        job_id,
+        workflow=workflow,
+        phase="job_queued",
+        status="queued",
+        payload={"surface": surface, "backends": backends, "query": query},
+        total=len(backends),
+    )
     Thread(target=_run_agent_live_job, args=(job_id,), daemon=True).start()
     return snapshot
 
@@ -782,9 +1882,21 @@ def _run_agent_live_backend(job_id: str, backend: str, request_payload: dict) ->
     with AGENT_LIVE_LOCK:
         run = AGENT_LIVE_JOBS[job_id]["runs"][backend]
         run["status"] = "running"
+        surface = AGENT_LIVE_JOBS[job_id].get("surface", "lab")
+    workflow = "agent_chat" if surface == "chat" else "agent_lab"
+    _try_publish_component_event(
+        job_id,
+        workflow=workflow,
+        phase="backend_started",
+        status="running",
+        entity_type="agent_backend",
+        entity_id=backend,
+        payload={"backend": backend},
+    )
     body = json.dumps({**request_payload, "retrieval_orchestrator": backend}).encode("utf-8")
+    endpoint = "/agent/stream" if surface == "chat" else "/query/stream"
     request = Request(
-        f"{API_BASE}/query/stream",
+        f"{API_BASE}{endpoint}",
         data=body,
         headers={
             "Authorization": f"Bearer {UI_AUTH_TOKEN}",
@@ -809,9 +1921,23 @@ def _run_agent_live_backend(job_id: str, backend: str, request_payload: dict) ->
                     run["events"].append(event)
                     if event.get("event") == "run_completed":
                         run["status"] = "completed"
+                    elif event.get("event") == "run_timed_out":
+                        run["status"] = "timed_out"
+                        run["error"] = event.get("reason") or "The selected wait budget expired."
                     elif event.get("event") == "run_failed":
                         run["status"] = "failed"
                         run["error"] = event.get("error")
+                _try_publish_component_event(
+                    job_id,
+                    workflow=workflow,
+                    phase=str(event.get("event") or "agent_event"),
+                    status="running",
+                    entity_type="agent_backend",
+                    entity_id=backend,
+                    provisional=True,
+                    payload={"backend": backend, "source": deepcopy(event)},
+                )
+        failure_event = None
         with AGENT_LIVE_LOCK:
             run = AGENT_LIVE_JOBS[job_id]["runs"][backend]
             if run["status"] == "running":
@@ -822,6 +1948,18 @@ def _run_agent_live_backend(job_id: str, backend: str, request_payload: dict) ->
                     "error": run["error"],
                     "received_at_epoch": time.time(),
                 })
+                failure_event = deepcopy(run["events"][-1])
+        if failure_event:
+            _try_publish_component_event(
+                job_id,
+                workflow=workflow,
+                phase="run_failed",
+                status="running",
+                entity_type="agent_backend",
+                entity_id=backend,
+                provisional=True,
+                payload={"backend": backend, "source": failure_event},
+            )
     except Exception as error:
         failure = f"{error.__class__.__name__}: {error}"
         with AGENT_LIVE_LOCK:
@@ -829,6 +1967,17 @@ def _run_agent_live_backend(job_id: str, backend: str, request_payload: dict) ->
             run["status"] = "failed"
             run["error"] = failure
             run["events"].append({"event": "run_failed", "error": failure, "received_at_epoch": time.time()})
+            failure_event = deepcopy(run["events"][-1])
+        _try_publish_component_event(
+            job_id,
+            workflow=workflow,
+            phase="run_failed",
+            status="running",
+            entity_type="agent_backend",
+            entity_id=backend,
+            provisional=True,
+            payload={"backend": backend, "source": failure_event},
+        )
 
 
 def _run_agent_live_job(job_id: str) -> None:
@@ -841,8 +1990,28 @@ def _run_agent_live_job(job_id: str) -> None:
             "filters": {},
             "response_mode": "answer_with_citations",
             "max_retrieval_hops": job["max_retrieval_hops"],
+            "max_wait_seconds": job.get("max_wait_seconds", 300),
         }
+        if job.get("surface") == "chat":
+            session = _agent_chat_session(job.get("session_id"))
+            request_payload.update(
+                {
+                    "session_id": session["id"],
+                    "conversation_history": session.get("history", []),
+                    "session_memory": session.get("memory", []) if job.get("memory_enabled", True) else [],
+                    "max_tool_calls": job.get("max_tool_calls", 4),
+                }
+            )
         backends = list(job["backends"])
+        workflow = "agent_chat" if job.get("surface") == "chat" else "agent_lab"
+    _try_publish_component_event(
+        job_id,
+        workflow=workflow,
+        phase="job_started",
+        status="running",
+        payload={"backends": backends},
+        total=len(backends),
+    )
     workers = [
         Thread(target=_run_agent_live_backend, args=(job_id, backend, request_payload), daemon=True)
         for backend in backends
@@ -855,12 +2024,38 @@ def _run_agent_live_job(job_id: str) -> None:
     with AGENT_LIVE_LOCK:
         job = AGENT_LIVE_JOBS[job_id]
         job["status"] = "completed" if all(
-            run.get("status") == "completed" for run in job["runs"].values()
+            run.get("status") in {"completed", "timed_out"} for run in job["runs"].values()
         ) else "failed"
         job["completed_at_epoch"] = completed_epoch
         job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(completed_epoch))
         failures = [run.get("error") for run in job["runs"].values() if run.get("error")]
         job["error"] = "; ".join(failures) if failures else None
+        final_status = job["status"]
+        chat_result = None
+        if job.get("surface") == "chat" and final_status == "completed":
+            for run in job["runs"].values():
+                for event in reversed(run.get("events") or []):
+                    if event.get("event") == "run_completed" and isinstance(event.get("result"), dict):
+                        chat_result = deepcopy(event["result"])
+                        break
+                if chat_result:
+                    break
+        session_id = job.get("session_id")
+        query = job.get("query")
+        memory_enabled = bool(job.get("memory_enabled", True))
+    if chat_result and session_id:
+        session = _update_agent_chat_session(session_id, query, chat_result, memory_enabled=memory_enabled)
+        with AGENT_LIVE_LOCK:
+            AGENT_LIVE_JOBS[job_id]["session_memory_count"] = len(session.get("memory") or [])
+    _try_publish_component_event(
+        job_id,
+        workflow=workflow,
+        phase="job_completed" if final_status == "completed" else "job_failed",
+        status=final_status,
+        provisional=False,
+        payload={"backends": backends},
+        total=len(backends),
+    )
 
 
 def _run_agent_matrix_job(job_id: str, dataset_path: Path) -> None:
@@ -869,6 +2064,19 @@ def _run_agent_matrix_job(job_id: str, dataset_path: Path) -> None:
         job["status"] = "running"
         job["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         snapshot = dict(job)
+    _try_publish_component_event(
+        job_id,
+        workflow="agent_matrix",
+        phase="job_started",
+        status="running",
+        payload={"dataset": snapshot["dataset"]},
+        total=int(snapshot["limit"]),
+    )
+    try:
+        progress_bridge = ProgressJsonlBridge(_ui_event_journal(), run_id=job_id, workflow="agent_matrix")
+    except Exception as error:  # journal failure must not change benchmark behavior
+        progress_bridge = None
+        print(f"Agent matrix progress bridge unavailable: {error}", file=sys.stderr, flush=True)
     cmd = [
         sys.executable,
         str(MANUALS_ROOT / "scripts" / "benchmark" / "compare_agentic_retrieval.py"),
@@ -903,6 +2111,19 @@ def _run_agent_matrix_job(job_id: str, dataset_path: Path) -> None:
                 event = json.loads(line)
             except json.JSONDecodeError:
                 continue
+            if progress_bridge is not None:
+                try:
+                    bridged = progress_bridge.consume(line)
+                    component_snapshot = _component_run_snapshot(job_id) or {}
+                    RUN_EVENT_REGISTRY.observe(
+                        job_id,
+                        workflow="agent_matrix",
+                        status=str(component_snapshot.get("status") or "running"),
+                        last_sequence=bridged.sequence,
+                        metadata=component_snapshot,
+                    )
+                except Exception as error:
+                    print(f"Agent matrix progress bridge rejected a line: {error}", file=sys.stderr, flush=True)
             if event.get("event") != "agent_case_completed":
                 continue
             with AGENT_MATRIX_LOCK:
@@ -924,12 +2145,32 @@ def _run_agent_matrix_job(job_id: str, dataset_path: Path) -> None:
             job["status"] = "completed"
             job["current_case_id"] = None
             job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        _try_publish_component_event(
+            job_id,
+            workflow="agent_matrix",
+            phase="job_completed",
+            status="completed",
+            provisional=False,
+            payload={"completed_questions": int(job.get("completed_questions") or 0)},
+            total=int(snapshot["limit"]),
+            artifact_ref=str(AGENT_MATRIX_REPORT.relative_to(MANUALS_ROOT)),
+        )
     except Exception as error:
         with AGENT_MATRIX_LOCK:
             job = AGENT_MATRIX_JOBS[job_id]
             job["status"] = "failed"
             job["error"] = f"{error.__class__.__name__}: {error}"
             job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            failure = job["error"]
+        _try_publish_component_event(
+            job_id,
+            workflow="agent_matrix",
+            phase="job_failed",
+            status="failed",
+            provisional=False,
+            payload={"error": failure},
+            total=int(snapshot["limit"]),
+        )
 
 
 def _is_active_dataset(dataset: dict) -> bool:
@@ -964,6 +2205,437 @@ def _matrix_row_key(dataset: str, case: dict | str) -> str:
 def _result_run_id(path: Path) -> str:
     name = path.name
     return name.removeprefix("retrieval_eval_results_").removesuffix(".jsonl")
+
+
+def _external_eval_suffix(path: Path) -> str:
+    return path.name.removeprefix("retrieval_eval_dataset_").removesuffix(".jsonl")
+
+
+def _external_eval_artifacts(suffix: str) -> dict[str, Path]:
+    return {
+        "dataset": TEST_REPORTS_DIR / f"retrieval_eval_dataset_{suffix}.jsonl",
+        "partial": TEST_REPORTS_DIR / f"retrieval_eval_results_{suffix}.partial.jsonl",
+        "results": TEST_REPORTS_DIR / f"retrieval_eval_results_{suffix}.jsonl",
+        "summary": TEST_REPORTS_DIR / f"retrieval_eval_summary_{suffix}.json",
+        "manifest": TEST_REPORTS_DIR / f"retrieval_eval_manifest_{suffix}.json",
+    }
+
+
+def _jsonl_record_count(path: Path) -> int:
+    stat = path.stat()
+    cache_key = str(path)
+    cached = EXTERNAL_EVAL_FILE_COUNTS.get(cache_key)
+    signature = (stat.st_mtime_ns, stat.st_size)
+    if cached and cached[:2] == signature:
+        return cached[2]
+    with path.open("rb") as handle:
+        count = sum(1 for line in handle if line.strip())
+    EXTERNAL_EVAL_FILE_COUNTS[cache_key] = (*signature, count)
+    return count
+
+
+def _legacy_external_eval_run(run_id: str | None = None) -> dict | None:
+    requested_suffix = (
+        str(run_id).removeprefix(EXTERNAL_EVAL_RUN_PREFIX)
+        if run_id and str(run_id).startswith(EXTERNAL_EVAL_RUN_PREFIX)
+        else None
+    )
+    candidates = sorted(
+        TEST_REPORTS_DIR.glob("retrieval_eval_dataset_*.jsonl"),
+        key=lambda path: path.stat().st_mtime,
+        reverse=True,
+    )
+    active_candidates: list[dict] = []
+    completed_candidates: list[dict] = []
+    for dataset_path in candidates:
+        suffix = _external_eval_suffix(dataset_path)
+        if requested_suffix is not None and suffix != requested_suffix:
+            continue
+        paths = _external_eval_artifacts(suffix)
+        if not paths["partial"].exists() and not paths["results"].exists():
+            continue
+        try:
+            result_path = paths["results"] if paths["results"].exists() else paths["partial"]
+            total = _jsonl_record_count(dataset_path)
+            completed = _jsonl_record_count(result_path)
+        except OSError:
+            continue
+        terminal = paths["results"].exists() and paths["summary"].exists() and completed >= total
+        updated_at = max(dataset_path.stat().st_mtime, result_path.stat().st_mtime)
+        snapshot = {
+            "id": f"{EXTERNAL_EVAL_RUN_PREFIX}{suffix}",
+            "artifact_run_id": suffix,
+            "run_type": "external_retrieval_eval",
+            "workflow": "evaluation",
+            "status": "completed" if terminal else "running",
+            "total": total,
+            "completed": min(completed, total),
+            "dataset_path": str(dataset_path.relative_to(MANUALS_ROOT)),
+            "results_path": str(result_path.relative_to(MANUALS_ROOT)),
+            "summary_path": str(paths["summary"].relative_to(MANUALS_ROOT)) if paths["summary"].exists() else None,
+            "manifest_path": str(paths["manifest"].relative_to(MANUALS_ROOT)) if paths["manifest"].exists() else None,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(updated_at)),
+        }
+        if terminal:
+            completed_candidates.append(snapshot)
+        elif time.time() - updated_at <= EXTERNAL_EVAL_ACTIVE_WINDOW_SECONDS:
+            snapshot["activity_state"] = "recent_partial"
+            active_candidates.append(snapshot)
+
+    # A genuinely active partial run takes precedence over completed history.
+    # Stale partials are deliberately ignored so an abandoned run cannot make
+    # the UI claim that evaluation is still running or replace good results.
+    if active_candidates:
+        return active_candidates[0]
+    if completed_candidates:
+        return completed_candidates[0]
+    return None
+
+
+AGENT_MATRIX_ARTIFACT_SCHEMA = "agentic-retrieval-matrix-v2"
+
+
+def _agent_matrix_artifact_json(path: Path) -> dict | None:
+    try:
+        value = _read_json(path)
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _agent_matrix_lock_is_live(path: Path, run_id: str) -> bool:
+    """A persisted lock is active while a writer owns its cross-namespace flock."""
+    try:
+        with path.open("r+", encoding="utf-8") as handle:
+            lock = json.loads(handle.readline())
+            pid = int(lock.get("pid") or 0)
+            if lock.get("run_id") != run_id or pid <= 0:
+                return False
+            try:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                return False
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return False
+
+
+def _agent_matrix_dataset_contract(launch: dict) -> dict | None:
+    dataset = launch.get("dataset") if isinstance(launch.get("dataset"), dict) else {}
+    run_id = str(launch.get("run_id") or "")
+    try:
+        dataset_path = Path(str(dataset["path"])).resolve()
+        dataset_path.relative_to(MANUALS_ROOT.resolve())
+        offset = int(dataset.get("offset") or 0)
+        expected = int(dataset.get("limit") or 0)
+        ordered_keys = [str(value) for value in dataset.get("ordered_case_keys") or []]
+        cases = _read_jsonl(dataset_path)
+        digest = hashlib.sha256(dataset_path.read_bytes()).hexdigest()
+    except (KeyError, OSError, TypeError, ValueError, json.JSONDecodeError):
+        return None
+    if (
+        launch.get("artifact_schema_version") != AGENT_MATRIX_ARTIFACT_SCHEMA
+        or launch.get("state") != "launched"
+        or not run_id
+        or offset < 0
+        or expected <= 0
+        or digest != dataset.get("sha256")
+    ):
+        return None
+    full_keys = [f"{digest}:{_case_key(record.get('case') if isinstance(record.get('case'), dict) else record)}" for record in cases]
+    sliced_keys = full_keys[offset : offset + expected]
+    if not ordered_keys or ordered_keys != sliced_keys:
+        return None
+    return {
+        "run_id": run_id,
+        "path": dataset_path,
+        "relative_path": str(dataset_path.relative_to(MANUALS_ROOT.resolve())),
+        "sha256": digest,
+        "cases": cases,
+        "full_keys": full_keys,
+        "offset": offset,
+        "expected": len(ordered_keys),
+        "ordered_keys": ordered_keys,
+    }
+
+
+def _validated_agent_matrix_report(path: Path, contract: dict, *, complete: bool) -> dict | None:
+    report = _agent_matrix_artifact_json(path)
+    if not report or report.get("artifact_schema_version") != AGENT_MATRIX_ARTIFACT_SCHEMA:
+        return None
+    provenance = report.get("provenance") if isinstance(report.get("provenance"), dict) else {}
+    dataset = provenance.get("dataset") if isinstance(provenance.get("dataset"), dict) else {}
+    keys = [str(value) for value in dataset.get("ordered_case_keys") or []]
+    try:
+        offset = int(dataset.get("offset") or 0)
+    except (TypeError, ValueError):
+        return None
+    items = report.get("items") if isinstance(report.get("items"), list) else []
+    expected_keys = contract["full_keys"][offset : offset + len(keys)]
+    item_keys = [f"{contract['sha256']}:{str(item.get('case_id') or '')}" for item in items if isinstance(item, dict)]
+    if (
+        bool(report.get("complete")) is not complete
+        or dataset.get("sha256") != contract["sha256"]
+        or not keys
+        or keys != expected_keys
+        or item_keys != keys[: len(items)]
+    ):
+        return None
+    if complete:
+        try:
+            if int(report.get("case_count")) != len(keys) or len(items) != len(keys):
+                return None
+        except (TypeError, ValueError):
+            return None
+    else:
+        try:
+            completed = int(report.get("completed_cases"))
+            expected = int(report.get("expected_cases"))
+        except (TypeError, ValueError):
+            return None
+        completed_keys = [str(value) for value in report.get("completed_case_keys") or []]
+        if expected != len(keys) or completed != len(items) or completed_keys != keys[:completed]:
+            return None
+    return report
+
+
+def _external_agent_matrix_candidate(launch_path: Path) -> dict | None:
+    launch = _agent_matrix_artifact_json(launch_path)
+    contract = _agent_matrix_dataset_contract(launch or {})
+    if contract is None or launch_path.name != f"{contract['run_id']}.launch.json":
+        return None
+    base = launch_path.with_name(contract["run_id"])
+    partial_path = base.with_suffix(".partial.json")
+    final_path = base.with_suffix(".json")
+    exit_path = base.with_suffix(".exit")
+    lock_path = base.with_suffix(".lock")
+    partial = _validated_agent_matrix_report(partial_path, contract, complete=False) if partial_path.exists() else None
+    final = _validated_agent_matrix_report(final_path, contract, complete=True) if final_path.exists() else None
+    if partial is not None and partial.get("run_id") != contract["run_id"]:
+        return None
+    if final is not None and final.get("run_id") != contract["run_id"]:
+        return None
+    live = _agent_matrix_lock_is_live(lock_path, contract["run_id"])
+    exit_code: int | None = None
+    if exit_path.exists():
+        try:
+            exit_code = int(exit_path.read_text(encoding="utf-8").strip())
+        except (OSError, ValueError):
+            return None
+    if live:
+        if partial_path.exists() and partial is None:
+            return None
+        status = "running"
+        current = partial
+    elif exit_code == 0 and final is not None:
+        status = "completed"
+        current = final
+    elif exit_code is not None and exit_code != 0:
+        status = "failed"
+        current = partial
+    elif final is not None and int(final.get("process_exit_status") or 0) == 0:
+        status = "completed"
+        current = final
+    else:
+        return None
+
+    artifact_dir = launch_path.parent
+    completed_items: dict[str, dict] = {}
+    report_paths: list[Path] = []
+    # Segmented matrix runs share a stable cohort prefix such as
+    # ``agent_matrix_v58-``.  Restrict reconciliation to that cohort instead
+    # of parsing every JSON artifact in the report directory; production
+    # directories contain hundreds of unrelated historical reports.
+    cohort_prefix = contract["run_id"].split("-", 1)[0]
+    report_candidates = list(artifact_dir.glob(f"{cohort_prefix}-*.json")) if cohort_prefix else []
+    checkpoint_path: Path | None = None
+    checkpoint_keys: list[str] = []
+    checkpoint_mtime = -1.0
+    if contract["offset"] > 0 and cohort_prefix:
+        try:
+            current_launch_mtime = launch_path.stat().st_mtime
+        except OSError:
+            current_launch_mtime = float("inf")
+        prior_partial_paths = list(artifact_dir.glob(f"{cohort_prefix}-*.partial.json"))
+        exact_cohort_partial = artifact_dir / f"{cohort_prefix}.partial.json"
+        if exact_cohort_partial.exists():
+            prior_partial_paths.append(exact_cohort_partial)
+        for prior_partial_path in prior_partial_paths:
+            if prior_partial_path == partial_path:
+                continue
+            prior_run_id = prior_partial_path.name.removesuffix(".partial.json")
+            prior_launch_path = prior_partial_path.with_name(f"{prior_run_id}.launch.json")
+            prior_launch = _agent_matrix_artifact_json(prior_launch_path) if prior_launch_path.exists() else None
+            prior_contract = _agent_matrix_dataset_contract(prior_launch or {})
+            if prior_contract is None or prior_contract["sha256"] != contract["sha256"]:
+                continue
+            prior_partial = _validated_agent_matrix_report(prior_partial_path, prior_contract, complete=False)
+            if prior_partial is None:
+                continue
+            prior_start = int(prior_contract["offset"])
+            prior_end = prior_start + len(prior_partial.get("items") or [])
+            try:
+                candidate_mtime = prior_partial_path.stat().st_mtime
+            except OSError:
+                continue
+            if (
+                prior_start > 0
+                or prior_end < contract["offset"]
+                or prior_end > contract["offset"] + 1
+                or candidate_mtime > current_launch_mtime
+                or candidate_mtime <= checkpoint_mtime
+            ):
+                continue
+            checkpoint_path = prior_partial_path
+            checkpoint_keys = [
+                str(value)
+                for value in prior_partial["provenance"]["dataset"]["ordered_case_keys"]
+            ][: len(prior_partial["items"])]
+            checkpoint_mtime = candidate_mtime
+    if final_path not in report_candidates:
+        report_candidates.append(final_path)
+    for report_path in report_candidates:
+        if not report_path.exists():
+            continue
+        if report_path.name.endswith((".launch.json", ".partial.json")):
+            continue
+        report = _validated_agent_matrix_report(report_path, contract, complete=True)
+        if report is None:
+            continue
+        provenance = report["provenance"]["dataset"]
+        report_offset = int(provenance.get("offset") or 0)
+        report_keys = [str(value) for value in provenance.get("ordered_case_keys") or []]
+        if report_path != final_path and report_offset + len(report_keys) > contract["offset"]:
+            continue
+        report_paths.append(report_path)
+        completed_items.update({key: item for key, item in zip(report_keys, report["items"])})
+    current_keys: list[str] = []
+    if current is not None:
+        current_keys = [str(value) for value in current["provenance"]["dataset"]["ordered_case_keys"]][: len(current["items"])]
+        completed_items.update({key: item for key, item in zip(current_keys, current["items"])})
+        current_path = final_path if current is final else partial_path
+        if current_path not in report_paths:
+            report_paths.append(current_path)
+    completed = len(set(contract["full_keys"]) & (set(completed_items) | set(checkpoint_keys)))
+    result_path = final_path if final is not None and status == "completed" else partial_path
+    updated_paths = [launch_path, *(path for path in (partial_path, final_path, exit_path, lock_path) if path.exists())]
+    latest_item = current["items"][-1] if current and current.get("items") else None
+    return {
+        "id": f"{EXTERNAL_EVAL_RUN_PREFIX}{contract['run_id']}",
+        "artifact_run_id": contract["run_id"],
+        "run_type": "external_agent_matrix",
+        "workflow": "agent_matrix",
+        "status": status,
+        "total": len(contract["cases"]),
+        "completed": min(completed, len(contract["cases"])),
+        "completed_questions": min(completed, len(contract["cases"])),
+        "limit": len(contract["cases"]),
+        "current_case_id": str((latest_item or {}).get("case_id") or "") or None,
+        "live_results": {},
+        "dataset_path": contract["relative_path"],
+        "results_path": str(result_path.relative_to(MANUALS_ROOT)),
+        "report_paths": [str(path.relative_to(MANUALS_ROOT)) for path in sorted(set(report_paths))],
+        "checkpoint_report_path": (
+            str(checkpoint_path.relative_to(MANUALS_ROOT)) if checkpoint_path is not None else None
+        ),
+        "provisional_case_ids": [str(item.get("case_id") or "") for item in (current or {}).get("items", [])] if status == "running" else [],
+        "segment_offset": contract["offset"],
+        "segment_completed": len((current or {}).get("items", [])),
+        "segment_total": contract["expected"],
+        "exit_code": exit_code,
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(max(path.stat().st_mtime for path in updated_paths))),
+    }
+
+
+def _external_agent_matrix_run(run_id: str | None = None) -> dict | None:
+    requested = str(run_id).removeprefix(EXTERNAL_EVAL_RUN_PREFIX) if run_id else None
+    artifact_dir = TEST_REPORTS_DIR / "retrieval_improvement"
+    if requested:
+        launch_path = artifact_dir / f"{requested}.launch.json"
+        if not launch_path.exists():
+            return None
+        candidate = _external_agent_matrix_candidate(launch_path)
+        return candidate if candidate and candidate["artifact_run_id"] == requested else None
+    try:
+        launches = sorted(artifact_dir.glob("*.launch.json"), key=lambda path: path.stat().st_mtime, reverse=True)
+    except OSError:
+        return None
+
+    # A live writer wins even when a newer completed launch exists.  Checking
+    # lock ownership is cheap and avoids fully parsing every historical run.
+    for launch_path in launches:
+        artifact_run_id = launch_path.name.removesuffix(".launch.json")
+        lock_path = launch_path.with_name(f"{artifact_run_id}.lock")
+        if not lock_path.exists() or not _agent_matrix_lock_is_live(lock_path, artifact_run_id):
+            continue
+        candidate = _external_agent_matrix_candidate(launch_path)
+        if candidate is not None and candidate["status"] == "running":
+            return candidate
+
+    # Launches are newest-first, so the first validated terminal artifact is
+    # the current reconciled result.  Do not parse the entire history.
+    for launch_path in launches:
+        candidate = _external_agent_matrix_candidate(launch_path)
+        if candidate is not None:
+            return candidate
+    return None
+
+
+def _external_eval_run(run_id: str | None = None) -> dict | None:
+    legacy = _legacy_external_eval_run(run_id)
+    if legacy is not None:
+        return legacy
+    return _external_agent_matrix_run(run_id)
+
+
+def _sync_external_eval_event(run_id: str) -> dict | None:
+    snapshot = _external_eval_run(run_id)
+    if snapshot is None:
+        return None
+    observation = (int(snapshot["completed"]), str(snapshot["status"]))
+    with EXTERNAL_EVAL_LOCK:
+        if EXTERNAL_EVAL_OBSERVATIONS.get(run_id) == observation:
+            return snapshot
+        EXTERNAL_EVAL_OBSERVATIONS[run_id] = observation
+    terminal = snapshot["status"] in TERMINAL_RUN_STATUSES
+    workflow = str(snapshot.get("workflow") or "evaluation")
+    if terminal:
+        phase = "job_completed" if snapshot["status"] == "completed" else "job_failed"
+    else:
+        phase = "agent_matrix_progress" if workflow == "agent_matrix" else "evaluation_progress"
+    event_name = (
+        "external_agent_matrix_completed"
+        if workflow == "agent_matrix" and snapshot["status"] == "completed"
+        else "external_agent_matrix_failed"
+        if workflow == "agent_matrix" and terminal
+        else "external_agent_matrix_progress"
+        if workflow == "agent_matrix" and not terminal
+        else "external_evaluation_completed"
+        if snapshot["status"] == "completed"
+        else "external_evaluation_failed"
+        if terminal
+        else "external_evaluation_progress"
+    )
+    _try_publish_component_event(
+        run_id,
+        workflow=workflow,
+        phase=phase,
+        status=str(snapshot["status"]),
+        provisional=not terminal,
+        total=int(snapshot["total"]),
+        artifact_ref=str(snapshot["results_path"]) if snapshot["status"] == "completed" else None,
+        payload={
+            "event": event_name,
+            "completed_questions": int(snapshot["completed"]),
+            "total_questions": int(snapshot["total"]),
+            "dataset_path": snapshot["dataset_path"],
+            "results_path": snapshot["results_path"],
+            "current_case_id": snapshot.get("current_case_id"),
+        },
+    )
+    return snapshot
 
 
 def _completed_result_run_ids() -> set[str]:
@@ -1385,7 +3057,98 @@ def _build_row_cells(item: dict | None, case: dict | None = None) -> dict[str, d
     return cells
 
 
+def _mark_cells_provisional(cells: dict[str, dict[str, str]]) -> dict[str, dict[str, str]]:
+    marked = deepcopy(cells)
+    for cell in marked.values():
+        final_status = str(cell.get("status") or "blank")
+        if final_status not in {"pass", "fail"}:
+            continue
+        cell["final_status"] = final_status
+        cell["status"] = "provisional"
+        cell["label"] = f"{final_status.upper()}*"
+        cell["detail"] = f"{cell.get('detail') or final_status} · provisional until terminal reconciliation"
+    return marked
+
+
+def _build_external_eval_matrix(current_run: dict) -> dict:
+    dataset_path = MANUALS_ROOT / str(current_run["dataset_path"])
+    results_path = MANUALS_ROOT / str(current_run["results_path"])
+    cases = _read_jsonl(dataset_path)
+    results = _read_jsonl(results_path) if results_path.exists() else []
+    result_index = {
+        _case_key(result.get("case") or {}): result
+        for result in results
+        if _case_key(result.get("case") or {})
+    }
+    provisional = current_run["status"] != "completed"
+    dataset_rel = str(current_run["dataset_path"])
+    rows: list[dict] = []
+    for row_index, case in enumerate(cases, start=1):
+        case_key = _case_key(case)
+        result = result_index.get(case_key)
+        item = None
+        latest_result = None
+        if result:
+            item = {
+                "evaluation": result.get("retrieval_evaluation") or result.get("evaluation") or {},
+                "answer": result.get("answer") or {},
+                "answer_evaluation": result.get("answer_evaluation") or {},
+                "query_debug_result": result.get("query_debug_result") or {},
+            }
+            latest_result = {
+                "run_id": current_run["artifact_run_id"],
+                "path": current_run["results_path"],
+                **item,
+            }
+        cells = _build_row_cells(item, case)
+        if provisional and result:
+            cells = _mark_cells_provisional(cells)
+        elif provisional:
+            for cell in cells.values():
+                cell["detail"] = "waiting for the current evaluation run"
+        rows.append(
+            {
+                "key": _matrix_row_key(dataset_rel, case_key),
+                "dataset": dataset_rel,
+                "dataset_status": "current_run" if provisional else "latest_completed_run",
+                "question_number": row_index,
+                "case": case,
+                "question_type": _question_type(case),
+                "generation_review": _generation_review_cell(case),
+                "latest_result": latest_result,
+                "provisional": provisional,
+                "cells": cells,
+            }
+        )
+    single_step = sum(1 for case in cases if not _question_type(case)["multi_step"])
+    return {
+        "manifest_path": current_run.get("manifest_path") or dataset_rel,
+        "official_total_questions": len(cases),
+        "official_single_step_questions": single_step,
+        "official_multi_step_questions": len(cases) - single_step,
+        "loaded_questions": len(rows),
+        "datasets": [
+            {
+                "path": dataset_rel,
+                "status": "current_run" if provisional else "latest_completed_run",
+                "total_questions": len(cases),
+            }
+        ],
+        "question_view": {"hide_bank_questions": True, "generated_datasets": []},
+        "active_job": None,
+        "current_run": current_run,
+        "rows": rows,
+    }
+
+
 def _build_question_matrix() -> dict:
+    current_run = _external_eval_run()
+    if (
+        current_run is not None
+        and current_run.get("run_type") == "external_retrieval_eval"
+        and _active_question_matrix_job_id() is None
+    ):
+        return _build_external_eval_matrix(current_run)
     manifest_path = TEST_REPORTS_DIR / "retrieval_accuracy_question_bank_manifest.json"
     manifest = _read_json(manifest_path)
     question_bank = manifest.get("question_bank") or {}
@@ -1470,15 +3233,26 @@ def _update_question_matrix_job(job_id: str, **updates: object) -> None:
 def _update_question_matrix_live_cell(job_id: str, case_id: str, key: str, status: str, detail: str = "", label: str | None = None) -> None:
     if key not in MATRIX_STAGE_KEYS:
         return
+    cell = _matrix_cell(status, detail, label)
     with MATRIX_JOBS_LOCK:
         job = MATRIX_JOBS[job_id]
         live_cells = dict(job.get("live_cells") or {})
         row_cells = dict(live_cells.get(case_id) or {})
-        row_cells[key] = _matrix_cell(status, detail, label)
+        row_cells[key] = cell
         live_cells[case_id] = row_cells
         job["live_cells"] = live_cells
         job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         _persist_question_matrix_jobs_locked()
+    _try_publish_component_event(
+        job_id,
+        workflow="question_matrix",
+        phase="matrix_cell",
+        status="running",
+        entity_type="matrix_cell",
+        entity_id=f"{case_id}:{key}",
+        provisional=True,
+        payload={"case_id": case_id, "matrix_key": key, "cell": cell},
+    )
 
 
 def _replace_question_matrix_live_cells(job_id: str, case_id: str, cells: dict[str, dict[str, str]]) -> None:
@@ -1489,6 +3263,18 @@ def _replace_question_matrix_live_cells(job_id: str, case_id: str, cells: dict[s
         job["live_cells"] = live_cells
         job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         _persist_question_matrix_jobs_locked()
+    for key, cell in cells.items():
+        if key in MATRIX_STAGE_KEYS:
+            _try_publish_component_event(
+                job_id,
+                workflow="question_matrix",
+                phase="matrix_cell",
+                status="running",
+                entity_type="matrix_cell",
+                entity_id=f"{case_id}:{key}",
+                provisional=True,
+                payload={"case_id": case_id, "matrix_key": key, "cell": dict(cell)},
+            )
 
 
 def _update_question_matrix_live_result(job_id: str, case_id: str, record: dict) -> None:
@@ -1504,6 +3290,20 @@ def _update_question_matrix_live_result(job_id: str, case_id: str, record: dict)
         job["live_results"] = live_results
         job["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         _persist_question_matrix_jobs_locked()
+    _try_publish_component_event(
+        job_id,
+        workflow="question_matrix",
+        phase="metrics",
+        status="running",
+        entity_type="question",
+        entity_id=case_id,
+        provisional=True,
+        payload={
+            "case_id": case_id,
+            "evaluation": deepcopy(record.get("evaluation") or {}),
+            "answer_evaluation": deepcopy(record.get("answer_evaluation") or {}),
+        },
+    )
 
 
 def _active_question_matrix_job_id() -> str | None:
@@ -1600,6 +3400,18 @@ def _record_question_matrix_job_event(job_id: str, event_type: str, **fields: ob
                 job["event_log_path"] = str(path)
         job["updated_at"] = event["timestamp"]
         _persist_question_matrix_jobs_locked()
+        job_status = str(job.get("status") or "running")
+    _try_publish_component_event(
+        job_id,
+        workflow="question_matrix",
+        phase=event_type,
+        status=job_status,
+        entity_type="question" if fields.get("case_id") else "run",
+        entity_id=str(fields.get("case_id") or job_id),
+        provisional=job_status.lower() not in TERMINAL_RUN_STATUSES,
+        payload=deepcopy(event),
+        artifact_ref=str(fields.get("results_path")) if fields.get("results_path") else None,
+    )
 
 
 def _persist_question_matrix_jobs_locked() -> None:
@@ -2045,9 +3857,9 @@ def _start_question_generation_job(payload: dict) -> dict:
     with MATRIX_JOBS_LOCK:
         MATRIX_JOBS[job_id] = job
         _persist_question_matrix_jobs_locked()
+    _record_question_matrix_job_event(job_id, "job_queued", mode="generate_questions", generation=job["generation"])
     thread = Thread(target=_run_question_generation_job, args=(job_id, cmd), daemon=True)
     thread.start()
-    _record_question_matrix_job_event(job_id, "job_queued", mode="generate_questions", generation=job["generation"])
     return _question_matrix_job_snapshot(job_id)
 
 
@@ -2299,8 +4111,6 @@ def _start_question_matrix_job(payload: dict) -> dict:
             raise ValueError(f"Matrix job {active_job_id} is already running.")
         MATRIX_JOBS[job_id] = job
         _persist_question_matrix_jobs_locked()
-    thread = Thread(target=_run_question_matrix_job, args=(job_id, datasets), daemon=True)
-    thread.start()
     _record_question_matrix_job_event(
         job_id,
         "job_queued",
@@ -2310,6 +4120,8 @@ def _start_question_matrix_job(payload: dict) -> dict:
         dataset_count=len(datasets),
         stop_on_answer_failure=job["stop_on_answer_failure"],
     )
+    thread = Thread(target=_run_question_matrix_job, args=(job_id, datasets), daemon=True)
+    thread.start()
     return _question_matrix_job_snapshot(job_id)
 
 
