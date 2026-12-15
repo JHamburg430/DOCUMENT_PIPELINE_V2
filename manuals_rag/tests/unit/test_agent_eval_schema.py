@@ -89,12 +89,13 @@ def test_frozen_agent_bank_has_48_valid_unique_cases_and_expected_taxonomy():
         build_expected_evidence_graph(case)
     counts = Counter(case["expected_evidence_graph"]["category"] for case in cases)
     assert counts == {
-            "single_hop_control": 12,
+        "single_hop_control": 11,
         "parallel_multi_part": 8,
         "dependent_multi_hop": 7,
-        "cross_document": 10,
+        "cross_document": 9,
         "exact_structured_lookup": 5,
-            "entity_resolution": 3,
-            "conflicting_evidence": 2,
-            "unanswerable": 1,
+        "entity_resolution": 2,
+        "conflicting_evidence": 3,
+        "insufficient_source_evidence": 2,
+        "unanswerable": 1,
     }

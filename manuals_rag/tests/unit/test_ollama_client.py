@@ -35,6 +35,20 @@ def test_qwen_payload_disables_thinking_and_uses_json_schema():
     assert payload["options"]["num_batch"] == 64
 
 
+def test_qwen_payload_allows_deterministic_verifier_sampling():
+    payload = build_chat_payload(
+        model="qwen3.5:9b",
+        messages=[{"role": "system", "content": "Verify."}],
+        json_schema={"type": "object"},
+        think=False,
+        temperature=0.0,
+        seed=430,
+    )
+
+    assert payload["options"]["temperature"] == 0.0
+    assert payload["options"]["seed"] == 430
+
+
 def test_gpt_oss_payload_omits_think_control():
     payload = build_chat_payload(
         model="gpt-oss:20b",

@@ -60,6 +60,17 @@ def test_visual_dependency_abstention_emits_no_citations():
     assert "visual" in answer.answer.lower()
 
 
+def test_final_answer_cleanup_preserves_private_use_checkmark_as_semantic_value():
+    from manuals_rag_answering.generator import _clean_final_answer_text
+
+    answer = _clean_final_answer_text(
+        "Input.PatternRegion.Shape.Width — Number Format > Referenceable: \uf0fc",
+        "What Referenceable value applies?",
+    )
+
+    assert answer.endswith("Referenceable: ✓")
+
+
 def test_heuristic_planner_decomposes_named_scopes_and_pairs_requested_details():
     plan = plan_retrieval(
         "For Laser Sensor and LJ: X8000 Series, what weight entries are listed for "
@@ -71,6 +82,62 @@ def test_heuristic_planner_decomposes_named_scopes_and_pairs_requested_details()
     assert [hop.query for hop in plan.hops] == [
         "For Laser Sensor, what weight entries are listed for pvc (polyvinyl chloride) m12 4-pin straight connector?",
         "For LJ: X8000 Series, what weight entries are listed for cb-b5e?",
+    ]
+
+
+def test_heuristic_planner_pairs_comparison_facts_with_their_scopes():
+    cases = [
+        (
+            "For LJ-S8000 and LJ-X8000, compare the measured-data format for the ERRC error code "
+            "with the T1 Angle 1 MS/AB value.",
+            [
+                "For LJ-S8000, what is the Form of measured data for the ERRC error code?",
+                "For LJ-X8000, what is the Form of measured data for the T1 Angle 1 MS/AB value?",
+            ],
+        ),
+        (
+            "For LJ-X8000 and LJ-S8000 measurement outputs, compare what PMSR DC2LAR and RTO2L represent.",
+            [
+                "For LJ-X8000, what does PMSR DC2LAR represent?",
+                "For LJ-S8000 measurement outputs, what does RTO2L represent?",
+            ],
+        ),
+        (
+            "For SV2 and LJ-S8000 data tables, compare the details listed for symptom monitoring "
+            "supported data types with the Index UINT entry.",
+            [
+                "For SV2, what is the Details entry for symptom monitoring supported data types?",
+                "For LJ-S8000 data tables, what is the Details entry for the Index UINT entry?",
+            ],
+        ),
+    ]
+
+    for query, expected_queries in cases:
+        plan = plan_retrieval(query, use_llm=False)
+        assert plan.mode == "parallel"
+        assert [hop.query for hop in plan.hops] == expected_queries
+
+
+def test_heuristic_planner_routes_compact_measurement_codes_to_sparse_lookup():
+    plan = plan_retrieval(
+        "For LJ-X8000 and LJ-S8000 measurement outputs, compare what PMSR DC2LAR "
+        "and RTO2L represent.",
+        use_llm=False,
+    )
+
+    assert [hop.strategy for hop in plan.hops] == ["sparse", "sparse"]
+
+
+def test_heuristic_planner_scopes_shared_comparison_fact_to_each_product():
+    plan = plan_retrieval(
+        "Compare the listed causes for startup memory read errors on IV-HG500CA and IV4-G600CA.",
+        use_llm=False,
+    )
+
+    assert plan.mode == "parallel"
+    assert [hop.query for hop in plan.hops] == [
+        "What are the listed causes for startup memory read errors on IV-HG500CA?",
+        "What are the listed causes for startup memory read errors on IV4-G600CA?",
     ]
 
 
@@ -330,13 +397,19 @@ def test_planner_routes_direct_labelled_lookup_to_structural_without_model(monke
         lambda **_kwargs: (_ for _ in ()).throw(AssertionError("planner model must not run")),
     )
 
-    query = "For CV-X multi-capture mode, what trigger mode uses external triggers 1 and 2?"
-    plans = [plan_retrieval(query), plan_llamaindex_retrieval(query)]
+    queries = [
+        "For CV-X multi-capture mode, what trigger mode uses external triggers 1 and 2?",
+        "With the XG-X buffer enabled, which capture unit parameters are used?",
+        "For the LJ-X8000 controller, what mounting direction does the caution require?",
+        "For the LJ-X8000 controller, what specific orientation is prohibited?",
+    ]
 
-    for plan in plans:
-        assert plan.mode == "single"
-        assert len(plan.hops) == 1
-        assert plan.hops[0].strategy == "structural"
+    for query in queries:
+        plans = [plan_retrieval(query), plan_llamaindex_retrieval(query)]
+        for plan in plans:
+            assert plan.mode == "single"
+            assert len(plan.hops) == 1
+            assert plan.hops[0].strategy == "structural"
 
 
 def test_model_planners_cannot_mark_primary_claims_optional(monkeypatch):
@@ -1056,6 +1129,59 @@ def test_verifier_deterministically_confirms_exact_structured_lookup_cell(monkey
     assert output["supporting_chunk_ids"] == [result.chunk_id]
 
 
+def test_verifier_confirms_trigger_mode_from_row_and_cell_when_column_names_broader_mode(monkeypatch):
+    objective = "For CV-X multi-capture mode, what trigger mode uses external triggers 1 and 2?"
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    result = _result(
+        "asynchronous-trigger-cell",
+        "cvx-doc",
+        "Column headers: Asynchronous Trigger; Row headers: Trigger Mode; "
+        "Cell value: External trigger (using trigger 1 and trigger 2); Row: 3; Column: 1",
+    )
+    result.metadata.update({"product_model": "CV-X482", "product_family": "CV-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_verifier_confirms_capture_type_and_trigger_mode_from_one_serialized_table(monkeypatch):
+    objective = "For CV-X multi-capture mode, what trigger mode uses external triggers 1 and 2?"
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    result = _result(
+        "capture-table",
+        "cvx-doc",
+        "Capture Type | Multi-Capture Capture option | Image buffer OFF "
+        "Behavior at Full Buffer | No capturing Trigger Mode | "
+        "External trigger (using trigger 1 and trigger 2)",
+    )
+    result.metadata.update({"chunk_type": "section_window", "product_family": "CV-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
 def test_verifier_rejects_structured_lookup_tied_across_sibling_coordinates(monkeypatch):
     objective = "What Display Settings Green Lower Limit Value applies to VS Series Vision System?"
     hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
@@ -1092,6 +1218,149 @@ def test_verifier_rejects_structured_lookup_tied_across_sibling_coordinates(monk
 
     assert output["trust_state"] == "conflicting"
     assert set(output["conflicting_chunk_ids"]) == {"mask", "target"}
+
+
+def test_verifier_prefers_exact_product_identifier_in_structured_coordinate(monkeypatch):
+    objective = "For IV4-G600CA, what shock resistance value is listed for IV4-CU1?"
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    results = []
+    for chunk_id, column, value in (
+        ("broad-series", "IV4 Series controller", "10 G"),
+        ("exact-controller", "IV4-CU1", "15 G"),
+    ):
+        result = _result(
+            chunk_id,
+            "iv4-doc",
+            f"Column headers: {column}; Row headers: Shock resistance; "
+            f"Cell value: {value}; Row: 8; Column: 2",
+        )
+        result.metadata.update(
+            {
+                "chunk_type": "table_record",
+                "product_model": "IV4-G600CA",
+                "product_family": "IV4 Series",
+            }
+        )
+        results.append(result)
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        results,
+        {"claim_supported": True, "supporting_chunk_ids": [item.chunk_id for item in results]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["exact-controller"]
+
+
+def test_verifier_prefers_for_identifier_over_manual_scope_identifier(monkeypatch):
+    objective = (
+        "What shock-resistance value is listed for IV4-CU1 in the IV4-G600CA documentation?"
+    )
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    results = []
+    for chunk_id, column, value in (
+        ("manual-scope-sibling", "IV4-G600CA", "400 m/s 2"),
+        ("requested-coordinate", "IV4-CU1", "500 m/s 2, 6 different directions"),
+    ):
+        result = _result(
+            chunk_id,
+            "iv4-doc",
+            f"Column headers: {column}; Row headers: Environmental resistance > Shock resistance; "
+            f"Cell value: {value}; Row: 12; Column: 2",
+        )
+        result.metadata.update(
+            {"chunk_type": "table_record", "product_model": "IV4-G600CA", "product_family": "IV4 Series"}
+        )
+        results.append(result)
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        results,
+        {"claim_supported": True, "supporting_chunk_ids": [item.chunk_id for item in results]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["requested-coordinate"]
+
+
+def test_verifier_confirms_plural_startup_memory_causes_with_on_product_suffix(monkeypatch):
+    objective = "What are the listed causes for startup memory read errors on IV4-G600CA?"
+    hop = RetrievalHop(hop_id="cause", objective=objective, query=objective)
+    result = _result(
+        "startup-memory-cause",
+        "iv4-doc",
+        "Column headers: Cause; Row headers: ON; Cell value: A startup memory read error occurred. "
+        "A data abnormality occurred due to noise or because the power switched OFF while writing "
+        "was in progress.; Row: 5; Column: 2",
+    )
+    result.metadata.update(
+        {"chunk_type": "table_record", "product_model": "IV4-G600CA", "product_family": "IV4 Series"}
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": True, "supporting_chunk_ids": [result.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["startup-memory-cause"]
+
+
+def test_verifier_prefers_complete_cell_for_plural_startup_memory_causes(monkeypatch):
+    objective = "What are the listed causes for startup memory read errors on IV-HG500CA?"
+    hop = RetrievalHop(hop_id="cause", objective=objective, query=objective)
+    shorter = _result(
+        "shorter-surface-match",
+        "iv-hg-doc",
+        "Column headers: Cause; Row headers: ON; Cell value: A startup memory read error "
+        "occurred because power switched off while writing.; Row: 2; Column: 1",
+    )
+    complete = _result(
+        "complete-temporal-match",
+        "iv-hg-doc",
+        "Column headers: Cause; Row headers: ON; Cell value: A memory read error occurred when "
+        "the sensor started. A data trouble occurred during the program. Power switched off "
+        "during writing, or noise was picked up.; Row: 3; Column: 1",
+    )
+    for result in (shorter, complete):
+        result.metadata.update(
+            {
+                "chunk_type": "table_record",
+                "product_model": "IV-HG500CA",
+                "product_family": "IV-HG Series",
+            }
+        )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [shorter, complete],
+        {"claim_supported": True, "supporting_chunk_ids": [shorter.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["complete-temporal-match"]
 
 
 def test_verifier_confirms_exact_leaf_coordinate_with_not_applicable_literal(monkeypatch):
@@ -1360,6 +1629,98 @@ def test_verifier_deterministically_confirms_exact_menu_mapping(monkeypatch):
     assert output["supporting_chunk_ids"] == [result.chunk_id]
 
 
+def test_verifier_prefers_configuration_area_label_over_troubleshooting_row(monkeypatch):
+    objective = (
+        "For XG-X line-scan camera setup, what camera configuration area is used "
+        "for trigger and light settings?"
+    )
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    wrong = _result(
+        "wrong-troubleshooting-row",
+        "xgx-doc",
+        "Column headers: Corrective Action; Row headers: Image capture stopped, invalid "
+        "camera setting. A trigger is assigned for both a linescan and an area camera; "
+        "Cell value: Check the camera and trigger settings; Row: 1; Column: 2",
+    )
+    correct = _result(
+        "configuration-area",
+        "xgx-doc",
+        "Camera - Trigger - Light Configuration Settings (Page 7-205): "
+        "Line Camera Setting Navigation (Page 7-206); Camera Settings (Page 7-206)",
+    )
+    for result in (wrong, correct):
+        result.metadata.update(
+            {"chunk_type": "table_record", "product_family": "XG-X Series"}
+        )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [wrong, correct],
+        {"claim_supported": True, "supporting_chunk_ids": [wrong.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["claim_supported"] is True
+    assert output["supporting_chunk_ids"] == [correct.chunk_id]
+
+
+def test_verifier_does_not_promote_mounting_caution_title_as_orientation(monkeypatch):
+    objective = (
+        "For the LJ-X8000 controller, what specific orientation is prohibited by the "
+        "heading Caution on direction of controller mounting?"
+    )
+    hop = RetrievalHop(hop_id="lookup", objective=objective, query=objective)
+    toc_row = _result(
+        "caution-title-only",
+        "ljx-doc",
+        "Column headers: Introduction; Row headers: Mounting Installation Mounting "
+        "Installing Caution Precautions; Cell value: Caution on direction of controller "
+        "mounting; Row: 25; Column: 0",
+    )
+    toc_row.metadata.update(
+        {"chunk_type": "table_record", "product_family": "LJ-X8000 Series"}
+    )
+    calls = 0
+
+    def reject_title_only(**_kwargs):
+        nonlocal calls
+        calls += 1
+        return (
+            {
+                "trust_state": "rejected",
+                "claim_supported": False,
+                "supporting_chunk_ids": [],
+                "conflicting_chunk_ids": [],
+                "applicability": "not_requested",
+                "scope_entity": "LJ-X8000",
+                "rationale": "The title does not state a physical orientation.",
+            },
+            "{}",
+        )
+
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        reject_title_only,
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [toc_row],
+        {"claim_supported": True, "supporting_chunk_ids": [toc_row.chunk_id]},
+    )
+
+    assert calls == 1
+    assert output["trust_state"] == "rejected"
+    assert output["claim_supported"] is False
+    assert output["supporting_chunk_ids"] == []
+
+
 def test_verifier_rejects_menu_mapping_from_adjacent_lighting_mode(monkeypatch):
     objective = (
         "In Standard Lighting Mode, for XG-X line-scan camera setup, which camera, "
@@ -1496,6 +1857,64 @@ def test_verifier_confirms_exact_structured_troubleshooting_cause(monkeypatch):
     assert output["supporting_chunk_ids"] == ["cause-row"]
 
 
+def test_verifier_confirms_planner_style_product_cause_question(monkeypatch):
+    objective = "What is the IV-HG500CA cause for a memory read error at sensor startup?"
+    hop = RetrievalHop(hop_id="cause", objective=objective, query=objective)
+    result = _result(
+        "ivhg-memory-cause",
+        "ivhg-doc",
+        "Column headers: Cause; Row headers: Sensor internal memory reading has failed. "
+        "Turn on or initialize sensor.; Cell value: A memory read error occurred when the "
+        "sensor started. Power was switched OFF during writing, or noise was picked up.; "
+        "Row: 2; Column: 1",
+    )
+    result.metadata.update(
+        {"chunk_type": "table_record", "product_model": "IV-HG500CA", "product_family": "IV-HG Series"}
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": True, "supporting_chunk_ids": [result.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_verifier_confirms_compact_error_table_message_to_cause(monkeypatch):
+    objective = "What is the documented cause for a VS Series pattern data file being invalid?"
+    hop = RetrievalHop(hop_id="cause", objective=objective, query=objective)
+    result = _result(
+        "vs-pattern-cause",
+        "vs-doc",
+        "Category: Pattern Data; Error Code: 21801; Message: The pattern data does not exist.; "
+        "Cause: The set pattern data file does not exist.\n"
+        "21802 | The file format of the pattern data is invalid. | "
+        "The format of the pattern data file is invalid.",
+    )
+    result.metadata.update({"chunk_type": "section_window", "product_family": "VS Series Vision System"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": True, "supporting_chunk_ids": [result.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
 def test_verifier_treats_firmware_error_text_as_troubleshooting_not_applicability(monkeypatch):
     hop = RetrievalHop(
         hop_id="cause",
@@ -1569,6 +1988,73 @@ def test_verifier_confirms_scoped_flowchart_branch_rule_without_llm(monkeypatch)
     assert output["supporting_chunk_ids"] == ["flowchart-rule"]
 
 
+def test_verifier_rejects_flowchart_passage_with_only_dangling_based_on_reference(monkeypatch):
+    objective = (
+        "For XG-X asynchronous capture with multiple capture units, what "
+        "flowchart branching rule should be followed?"
+    )
+    hop = RetrievalHop(hop_id="rule", objective=objective, query=objective)
+    result = _result(
+        "dangling-reference",
+        "xgx-doc",
+        'Capture units are added to branch destinations in the flowchart that is based on "1."',
+    )
+    result.metadata.update({"chunk_type": "section_window", "product_family": "XG-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (
+            {
+                "trust_state": "unresolved",
+                "claim_supported": False,
+                "supporting_chunk_ids": [],
+                "conflicting_chunk_ids": [],
+                "applicability": "not_requested",
+                "scope_entity": "XG-X",
+                "rationale": "The branch condition is absent.",
+            },
+            "{}",
+        ),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": True, "supporting_chunk_ids": [result.chunk_id]},
+    )
+
+    assert output["claim_supported"] is False
+
+
+def test_verifier_confirms_configured_together_clause_without_llm(monkeypatch):
+    objective = (
+        "For XG-X Standard Lighting Mode simulation image capture, what camera, trigger, "
+        "and illumination elements can be configured together?"
+    )
+    hop = RetrievalHop(hop_id="configuration", objective=objective, query=objective)
+    result = _result(
+        "configured-together",
+        "xgx-doc",
+        "The connected cameras and illumination expansion units, trigger input for each camera, "
+        "and illumination control targets can be configured together.",
+    )
+    result.metadata.update({"chunk_type": "table_record", "product_family": "XG-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
 def test_verifier_confirms_scoped_yes_no_sentence_without_llm(monkeypatch):
     hop = RetrievalHop(
         hop_id="fact",
@@ -1598,6 +2084,35 @@ def test_verifier_confirms_scoped_yes_no_sentence_without_llm(monkeypatch):
 
     assert output["trust_state"] == "confirmed"
     assert output["supporting_chunk_ids"] == ["capture-units"]
+
+
+def test_verifier_confirms_disabled_buffer_trigger_prohibition_without_llm(monkeypatch):
+    objective = (
+        "For XG-X with image capture buffer disabled, are trigger inputs allowed while capture "
+        "is in progress?"
+    )
+    hop = RetrievalHop(hop_id="fact", objective=objective, query=objective)
+    result = _result(
+        "disabled-buffer-rule",
+        "xgx-doc",
+        "If the image capture buffer is disabled, trigger input is only permitted while the flow "
+        "is stopped at the capture unit and trigger input is prohibited at any other time.",
+    )
+    result.metadata.update({"chunk_type": "section_window", "product_family": "XG-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [result],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [result.chunk_id]
 
 
 def test_verifier_confirms_named_timing_chart_without_llm(monkeypatch):
@@ -1694,6 +2209,43 @@ def test_verifier_confirms_atomic_status_to_corrective_action(monkeypatch):
 
     assert output["trust_state"] == "confirmed"
     assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_verifier_prefers_bounded_troubleshooting_cell_over_preliminary_section(monkeypatch):
+    objective = (
+        "For CV-X, what corrective action is recommended when the number of segments "
+        "exceeds the configured maximum?"
+    )
+    hop = RetrievalHop(hop_id="corrective_action", objective=objective, query=objective)
+    section = _result(
+        "section-window",
+        "cvx-doc",
+        "Column headers: Corrective action; Row headers: The number of segments exceeds "
+        "the configured maximum.; Cell value: Segment count status is displayed. "
+        "Additional unrelated troubleshooting rows follow.; Row: 9; Column: 2",
+    )
+    section.metadata.update({"chunk_type": "section_window", "product_family": "CV-X Series"})
+    cell = _result(
+        "exact-action-cell",
+        "cvx-doc",
+        "Column headers: Corrective action; Row headers: The number of segments exceeds "
+        "the configured maximum.; Cell value: Increase Max. Segments.; Row: 9; Column: 2",
+    )
+    cell.metadata.update({"chunk_type": "table_record", "product_family": "CV-X Series"})
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        hop,
+        objective,
+        [section, cell],
+        {"claim_supported": True, "supporting_chunk_ids": [section.chunk_id]},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == [cell.chunk_id]
 
 
 def test_verifier_rejects_different_atomic_troubleshooting_status():
@@ -3065,6 +3617,8 @@ def test_insufficient_ledger_blocks_synthesis_with_explicit_abstention():
 
     assert answer.insufficient_evidence is True
     assert answer.citations == []
+    assert answer.answer == "The available manual evidence is ambiguous or insufficient to answer this reliably."
+    assert "retrieval agent" not in answer.answer.lower()
     assert "blocked" in answer.warnings[0].lower()
 
 
@@ -3102,6 +3656,48 @@ def test_llamaindex_policy_uses_its_own_alternate_query_engine_recovery():
     ]
 
 
+def test_llamaindex_stops_when_alternate_engine_repeats_same_candidates():
+    plan = RetrievalPlan(
+        hops=[
+            RetrievalHop(
+                hop_id="subquestion_1",
+                objective="Find a specific missing orientation",
+                query="specific missing orientation",
+                strategy="structural",
+            )
+        ]
+    )
+    calls: list[str] = []
+
+    def retrieve(_query, _corpus_ids, _filters, strategy, _limit):
+        calls.append(strategy)
+        return [_result("same-candidate", "doc-a", "A generic mounting caution.")]
+
+    controller = LlamaIndexAgenticController(
+        use_llm=False,
+        planner=lambda _query: plan,
+        retriever=retrieve,
+        verifier=lambda *_args: {
+            "trust_state": "rejected",
+            "claim_supported": False,
+            "supporting_chunk_ids": [],
+            "conflicting_chunk_ids": [],
+            "applicability": "not_requested",
+            "scope_entity": None,
+            "rationale": "The requested orientation is absent.",
+        },
+    )
+
+    output = _invoke(build_llamaindex_agentic_retriever, controller, max_hops=4)
+
+    assert calls == ["structural", "hybrid"]
+    assert output["sufficient"] is False
+    assert output["retrieval_trace"]["completed_hops"] == [
+        "subquestion_1",
+        "subquestion_1_query_engine_retry_1",
+    ]
+
+
 def test_verifier_packet_preserves_late_condition_and_complete_row():
     from manuals_rag_answering.agentic_retrieval import _verification_evidence
     text = 'Background information. ' * 60 + '\n| Calibration | permitted only while stopped |'
@@ -3119,6 +3715,31 @@ def test_verifier_packet_selects_relevant_evidence_beyond_rank_four():
     assert packet['omitted_count'] > 0
 
 
+def test_verifier_packet_prioritizes_in_scope_evidence_before_lexical_overlap():
+    from manuals_rag_answering.agentic_retrieval import _verification_evidence
+
+    out_of_scope = _result(
+        'iv4-distractor',
+        'iv4-doc',
+        'IV-HG500CA startup memory read error listed causes startup memory read error listed causes.',
+    )
+    out_of_scope.metadata.update({'product_family': 'IV4 Series'})
+    in_scope = _result(
+        'ivhg-answer',
+        'ivhg-doc',
+        'The flash memory could not be read during startup.',
+    )
+    in_scope.metadata.update({'product_model': 'IV-HG500CA', 'product_family': 'IV-HG Series'})
+
+    packet = _verification_evidence(
+        [out_of_scope, in_scope],
+        query='For IV-HG500CA, what causes the startup memory read error?',
+        max_bytes=850,
+    )
+
+    assert packet['evidence'][0]['chunk_id'] == 'ivhg-answer'
+
+
 def test_verifier_packet_budget_omits_whole_oversized_source():
     import json
     from manuals_rag_answering.agentic_retrieval import _verification_evidence
@@ -3127,6 +3748,28 @@ def test_verifier_packet_budget_omits_whole_oversized_source():
     assert [item['chunk_id'] for item in packet['evidence']] == ['small']
     assert packet['omitted_count'] == 1
     assert len(json.dumps(packet, ensure_ascii=False).encode('utf-8')) <= 1000
+
+
+def test_verifier_assessment_summary_excludes_per_result_bulk():
+    from manuals_rag_answering.agentic_retrieval import _verification_assessment_summary
+
+    summary = _verification_assessment_summary(
+        {
+            "claim_supported": False,
+            "required_facets": ["orientation"],
+            "missing_claim_facets": ["orientation"],
+            "query_term_coverage": 0.625,
+            "result_assessments": [{"chunk_id": str(index), "content": "bulk" * 100} for index in range(10)],
+            "supporting_chunk_ids": ["candidate"],
+        }
+    )
+
+    assert summary == {
+        "claim_supported": False,
+        "required_facets": ["orientation"],
+        "missing_claim_facets": ["orientation"],
+        "query_term_coverage": 0.625,
+    }
 
 
 def test_dependency_plan_cannot_silently_lose_links():

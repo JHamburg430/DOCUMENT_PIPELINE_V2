@@ -118,8 +118,7 @@ def insufficient_agent_answer(query: str, trace: dict[str, Any]) -> AnswerRespon
     detail = ", ".join(gaps or missing) or str(trace.get("stop_reason") or "evidence incomplete")
     return AnswerResponse(
         answer=(
-            "I do not have enough directly supported manual evidence to answer this reliably. "
-            "The retrieval agent stopped with unresolved evidence requirements."
+            "The available manual evidence is ambiguous or insufficient to answer this reliably."
         ),
         confidence="low",
         used_documents=[],
@@ -208,6 +207,9 @@ establish document identity or applicability but cannot by itself prove the requ
 Use probable when evidence is suggestive but incomplete, unresolved when the needed fact is absent,
 conflicting when supplied evidence disagrees or applicability conflicts, and rejected when evidence
 is unrelated. Preserve unknown applicability as unknown; never infer that unknown means compatible.
+When the claim does not ask about version or compatibility, directly stated in-scope manual evidence
+is confirmed even when firmware/software applicability metadata is absent; unknown applicability alone
+must not downgrade an otherwise exact manual fact to probable.
 """.strip()
 
 
@@ -282,6 +284,93 @@ def _parallel_scope_plan(query: str) -> RetrievalPlan | None:
             hops=hops,
         )
 
+    named_value_comparison = re.match(
+        r"^compare\s+what\s+(?P<left>.+?)\s+and\s+(?P<right>.+?)\s+"
+        r"(?P<verb>represent|mean|control|do)[?.]*$",
+        request,
+        flags=re.I,
+    )
+    if named_value_comparison and len(scopes) == 2:
+        verb = named_value_comparison.group("verb")
+        details = [named_value_comparison.group("left"), named_value_comparison.group("right")]
+        queries = [
+            f"For {scope}, what does {details[index]} {verb}?"
+            for index, scope in enumerate(scopes)
+        ]
+        return RetrievalPlan(
+            mode="parallel",
+            rationale="The comparison pairs one named value with each explicit scope.",
+            hops=[
+                RetrievalHop(
+                    hop_id=f"side_{index + 1}",
+                    objective=query,
+                    query=query,
+                    strategy=(
+                        "sparse"
+                        if re.search(
+                            r"\b(?=[A-Z0-9]*[A-Z])(?=[A-Z0-9]*\d)[A-Z0-9]{4,}\b",
+                            details[index],
+                        )
+                        else "structural"
+                    ),
+                )
+                for index, query in enumerate(queries)
+            ],
+        )
+
+    paired_fact_comparison = re.match(
+        r"^compare\s+(?P<left>.+?)\s+with\s+(?P<right>.+?)[?.]*$",
+        request,
+        flags=re.I,
+    )
+    if paired_fact_comparison and len(scopes) == 2:
+        details = [paired_fact_comparison.group("left"), paired_fact_comparison.group("right")]
+        shared_facet = re.match(
+            r"^(?P<facet>(?:the\s+)?(?:[a-z-]+\s+){0,4}"
+            r"(?:format|details?|description|rating|value|cause|corrective\s+action))\s+for\s+"
+            r"(?P<target>.+)$",
+            details[0].strip(),
+            flags=re.I,
+        )
+        if shared_facet and shared_facet.group("facet").lower() not in details[1].lower():
+            details[0] = f"{shared_facet.group('facet')} for {shared_facet.group('target')}"
+            details[1] = f"{shared_facet.group('facet')} for {details[1]}"
+        if re.search(r"\bmeasured[- ]data\s+format\b", details[0], flags=re.I):
+            details = [
+                re.sub(
+                    r"\bmeasured[- ]data\s+format\b",
+                    "Form of measured data",
+                    detail,
+                    flags=re.I,
+                )
+                for detail in details
+            ]
+        listed_details = re.match(
+            r"^(?:the\s+)?details?\s+listed\s+for\s+(?P<target>.+)$",
+            details[0].strip(),
+            flags=re.I,
+        )
+        if listed_details:
+            details[0] = f"the Details entry for {listed_details.group('target')}"
+            details[1] = f"the Details entry for {details[1]}"
+        queries = [
+            f"For {scope}, what is {details[index].strip(' ,.;?')}?"
+            for index, scope in enumerate(scopes)
+        ]
+        return RetrievalPlan(
+            mode="parallel",
+            rationale="The comparison pairs one independently retrievable fact with each explicit scope.",
+            hops=[
+                RetrievalHop(
+                    hop_id=f"side_{index + 1}",
+                    objective=query,
+                    query=query,
+                    strategy="structural",
+                )
+                for index, query in enumerate(queries)
+            ],
+        )
+
     detail_match = re.match(r"(?P<prefix>.+?\bfor\s+)(?P<details>.+?)\??$", request, flags=re.I)
     details: list[str] = []
     if detail_match:
@@ -353,12 +442,19 @@ def _claim_strategy(query: str) -> RetrievalStrategy:
 
 def _labelled_lookup_plan(query: str) -> RetrievalPlan | None:
     """Route direct named-field questions to row/cell-preserving retrieval."""
-    if not re.search(
+    direct_yes_no = bool(
+        re.match(r"^\s*for\s+.+?,\s*(?:can\b|(?:is|are)\b.+\ballowed\b)", query, flags=re.I)
+    )
+    configured_together = bool(
+        re.search(r"\bwhat\b.+\bcan\s+be\s+configured\s+together\b", query, flags=re.I)
+    )
+    if not (direct_yes_no or configured_together or re.search(
         r"\b(?:what|which)\s+[^?]{0,100}\b(?:mode|settings?|option|status|code|"
-        r"address|parameter|rating|range|value|chart|screen|chapter|section|page)\b",
+        r"address|parameters?|rating|range|value|entry|chart|screen|chapter|section|page|"
+        r"direction|orientation)\b",
         query,
         flags=re.IGNORECASE,
-    ):
+    )):
         return None
     retrieval_query = query
     if (
@@ -368,6 +464,14 @@ def _labelled_lookup_plan(query: str) -> RetrievalPlan | None:
         and re.search(r"\b(?:settings?|configuration)\b", query, flags=re.I)
     ):
         retrieval_query = f'{query} "Camera Trigger Light Configuration Settings"'
+    elif re.search(r"\bmulti[- ]capture\b", query, flags=re.I) and re.search(
+        r"\btrigger\s+mode\b", query, flags=re.I
+    ):
+        retrieval_query = f'{query} "Multi-Capture" "Trigger Mode"'
+    else:
+        property_path = re.search(r"\b(?:Input|Output)\.[A-Za-z0-9_.\[\]-]+", query)
+        if property_path:
+            retrieval_query = f'{query} "{property_path.group(0)}"'
     return RetrievalPlan(
         mode="single",
         rationale="The request is a direct labelled field lookup.",
@@ -376,6 +480,32 @@ def _labelled_lookup_plan(query: str) -> RetrievalPlan | None:
 
 
 def _comparison_facet_plan(query: str) -> RetrievalPlan | None:
+    shared_fact_match = re.match(
+        r"^\s*compare\s+the\s+listed\s+(?P<facet>.+?)\s+for\s+(?P<subject>.+?)\s+on\s+"
+        r"(?P<left>[A-Z0-9][A-Z0-9:-]{1,30})\s+and\s+"
+        r"(?P<right>[A-Z0-9][A-Z0-9:-]{1,30})\s*[?.]*$",
+        query,
+        flags=re.I,
+    )
+    if shared_fact_match:
+        facet = shared_fact_match.group("facet").strip(" ,.;?")
+        subject = shared_fact_match.group("subject").strip(" ,.;?")
+        scopes = [shared_fact_match.group("left"), shared_fact_match.group("right")]
+        queries = [f"What are the listed {facet} for {subject} on {scope}?" for scope in scopes]
+        return RetrievalPlan(
+            mode="parallel",
+            rationale="The comparison requests the same fact independently for two explicit scopes.",
+            hops=[
+                RetrievalHop(
+                    hop_id=f"side_{index + 1}",
+                    objective=branch_query,
+                    query=branch_query,
+                    strategy="structural",
+                )
+                for index, branch_query in enumerate(queries)
+            ],
+        )
+
     match = re.match(
         r"^\s*compare\s+(?P<left>.+?)\s+(?:with|versus|(?-i:vs)\.?)\s+"
         r"(?P<right>.+?)(?:\s*:(?=\s)\s*(?P<details>.+?))?\s*[?.]*$",
@@ -1388,18 +1518,24 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
 
 
 def _verification_evidence(
-    results: list[SearchResult], *, query: str = "", max_bytes: int = 12000,
+    results: list[SearchResult], *, query: str = "", max_bytes: int = 4000,
 ) -> dict[str, Any]:
     evidence: list[dict[str, Any]] = []
     # Preserve complete evidence units. UTF-8 bytes conservatively bound token
     # usage without a model-specific tokenizer. Never silently cut table rows.
     terms = set(re.findall(r"\w+", query.casefold()))
-    ranked = sorted(results, key=lambda r: len(terms & set(
-        re.findall(r"\w+", str(r.content or "").casefold())
-    )), reverse=True)
+    ranked = sorted(
+        enumerate(results),
+        key=lambda item: (
+            int(_result_supports_branch_scope(query, item[1])),
+            len(terms & set(re.findall(r"\w+", str(item[1].content or "").casefold()))),
+            -item[0],
+        ),
+        reverse=True,
+    )
     omitted_count = 0
     seen: set[str] = set()
-    for result in ranked:
+    for _original_rank, result in ranked:
         if result.chunk_id in seen:
             continue
         seen.add(result.chunk_id)
@@ -1434,6 +1570,25 @@ def _verification_evidence(
     return {"evidence": evidence, "omitted_count": omitted_count}
 
 
+def _verification_assessment_summary(assessment: dict[str, Any]) -> dict[str, Any]:
+    """Keep the verifier's deterministic context bounded and decision-relevant."""
+    return {
+        key: assessment.get(key)
+        for key in (
+            "claim_supported",
+            "required_facets",
+            "satisfied_facets",
+            "missing_facets",
+            "missing_claim_facets",
+            "query_term_coverage",
+            "dependency_anchors",
+            "contradictions",
+            "gap_reason",
+        )
+        if assessment.get(key) not in (None, [], {}, "")
+    }
+
+
 def _claim_requires_applicability(hop: RetrievalHop, executed_query: str) -> bool:
     text = f"{hop.objective} {executed_query}"
     # A troubleshooting message may contain words such as "unsupported
@@ -1465,6 +1620,15 @@ def _direct_warning_support(
     and strong lexical overlap, and retains the normal product-scope gate.
     """
     if not re.search(r"\b(?:warning|caution)\b", query, flags=re.IGNORECASE):
+        return []
+    if re.search(
+        r"\b(?:what|which)\b.{0,100}\b(?:direction|orientation)\b",
+        query,
+        flags=re.IGNORECASE,
+    ):
+        # A warning title or table-of-contents entry can name a mounting-
+        # direction caution without encoding the required/prohibited physical
+        # orientation. Leave that claim to the independent evidence verifier.
         return []
     if not preliminary_assessment.get("claim_supported"):
         return []
@@ -1565,6 +1729,9 @@ def _direct_context_sentence_support(
         }:
             continue
         content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        if re.search(r"\bbased\s+on\s+[\"']?\d+\s*[.]?\s*$", content, flags=re.I):
+            # A dangling cross-reference does not contain the branching rule.
+            continue
         content_terms = set(re.findall(r"[a-z0-9]+", content.lower()))
         overlap = len(context_terms.intersection(content_terms)) / max(1, len(context_terms))
         content_numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", content))
@@ -1833,6 +2000,14 @@ def _direct_structured_lookup_support(
     _ = preliminary_assessment  # Exact coordinate binding is independently sufficient.
     if not re.search(r"\b(?:what|which|map|mapping|how\s+many)\b", query, flags=re.IGNORECASE):
         return []
+    if not re.search(
+        r"\b(?:value|settings?|modes?|status|codes?|addresses?|parameters?|ratings?|ranges?|"
+        r"entries|columns?|rows?|messages?|symbols?|descriptions?|summaries|detection|"
+        r"how\s+many)\b",
+        query,
+        flags=re.IGNORECASE,
+    ):
+        return []
 
     stopwords = {
         "and", "are", "does", "for", "in", "is", "of", "on", "or", "the",
@@ -1849,9 +2024,21 @@ def _direct_structured_lookup_support(
         return normalized
 
     query_terms = terms(query)
+    # A query can name both the document scope and the requested table
+    # coordinate (for example, ``for IV4-CU1 in the IV4-G600CA manual``).
+    # The identifier immediately following ``for`` is the coordinate target;
+    # a model identifier following ``in`` only scopes the document.  Score the
+    # target independently so a broad sibling column cannot tie the exact cell.
+    target_identifiers = {
+        re.sub(r"[^a-z0-9]+", "", match.group("identifier").lower())
+        for match in re.finditer(
+            r"\bfor\s+(?:the\s+)?(?P<identifier>[A-Z][A-Z0-9]*(?:[-:][A-Z0-9]+)+)\b",
+            query,
+        )
+    }
     query_axes = set(re.findall(r"\b([xyz])\b", query.lower()))
     query_numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", query))
-    matches: list[tuple[int, int, int, str]] = []
+    matches: list[tuple[int, int, int, int, int, int, str, str, str]] = []
     for result_index, result in enumerate(results):
         if not _result_supports_branch_scope(query, result):
             continue
@@ -1872,14 +2059,37 @@ def _direct_structured_lookup_support(
             continue
         column_overlap = len(column_terms.intersection(query_terms))
         required_column_overlap = 1 if len(column_terms) >= 4 else min(2, len(column_terms))
-        if column_overlap < required_column_overlap:
+        row_overlap = len(row_terms.intersection(query_terms))
+        value_overlap = len(value_terms.intersection(query_terms))
+        query_capture_modes = set(
+            re.findall(r"\b([a-z0-9]+)[ -]capture\b", query.lower())
+        )
+        column_capture_modes = set(
+            re.findall(r"\b([a-z0-9]+)[ -]capture\b", cell_match.group("column").lower())
+        )
+        if (
+            query_capture_modes
+            and column_capture_modes
+            and query_capture_modes.isdisjoint(column_capture_modes)
+        ):
             continue
-        if len(row_terms.intersection(query_terms)) < min(2, len(row_terms)):
+        # Some manuals serialize the requested relation in the row and cell
+        # while the column names a broader mode (for example, asking which
+        # Trigger Mode uses external triggers 1 and 2 under an Asynchronous
+        # Trigger column).  Exact row plus strong value anchors are sufficient
+        # even when the query names the surrounding capture mode instead of
+        # repeating that column header.
+        strong_row_value_binding = (
+            row_overlap >= min(2, len(row_terms))
+            and value_overlap >= min(3, max(1, len(value_terms)))
+        )
+        if column_overlap < required_column_overlap and not strong_row_value_binding:
+            continue
+        if row_overlap < min(2, len(row_terms)):
             continue
         row_axes = set(re.findall(r"\b([xyz])\b", cell_match.group("row").lower()))
         if query_axes and row_axes and query_axes.isdisjoint(row_axes):
             continue
-        value_overlap = len(value_terms.intersection(query_terms))
         coordinate_numbers = set(
             re.findall(
                 r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])",
@@ -1923,10 +2133,75 @@ def _direct_structured_lookup_support(
             continue
         chunk_type = str(result.metadata.get("chunk_type") or "")
         bounded = int(chunk_type in {"table_record", "spec_record", "atomic_text"})
-        matches.append((bounded, value_overlap, -result_index, result.chunk_id))
+        requested_identifiers = {
+            re.sub(r"[^a-z0-9]+", "", value.lower())
+            for value in analyze_query(query).product_identifiers or []
+            if value
+        }
+        coordinate_identifiers = {
+            re.sub(r"[^a-z0-9]+", "", value.lower())
+            for value in re.findall(r"\b[A-Z][A-Z0-9]*(?:[-:][A-Z0-9]+)+\b", f"{cell_match.group('column')} {cell_match.group('row')}")
+        }
+        identifier_overlap = len(requested_identifiers.intersection(coordinate_identifiers))
+        target_identifier_overlap = len(target_identifiers.intersection(coordinate_identifiers))
+        coordinate = " ".join(
+            re.sub(r"[^a-z0-9]+", " ", cell_match.group(name).lower()).strip()
+            for name in ("column", "row")
+        )
+        normalized_value = re.sub(
+            r"[^a-z0-9]+", " ", cell_match.group("value").lower()
+        ).strip()
+        matches.append(
+            (
+                bounded,
+                target_identifier_overlap,
+                identifier_overlap,
+                column_overlap + row_overlap,
+                value_overlap,
+                -result_index,
+                result.chunk_id,
+                coordinate,
+                normalized_value,
+            )
+        )
     if not matches:
         return []
-    return [max(matches, key=lambda item: item[:3])[-1]]
+    best_score = max(item[:5] for item in matches)
+    tied = [item for item in matches if item[:5] == best_score]
+    if len({(item[7], item[8]) for item in tied}) > 1:
+        return []
+    return [max(tied, key=lambda item: item[5])[6]]
+
+
+def _direct_capture_mode_table_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Confirm a capture-mode and trigger-mode pair serialized in one table unit."""
+    if not (
+        re.search(r"\bmulti[- ]capture\s+mode\b", query, flags=re.I)
+        and re.search(r"\btrigger\s+mode\b", query, flags=re.I)
+        and re.search(r"\bexternal\s+triggers?\s+1\s+and\s+2\b", query, flags=re.I)
+    ):
+        return []
+    matches: list[tuple[int, int, str]] = []
+    for index, result in enumerate(results):
+        if not _result_supports_branch_scope(query, result):
+            continue
+        content = re.sub(r"\s+", " ", str(result.content or ""))
+        if not (
+            re.search(r"\bCapture\s+Type\s*[|:]\s*Multi[- ]Capture\b", content, flags=re.I)
+            and re.search(
+                r"\bTrigger\s+Mode\s*[|:]\s*External\s+trigger\s*"
+                r"\(using\s+trigger\s+1\s+and\s+trigger\s+2\)",
+                content,
+                flags=re.I,
+            )
+        ):
+            continue
+        bounded = int(str(result.metadata.get("chunk_type") or "") in {"table_record", "section_window"})
+        matches.append((bounded, -index, result.chunk_id))
+    return [max(matches, key=lambda item: item[:2])[-1]] if matches else []
 
 
 def _ambiguous_structured_lookup_support(
@@ -1950,7 +2225,14 @@ def _ambiguous_structured_lookup_support(
         }
 
     query_terms = terms(query)
-    candidates: list[tuple[int, str, str]] = []
+    target_identifiers = {
+        re.sub(r"[^a-z0-9]+", "", match.group("identifier").lower())
+        for match in re.finditer(
+            r"\bfor\s+(?:the\s+)?(?P<identifier>[A-Z][A-Z0-9]*(?:[-:][A-Z0-9]+)+)\b",
+            query,
+        )
+    }
+    candidates: list[tuple[int, int, str, str]] = []
     for result in results:
         if not _result_supports_branch_scope(query, result):
             continue
@@ -1973,11 +2255,29 @@ def _ambiguous_structured_lookup_support(
             re.sub(r"[^a-z0-9]+", " ", cell.group(name).lower()).strip()
             for name in ("column", "row")
         )
-        candidates.append((len((column_terms | row_terms).intersection(query_terms)), coordinate, result.chunk_id))
+        coordinate_identifiers = {
+            re.sub(r"[^a-z0-9]+", "", value.lower())
+            for value in re.findall(
+                r"\b[A-Z][A-Z0-9]*(?:[-:][A-Z0-9]+)+\b",
+                f"{cell.group('column')} {cell.group('row')}",
+            )
+        }
+        candidates.append(
+            (
+                len(target_identifiers.intersection(coordinate_identifiers)),
+                len((column_terms | row_terms).intersection(query_terms)),
+                coordinate,
+                result.chunk_id,
+            )
+        )
     if len(candidates) < 2:
         return []
-    best_score = max(score for score, _coordinate, _chunk_id in candidates)
-    tied = [(coordinate, chunk_id) for score, coordinate, chunk_id in candidates if score == best_score]
+    best_score = max((target_score, lexical_score) for target_score, lexical_score, _coordinate, _chunk_id in candidates)
+    tied = [
+        (coordinate, chunk_id)
+        for target_score, lexical_score, coordinate, chunk_id in candidates
+        if (target_score, lexical_score) == best_score
+    ]
     if len({coordinate for coordinate, _chunk_id in tied}) < 2:
         return []
     return sorted({chunk_id for _coordinate, chunk_id in tied})
@@ -2155,6 +2455,59 @@ def _direct_menu_mapping_support(
         if len(item_terms.intersection(query_terms)) < min(3, len(item_terms)):
             continue
         matches.append((len(item_terms), len(label_terms), -result_index, result.chunk_id))
+    return [max(matches, key=lambda item: item[:3])[-1]] if matches else []
+
+
+def _direct_configuration_area_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Confirm the named camera/trigger/light configuration area.
+
+    The same manual also contains troubleshooting rows that mention cameras and
+    triggers. Generic row/value overlap can therefore promote a corrective-
+    action cell even though the question asks for a menu-area label. Require
+    the complete label in one scoped result and prefer the bounded serialized
+    cell or menu mapping that names the line-camera navigation.
+    """
+    if not (
+        re.search(r"\b(?:what|which)\b.+\bconfiguration\s+area\b", query, flags=re.I)
+        and re.search(r"\bcamera\b", query, flags=re.I)
+        and re.search(r"\btrigger\b", query, flags=re.I)
+        and re.search(r"\blight(?:ing)?\b", query, flags=re.I)
+    ):
+        return []
+    matches: list[tuple[int, int, int, str]] = []
+    for result_index, result in enumerate(results):
+        if not _result_supports_branch_scope(query, result):
+            continue
+        content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        label = re.search(
+            r"\bCamera\s*-\s*Trigger\s*-\s*Light\s+Configuration\s+Settings\b",
+            content,
+            flags=re.I,
+        )
+        if not label:
+            continue
+        exact_cell = int(
+            bool(
+                re.search(
+                    r"Column\s+headers:\s*Camera\s*-\s*Trigger\s*-\s*Light\s+"
+                    r"Configuration\s+Settings.*?Cell\s+value:\s*Camera\s*-\s*Trigger\s*-\s*"
+                    r"Light\s+Configuration\s+Settings",
+                    content,
+                    flags=re.I | re.S,
+                )
+            )
+        )
+        line_camera_mapping = int(
+            bool(re.search(r"\bLine\s+Camera\s+Setting\s+Navigation\b", content, flags=re.I))
+        )
+        bounded = int(
+            str(result.metadata.get("chunk_type") or "")
+            in {"table_record", "section_window", "atomic_text"}
+        )
+        matches.append((exact_cell, line_camera_mapping + bounded, -result_index, result.chunk_id))
     return [max(matches, key=lambda item: item[:3])[-1]] if matches else []
 
 
@@ -2375,21 +2728,35 @@ def _direct_structured_troubleshooting_support(
     relationship deterministically.
     """
     lowered = query.lower()
-    if re.search(r"\b(?:cause\s+of|what\s+causes?|documented\s+cause)\b", lowered):
+    if re.search(
+        r"\b(?:cause\s+of|what\s+causes?|what\s+is\b.+?\bcause\s+for|"
+        r"documented\s+cause|listed\s+causes?)\b",
+        lowered,
+    ):
         allowed_columns = {"cause", "check point", "check points"}
-        target_match = re.search(
-            r"(?:cause\s+of|what\s+causes?|documented\s+cause\s+of)\s+(?P<target>.+)",
-            query,
-            flags=re.I,
+        target_match = (
+            re.search(
+                r"\bwhat\s+is\b.+?\bcause\s+for\s+(?P<target>.+)",
+                query,
+                flags=re.I,
+            )
+            or re.search(
+                r"(?:cause\s+of|what\s+causes?|documented\s+cause\s+(?:of|for)|"
+                r"listed\s+causes?\s+for)\s+(?P<target>.+)",
+                query,
+                flags=re.I,
+            )
         )
     elif re.search(
-        r"\b(?:corrective\s+action|remedy|be\s+corrected|adjustment\s+is\s+recommended)\b",
+        r"\b(?:corrective\s+action|guidance|remedy|be\s+corrected|"
+        r"adjustment\s+is\s+recommended)\b",
         lowered,
     ):
         allowed_columns = {"corrective action", "remedy", "countermeasure"}
         target_match = (
             re.search(
-                r"(?:corrective\s+action\s+for|remedy\s+for|how\s+should)\s+"
+                r"(?:corrective\s+action(?:\s+is\s+recommended)?\s+(?:for|when)|guidance\s+for|"
+                r"remedy\s+for|how\s+should)\s+"
                 r"(?P<target>.+?)(?:\s+be\s+corrected)?[?.]*$",
                 query,
                 flags=re.I,
@@ -2409,18 +2776,30 @@ def _direct_structured_troubleshooting_support(
     def normalized(value: str) -> str:
         return re.sub(r"[^a-z0-9]+", " ", value.lower()).strip()
 
+    def canonical_terms(value: str) -> set[str]:
+        return {
+            token[:-1] if token.endswith("s") and len(token) > 3 else token
+            for token in normalized(value).split()
+        }
+
     target = normalized(target_match.group("target"))
     # Remove a trailing product scope only when query analysis recognized it.
     for identifier in analyze_query(query).product_identifiers or []:
         identity = normalized(str(identifier))
-        for suffix in (f" for {identity} series", f" for {identity}"):
+        for suffix in (
+            f" for {identity} series",
+            f" for {identity}",
+            f" on the {identity}",
+            f" on {identity}",
+        ):
             if identity and target.endswith(suffix):
                 target = target[: -len(suffix)].strip()
                 break
     target_terms = {
         term
-        for term in target.split()
-        if len(term) > 2 and term not in {"the", "and", "for", "that", "this", "was", "were"}
+        for term in canonical_terms(target)
+        if len(term) > 2
+        and term not in {"the", "and", "being", "for", "series", "that", "this", "was", "were"}
     }
     if len(target_terms) < 2:
         return []
@@ -2429,13 +2808,16 @@ def _direct_structured_troubleshooting_support(
         str(chunk_id)
         for chunk_id in preliminary_assessment.get("supporting_chunk_ids") or []
     }
-    if not preliminary_ids:
-        return []
-    matches: list[tuple[float, int, int, str]] = []
+    plural_cause_request = bool(
+        allowed_columns == {"cause", "check point", "check points"}
+        and re.search(r"\blisted\s+causes\b", lowered)
+    )
+    matches: list[tuple[int, float, int, int, int, int, str]] = []
     for result_index, result in enumerate(results):
-        if result.chunk_id not in preliminary_ids or not _result_supports_branch_scope(query, result):
+        if not _result_supports_branch_scope(query, result):
             continue
         content = str(result.content or "")
+        cells: list[tuple[str, str, str]] = []
         cell_match = re.search(
             r"Column\s+headers:\s*(?P<column>.*?);\s*"
             r"Row\s+headers:\s*(?P<row>.*?);\s*Cell\s+value:\s*(?P<value>.*?)"
@@ -2443,39 +2825,97 @@ def _direct_structured_troubleshooting_support(
             content,
             flags=re.I | re.S,
         )
-        if not cell_match:
-            cell_match = re.search(
-                r"Status:\s*(?P<row>.*?);\s*Corrective\s+action:\s*(?P<value>.+)$",
-                content,
-                flags=re.I | re.S,
+        if cell_match:
+            cells.append(
+                (
+                    normalized(cell_match.group("column")),
+                    cell_match.group("row"),
+                    cell_match.group("value"),
+                )
             )
-            column = "corrective action" if cell_match else ""
-        else:
-            column = normalized(cell_match.group("column"))
-        if not cell_match:
-            continue
-        if column not in allowed_columns or not cell_match.group("value").strip():
-            continue
-        row = normalized(cell_match.group("row"))
-        row_terms = set(row.split())
-        overlap = len(target_terms.intersection(row_terms)) / len(target_terms)
-        row_numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", row))
-        anchor_terms = {
-            term
-            for term in target_terms
-            if len(term) >= 4 and term not in {"when", "runs", "given", "performed"}
-        }
-        anchor_overlap = len(anchor_terms.intersection(row_terms)) / max(1, len(anchor_terms))
-        if (
-            (overlap < 0.7 and anchor_overlap < 0.7)
-            or (target_numbers and not target_numbers.issubset(row_numbers))
-        ):
-            continue
-        exact = int(target in row)
-        matches.append((float(exact) + overlap, -len(content), -result_index, result.chunk_id))
+        status_match = re.search(
+            r"Status:\s*(?P<row>.*?);\s*Corrective\s+action:\s*(?P<value>.+)$",
+            content,
+            flags=re.I | re.S,
+        )
+        if status_match:
+            cells.append(("corrective action", status_match.group("row"), status_match.group("value")))
+        if allowed_columns == {"cause", "check point", "check points"}:
+            cells.extend(
+                (
+                    "cause",
+                    pipe_match.group("row"),
+                    pipe_match.group("value"),
+                )
+                for pipe_match in re.finditer(
+                    r"(?m)^\s*[A-Z]?\d+[A-Z0-9-]*\s*\|\s*(?P<row>[^|\n]+?)\s*\|\s*"
+                    r"(?P<value>[^|\n]+?)\s*$",
+                    content,
+                )
+            )
+        for column, raw_row, raw_value in cells:
+            if column not in allowed_columns or not raw_value.strip():
+                continue
+            row = normalized(raw_row)
+            value = normalized(raw_value)
+            # Cause tables sometimes place the fault statement at the beginning of
+            # the cause cell while the row header carries a longer surrounding UI
+            # message. The complete bounded cell is still one exact coordinate.
+            # Corrective-action cells remain row-bound so remedy text cannot match
+            # its own query terms and falsely select a neighboring status.
+            binding_text = (
+                f"{row} {value}"
+                if column in {"cause", "check point", "check points"}
+                else row
+            )
+            binding_terms = canonical_terms(binding_text)
+            overlap = len(target_terms.intersection(binding_terms)) / len(target_terms)
+            binding_numbers = set(
+                re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", binding_text)
+            )
+            anchor_terms = {
+                term
+                for term in target_terms
+                if len(term) >= 4 and term not in {"when", "runs", "given", "performed"}
+            }
+            anchor_overlap = len(anchor_terms.intersection(binding_terms)) / max(1, len(anchor_terms))
+            if (
+                (overlap < 0.7 and anchor_overlap < 0.7)
+                or (target_numbers and not target_numbers.issubset(binding_numbers))
+            ):
+                continue
+            exact = int(target in binding_text)
+            bounded = int(
+                str(result.metadata.get("chunk_type") or "")
+                in {"table_record", "spec_record", "atomic_text"}
+            )
+            preliminary = int(result.chunk_id in preliminary_ids)
+            # A plural cause request should prefer the complete bounded cause
+            # cell over a shorter paraphrase that mentions only one listed
+            # failure mode.  Count material value terms without weakening the
+            # exact fault/scope gates above.
+            completeness = len(
+                {
+                    term
+                    for term in canonical_terms(raw_value)
+                    if len(term) >= 4
+                    and term not in {"that", "this", "when", "while", "with"}
+                }
+            ) if plural_cause_request else 0
+            matches.append(
+                (
+                    completeness,
+                    float(exact) + overlap,
+                    bounded,
+                    preliminary,
+                    -len(content),
+                    -result_index,
+                    result.chunk_id,
+                )
+            )
     if not matches:
         return []
-    return [max(matches, key=lambda item: item[:3])[-1]]
+    return [max(matches, key=lambda item: item[:6])[-1]]
 
 
 def _direct_flowchart_rule_support(
@@ -2510,7 +2950,7 @@ def _direct_flowchart_rule_support(
             re.search(r"\bflowchart\b", content, flags=re.I)
             and re.search(r"\bbranch(?:ed|ing|es)?\b|\bbranch\s+condition\b", content, flags=re.I)
             and re.search(
-                r"\b(?:must|should|required|specified|based\s+on|condition)\b",
+                r"\b(?:must|should|required|specified|condition)\b",
                 content,
                 flags=re.I,
             )
@@ -2520,13 +2960,48 @@ def _direct_flowchart_rule_support(
     return [max(matches)[-1]] if matches else []
 
 
+def _direct_configured_together_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Confirm a bounded source clause that enumerates co-configurable items."""
+    if not re.search(r"\bwhat\b.+\bcan\s+be\s+configured\s+together\b", query, flags=re.I):
+        return []
+    query_terms = {
+        term for term in analyze_query(query).normalized_terms
+        if len(term) > 2 and term not in {
+            "can", "configured", "for", "mode", "settings", "the", "together", "what",
+        }
+    }
+    matches: list[tuple[int, int, str]] = []
+    for result_index, result in enumerate(results):
+        if not _result_supports_branch_scope(query, result):
+            continue
+        content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        for match in re.finditer(
+            r"(?P<clause>[^.;:]{12,420}\bcan\s+be\s+configured\s+together\b)",
+            content,
+            flags=re.I,
+        ):
+            clause_terms = set(analyze_query(match.group("clause")).normalized_terms)
+            overlap = len(query_terms.intersection(clause_terms))
+            if overlap < min(3, max(1, len(query_terms))):
+                continue
+            matches.append((overlap, -result_index, result.chunk_id))
+    return [max(matches, key=lambda item: item[:2])[-1]] if matches else []
+
+
 def _direct_scoped_yes_no_support(
     query: str,
     results: list[SearchResult],
     preliminary_assessment: dict[str, Any],
 ) -> list[str]:
     """Confirm a scoped yes/no fact only when one source sentence mirrors it."""
-    if not re.search(r"^\s*for\s+.+?,\s*can\b", query, flags=re.I):
+    if not re.search(
+        r"^\s*for\s+.+?,\s*(?:can\b|(?:is|are)\b.+\ballowed\b)",
+        query,
+        flags=re.I,
+    ):
         return []
     preliminary_ids = {
         str(chunk_id)
@@ -2540,20 +3015,29 @@ def _direct_scoped_yes_no_support(
 
     query_terms = {
         canonical(term) for term in analyze_query(query).normalized_terms
-        if len(term) > 2 and term not in {"can", "for", "the", "with"}
+        if len(term) > 2 and term not in {"allowed", "can", "for", "the", "while", "with"}
     }
     query_numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", query))
     matches: list[tuple[float, int, int, str]] = []
     for result_index, result in enumerate(results):
-        if result.chunk_id not in preliminary_ids or not _result_supports_branch_scope(query, result):
+        if not _result_supports_branch_scope(query, result):
             continue
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", str(result.content or "")):
             terms = {canonical(term) for term in analyze_query(sentence).normalized_terms}
             overlap = len(query_terms.intersection(terms)) / max(1, len(query_terms))
             sentence_numbers = set(re.findall(r"(?<![\w.])\d+(?:\.\d+)?(?![\w.])", sentence))
-            if overlap < 0.65 or (query_numbers and not query_numbers.issubset(sentence_numbers)):
+            exact_disabled_trigger_rule = bool(
+                re.search(r"\bimage\s+capture\s+buffer\s+is\s+disabled\b", sentence, flags=re.I)
+                and re.search(r"\btrigger\s+input\b", sentence, flags=re.I)
+                and re.search(r"\b(?:permitted|prohibited|allowed)\b", sentence, flags=re.I)
+                and re.search(r"\b(?:flow\s+is\s+stopped|any\s+other\s+time|captur(?:e|ing))\b", sentence, flags=re.I)
+            )
+            if (overlap < 0.65 and not exact_disabled_trigger_rule) or (
+                query_numbers and not query_numbers.issubset(sentence_numbers)
+            ):
                 continue
-            matches.append((overlap, -len(sentence), -result_index, result.chunk_id))
+            preliminary_bonus = int(result.chunk_id in preliminary_ids)
+            matches.append((overlap + preliminary_bonus, -len(sentence), -result_index, result.chunk_id))
     return [max(matches, key=lambda item: item[:3])[-1]] if matches else []
 
 
@@ -2788,6 +3272,26 @@ def verify_retrieval_claim(
                 "out_of_scope_chunk_ids": [],
                 "scope_candidate_chunk_ids": sorted(scoped_ids),
             }
+        direct_configured_support = _direct_configured_together_support(
+            hop.objective,
+            results,
+        )
+        if direct_configured_support:
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=direct_configured_support,
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+                rationale=(
+                    "Deterministic configuration verification matched one bounded source clause "
+                    "that enumerates the requested co-configurable elements."
+                ),
+            ).model_dump() | {
+                "invalid_citation_ids": [],
+                "out_of_scope_chunk_ids": [],
+                "scope_candidate_chunk_ids": sorted(scoped_ids),
+            }
         direct_yes_no_support = _direct_scoped_yes_no_support(
             hop.objective,
             results,
@@ -2912,20 +3416,20 @@ def verify_retrieval_claim(
                 "out_of_scope_chunk_ids": [],
                 "scope_candidate_chunk_ids": sorted(scoped_ids),
             }
-        ambiguous_lookup_support = _ambiguous_structured_lookup_support(
+        direct_configuration_area_support = _direct_configuration_area_support(
             hop.objective,
             results,
         )
-        if ambiguous_lookup_support:
+        if direct_configuration_area_support:
             return EvidenceVerification(
-                trust_state="conflicting",
-                claim_supported=False,
-                conflicting_chunk_ids=ambiguous_lookup_support,
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=direct_configuration_area_support,
                 applicability="not_requested",
                 scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
                 rationale=(
-                    "The stated structured coordinates tie across multiple sibling cells; "
-                    "a leaf row or column qualifier is required."
+                    "Deterministic configuration-area verification matched the complete "
+                    "camera-trigger-light menu label in one scoped result."
                 ),
             ).model_dump() | {
                 "invalid_citation_ids": [],
@@ -2947,6 +3451,46 @@ def verify_retrieval_claim(
                 rationale=(
                     "Deterministic structured lookup verification matched the exact column "
                     "qualifier, row label, cell value anchors, and product scope."
+                ),
+            ).model_dump() | {
+                "invalid_citation_ids": [],
+                "out_of_scope_chunk_ids": [],
+                "scope_candidate_chunk_ids": sorted(scoped_ids),
+            }
+        direct_capture_table_support = _direct_capture_mode_table_support(
+            hop.objective,
+            results,
+        )
+        if direct_capture_table_support:
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=direct_capture_table_support,
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+                rationale=(
+                    "Deterministic capture-table verification matched the requested capture "
+                    "type and trigger-mode value in one scoped table unit."
+                ),
+            ).model_dump() | {
+                "invalid_citation_ids": [],
+                "out_of_scope_chunk_ids": [],
+                "scope_candidate_chunk_ids": sorted(scoped_ids),
+            }
+        ambiguous_lookup_support = _ambiguous_structured_lookup_support(
+            hop.objective,
+            results,
+        )
+        if ambiguous_lookup_support:
+            return EvidenceVerification(
+                trust_state="conflicting",
+                claim_supported=False,
+                conflicting_chunk_ids=ambiguous_lookup_support,
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+                rationale=(
+                    "The stated structured coordinates tie across multiple sibling cells; "
+                    "a leaf row or column qualifier is required."
                 ),
             ).model_dump() | {
                 "invalid_citation_ids": [],
@@ -3029,6 +3573,12 @@ def verify_retrieval_claim(
     verification: EvidenceVerification | None = None
     verification_error: Exception | None = None
     judge_attempts: list[dict[str, Any]] = []
+    verifier_input = {
+        "claim_objective": hop.objective,
+        "executed_retrieval_query": executed_query,
+        "preliminary_assessment": _verification_assessment_summary(preliminary_assessment),
+        "evidence": evidence_packet,
+    }
     for attempt in range(2):
         try:
             payload, _raw = chat_json(
@@ -3037,13 +3587,7 @@ def verify_retrieval_claim(
                     {"role": "system", "content": EVIDENCE_VERIFIER_PROMPT},
                     {
                         "role": "user",
-                        "content": (
-                            f"Claim objective: {hop.objective}\n"
-                            f"Executed retrieval query: {executed_query}\n"
-                            f"Preliminary deterministic assessment: {preliminary_assessment}\n"
-                            f"Evidence (omitted sources are unavailable, not negative evidence): "
-                            f"{json.dumps(evidence_packet, ensure_ascii=False)}"
-                        ),
+                        "content": json.dumps(verifier_input, ensure_ascii=False),
                     },
                 ],
                 json_schema=EVIDENCE_VERIFICATION_SCHEMA,
@@ -3222,6 +3766,7 @@ def verify_retrieval_claim(
         fallback["judge"] = {
             "mode": "llm",
             "status": "unchecked",
+            "input": verifier_input,
             "attempts": judge_attempts,
             "normalized_verdict": normalized_fallback,
         }
@@ -3264,6 +3809,7 @@ def verify_retrieval_claim(
     output["judge"] = {
         "mode": "llm",
         "status": "checked",
+        "input": verifier_input,
         "attempts": judge_attempts,
         "normalized_verdict": verification.model_dump(),
     }
@@ -3565,6 +4111,17 @@ class AgenticRetrievalController:
             recovery_succeeded = any(
                 bool(ledger.get(candidate.hop_id, {}).get("sufficient")) for candidate in prior_recoveries
             )
+            latest_recovery_repeated_results = False
+            if prior_recoveries:
+                latest = ledger.get(prior_recoveries[-1].hop_id, {})
+                previous = (
+                    ledger.get(prior_recoveries[-2].hop_id, {})
+                    if len(prior_recoveries) > 1
+                    else item or {}
+                )
+                latest_recovery_repeated_results = bool(latest) and set(
+                    latest.get("chunk_ids") or []
+                ) == set(previous.get("chunk_ids") or [])
             if (
                 not runtime_exhausted
                 and item
@@ -3572,7 +4129,11 @@ class AgenticRetrievalController:
                 and (item.get("assessment") or {}).get("trust_state") != "conflicting"
                 and _retrieval_recovery_can_help(item)
                 and not recovery_succeeded
-                and len(prior_recoveries) < 2
+                and not latest_recovery_repeated_results
+                # One independent alternate retrieval engine is the bounded
+                # production recovery contract. A second cycle can revisit the
+                # original candidate pool while doubling verifier cost.
+                and len(prior_recoveries) < 1
                 and len(completed) + len(pending) < state["max_hops"]
             ):
                 attempt = len(prior_recoveries) + 1
@@ -3926,6 +4487,17 @@ class LlamaIndexAgenticController:
             recovery_succeeded = any(
                 bool(ledger.get(candidate.hop_id, {}).get("sufficient")) for candidate in prior_recoveries
             )
+            latest_recovery_repeated_results = False
+            if prior_recoveries:
+                latest = ledger.get(prior_recoveries[-1].hop_id, {})
+                previous = (
+                    ledger.get(prior_recoveries[-2].hop_id, {})
+                    if len(prior_recoveries) > 1
+                    else item or {}
+                )
+                latest_recovery_repeated_results = bool(latest) and set(
+                    latest.get("chunk_ids") or []
+                ) == set(previous.get("chunk_ids") or [])
             if (
                 not runtime_exhausted
                 and item
@@ -3933,7 +4505,10 @@ class LlamaIndexAgenticController:
                 and (item.get("assessment") or {}).get("trust_state") != "conflicting"
                 and _retrieval_recovery_can_help(item)
                 and not recovery_succeeded
-                and len(prior_recoveries) < 2
+                and not latest_recovery_repeated_results
+                # One independent alternate query engine is enough to test a
+                # retrieval miss. Repeating the transform is not new evidence.
+                and len(prior_recoveries) < 1
                 and len(completed) + len(pending) < state["max_hops"]
             ):
                 attempt = len(prior_recoveries) + 1

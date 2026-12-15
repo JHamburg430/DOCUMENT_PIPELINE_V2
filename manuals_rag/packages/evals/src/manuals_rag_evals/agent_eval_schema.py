@@ -14,6 +14,7 @@ AgentCaseCategory = Literal[
     "entity_resolution",
     "exact_structured_lookup",
     "conflicting_evidence",
+    "insufficient_source_evidence",
     "unanswerable",
 ]
 
@@ -26,6 +27,7 @@ AGENT_CASE_CATEGORIES: frozenset[str] = frozenset(
         "entity_resolution",
         "exact_structured_lookup",
         "conflicting_evidence",
+        "insufficient_source_evidence",
         "unanswerable",
     }
 )

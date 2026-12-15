@@ -82,9 +82,19 @@ def analyze_query(query: str) -> QueryAnalysis:
         lowered,
     )
     structured_table_field = re.search(
-        r"\b(?:number\s+format|decimal\s+digits|integer\s+digits|referenceable|initial\s+value|"
+        r"\b(?:form\s+of\s+measured\s+data|number\s+format|decimal\s+digits|integer\s+digits|referenceable|initial\s+value|"
         r"upper\s+limit(?:\s+value)?|lower\s+limit(?:\s+value)?|setting\s+(?:item|range)|"
-        r"row|column|cell\s+value)\b",
+        r"details?|row|column|cell\s+value)\b",
+        lowered,
+    )
+    structured_entry_lookup_shape = re.search(
+        r"\bwhat\s+(?:is|are)\s+the\s+(?:form\s+of\s+measured\s+data|details?)\s+"
+        r"(?:entry\s+)?for\b",
+        lowered,
+    )
+    structured_symbol_meaning_shape = re.search(
+        r"\bwhat\s+does\s+[a-z0-9][a-z0-9\[\]/_.-]{2,}\s+"
+        r"(?:[a-z0-9][a-z0-9\[\]/_.-]{2,}\s+)?represent\b",
         lowered,
     )
     named_choice_lookup_shape = re.search(
@@ -98,6 +108,9 @@ def analyze_query(query: str) -> QueryAnalysis:
         types.append("structured_lookup")
         preferred_chunk_types.extend(["table_record", "spec_record", "section_window"])
     if structured_value_lookup_shape and structured_table_field:
+        types.append("structured_lookup")
+        preferred_chunk_types.extend(["table_record", "spec_record", "section_window"])
+    if structured_entry_lookup_shape or structured_symbol_meaning_shape:
         types.append("structured_lookup")
         preferred_chunk_types.extend(["table_record", "spec_record", "section_window"])
     if named_choice_lookup_shape:
