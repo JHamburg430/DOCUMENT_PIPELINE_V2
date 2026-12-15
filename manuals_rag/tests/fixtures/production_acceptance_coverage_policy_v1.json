@@ -1,0 +1,40 @@
+{
+  "case_budget_requirements": {
+    "max_agent_latency_ms": 120000,
+    "max_agent_total_tokens": 12000,
+    "require_explicit": true
+  },
+  "minimum_case_count": 218,
+  "reproducibility": {
+    "max_latency_delta_ms": 30000,
+    "max_latency_relative_delta": 0.35,
+    "required": true
+  },
+  "required_categories": {
+    "conflicting_evidence": 2,
+    "cross_document": 4,
+    "dependent_multi_hop": 4,
+    "entity_resolution": 2,
+    "exact_structured_lookup": 50,
+    "parallel_multi_part": 4,
+    "single_hop_control": 50,
+    "unanswerable": 2
+  },
+  "required_graph_modes": {
+    "abstain": 4,
+    "dependent": 6,
+    "parallel": 8,
+    "single": 100
+  },
+  "required_outcomes": {
+    "answerable": 214,
+    "insufficient": 4
+  },
+  "review_requirements": {
+    "require_dependency_relationship_review": true,
+    "require_human_reviewed": true,
+    "require_negative_absence_review": true,
+    "require_source_snippet_reanchored": true
+  },
+  "schema_version": "manuals-rag-production-coverage-policy-v1"
+}
