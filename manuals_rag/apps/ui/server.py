@@ -2315,6 +2315,7 @@ def _start_question_matrix_job(payload: dict) -> dict:
 
 def _run_question_matrix_job(job_id: str, datasets: list[dict]) -> None:
     job = _question_matrix_job_snapshot(job_id)
+    total_questions = int(job.get("total_questions") or 0)
     _update_question_matrix_job(job_id, status="running", started_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
     _record_question_matrix_job_event(
         job_id,
@@ -2329,10 +2330,15 @@ def _run_question_matrix_job(job_id: str, datasets: list[dict]) -> None:
             dataset_path = MANUALS_ROOT / dataset_rel
             if not dataset_path.exists():
                 raise FileNotFoundError(f"Question-bank dataset not found: {dataset_rel}")
+            dataset_cases = _read_jsonl(dataset_path)
             case_numbers = {
                 _case_key(case): case_index
-                for case_index, case in enumerate(_read_jsonl(dataset_path), start=1)
+                for case_index, case in enumerate(dataset_cases, start=1)
             }
+            completed_before_dataset = sum(
+                len(_read_jsonl(MANUALS_ROOT / str(previous.get("path") or "")))
+                for previous in datasets[: index - 1]
+            )
             _record_question_matrix_job_event(job_id, "dataset_started", dataset=dataset_rel, dataset_index=index, question_count=len(case_numbers))
             if job["response_mode"] == "answer_with_citations":
                 _run_answer_matrix_dataset(job_id, dataset_rel, dataset_path, case_numbers, index)
@@ -2401,6 +2407,10 @@ def _run_question_matrix_job(job_id: str, datasets: list[dict]) -> None:
                         current_case_id=current_case_id,
                         current_row_key=_matrix_row_key(dataset_rel, current_case_id),
                         current_question_number=case_numbers.get(current_case_id),
+                        completed_questions=min(
+                            total_questions,
+                            completed_before_dataset + int(case_numbers.get(current_case_id) or 0),
+                        ),
                     )
                     _record_question_matrix_job_event(job_id, "case_progress", dataset=dataset_rel, case_id=current_case_id, question_number=case_numbers.get(current_case_id))
             returncode = process.wait(timeout=MATRIX_JOB_TIMEOUT_SECONDS)
@@ -2421,6 +2431,7 @@ def _run_question_matrix_job(job_id: str, datasets: list[dict]) -> None:
                 job_id,
                 outputs=[*(_question_matrix_job_snapshot(job_id).get("outputs") or []), output],
                 completed_datasets=index,
+                completed_questions=min(total_questions, completed_before_dataset + len(dataset_cases)),
                 returncode=returncode,
             )
             _record_question_matrix_job_event(job_id, "dataset_completed", dataset=dataset_rel, dataset_index=index, returncode=returncode)

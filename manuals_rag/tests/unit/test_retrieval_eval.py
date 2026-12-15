@@ -1576,6 +1576,63 @@ def test_llm_judge_uses_aligned_retrieved_evidence_when_generated_snippet_is_tru
     assert "87.445" not in str(seen_payload["expected_evidence"])
 
 
+def test_answer_judge_uses_dedicated_full_context_evaluator(monkeypatch):
+    case = RetrievalEvalCase(
+        case_id="full-context-evaluator",
+        query="What corrective action is required?",
+        source_document_id="doc-x",
+        document_version_id="v1",
+        source_chunk_id="chunk-x",
+        source_title="Manual X",
+        source_filename="x.pdf",
+        chunk_type="atomic_text",
+        section_path="Troubleshooting",
+        page_from=4,
+        page_to=4,
+        expected_terms=["replace"],
+        expected_snippet="Replace the unit after the warning.",
+        generation_method="unit_test",
+        source_metadata={},
+    )
+    calls: dict[str, object] = {}
+
+    def fake_chat_json(**kwargs):
+        calls.update(kwargs)
+        prompt = json.loads(kwargs["messages"][1]["content"])
+        assert len(prompt["expected_evidence"]) > 5000
+        assert len(prompt["answer"]) > 5000
+        return (
+            {
+                "contains_required_information": True,
+                "missing_information": [],
+                "reason": "The action is present.",
+            },
+            "{}",
+        )
+
+    monkeypatch.setattr("manuals_rag_evals.retrieval_eval.chat_json", fake_chat_json)
+    long_evidence = "Replace the unit after the warning. " + ("Manual detail. " * 500)
+    long_answer = "Replace the unit after the warning. " + ("Answer detail. " * 500)
+    scored = score_answer_response(
+        case,
+        {
+            "answer": long_answer,
+            "citations": [{"document_id": "doc-x", "chunk_id": "chunk-x", "pages": [4]}],
+            "used_documents": [],
+            "insufficient_evidence": False,
+        },
+        {"passed": True},
+        retrieved_results=[
+            {"chunk_id": "chunk-x", "source_document_id": "doc-x", "content": long_evidence}
+        ],
+        use_llm_required_info_judge=True,
+    )
+
+    assert scored["passed"] is True
+    assert calls["model"] == "qwen3.5:27b"
+    assert calls["num_ctx"] == 32768
+
+
 def test_grounded_calculation_formula_overrides_unexplained_negative_judge(monkeypatch):
     case = RetrievalEvalCase(
         case_id="match-degree-formula",

@@ -4846,8 +4846,9 @@ def _llm_required_information_judgment(
         model=settings.ollama_eval_model,
         purpose="eval_answer_required_information",
         think=False,
-        timeout=120.0,
+        timeout=settings.ollama_eval_timeout_seconds,
         num_predict=360,
+        num_ctx=settings.ollama_eval_num_ctx,
         json_schema=schema,
         messages=[
             {
@@ -4869,8 +4870,11 @@ def _llm_required_information_judgment(
                         "expected_source_filename": case.source_filename,
                         "expected_terms": expected_terms,
                         "required_material_terms": material_terms,
-                        "expected_evidence": evidence_text[:5000],
-                        "answer": answer_text[:5000],
+                        # This is the full-context evaluator path: let the
+                        # dedicated larger evaluator inspect the complete
+                        # evidence and answer rather than a lossy preview.
+                        "expected_evidence": evidence_text,
+                        "answer": answer_text,
                     },
                     ensure_ascii=True,
                 ),

@@ -61,7 +61,14 @@ class Settings:
         os.getenv("AGENTIC_RETRIEVAL_VERIFIER_TIMEOUT_SECONDS", "90")
     )
     agentic_retrieval_result_limit: int = int(os.getenv("AGENTIC_RETRIEVAL_RESULT_LIMIT", "10"))
-    ollama_eval_model: str = os.getenv("OLLAMA_EVAL_MODEL", os.getenv("OLLAMA_ANSWER_MODEL", "qwen3.5:9b"))
+    # Keep answer generation and answer evaluation on separate model roles. The
+    # evaluator needs more capacity and context than the answer model because it
+    # reviews the complete grounded evidence packet, not a generation prompt.
+    ollama_eval_model: str = os.getenv("OLLAMA_EVAL_MODEL", "qwen3.5:27b")
+    ollama_eval_num_ctx: int = int(os.getenv("OLLAMA_EVAL_NUM_CTX", "32768"))
+    ollama_eval_timeout_seconds: float = float(
+        os.getenv("OLLAMA_EVAL_TIMEOUT_SECONDS", "180")
+    )
     ollama_eval_question_model: str = os.getenv("OLLAMA_EVAL_QUESTION_MODEL", "qwen3.5:27b")
     ollama_eval_question_num_ctx: int = int(os.getenv("OLLAMA_EVAL_QUESTION_NUM_CTX", "32768"))
     ollama_eval_question_timeout_seconds: float = float(os.getenv("OLLAMA_EVAL_QUESTION_TIMEOUT_SECONDS", "180"))
