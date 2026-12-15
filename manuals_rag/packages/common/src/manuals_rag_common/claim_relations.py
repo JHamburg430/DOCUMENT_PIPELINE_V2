@@ -63,6 +63,7 @@ _UNIT_ALIASES = {
     "gram": "g", "milligram": "mg", "milligrams": "mg", "kilogram": "kg",
     "foot": "ft", "feet": "ft", "byte": "bytes", "kilobyte": "kb", "kilobytes": "kb",
     "megabyte": "mb", "megabytes": "mb", "gigabyte": "gb", "gigabytes": "gb",
+    '"': "in", "'": "ft", "’": "ft",
 }
 _NUMBER = r"(?:" + "|".join(sorted(NUMBER_WORDS, key=len, reverse=True)) + r"|[-+]?\d+(?:\.\d+)?)"
 _UNIT = (
@@ -70,7 +71,7 @@ _UNIT = (
     r"microamps?|milliamps?|amperes?|amps?|[µu]a|ma|a|lines?|micrometers?|nanometers?|"
     r"[µu]m|nm|mm|cm|meters?|m|milliseconds?|seconds?|minutes?|ms|secs?|min|s|%|"
     r"megahertz|kilohertz|mhz|khz|hz|rpm|newton[- ]?meters?|n\s*m|n|mpa|kpa|bar|psi|"
-    r"kilograms?|grams?|milligrams?|kg|mg|g|inches?|inch|in|feet|ft|degrees?|deg|°c|c|"
+    r"kilograms?|grams?|milligrams?|kg|mg|g|inches?|inch|in|\"|['’]|feet|ft|degrees?|deg|°c|c|"
     r"gigabytes?|megabytes?|kilobytes?|bytes?|gb|mb|kb|bps|baud)?"
 )
 _VALUE_RE = re.compile(rf"(?<![\w.])(?P<number>{_NUMBER})\s*(?P<unit>{_UNIT})(?!\w)", re.I)
@@ -156,9 +157,26 @@ def _clauses(text: str) -> list[str]:
     normalized = re.sub(r"[^\S\n]+", " ", text)
     return [
         clause.strip()
-        for clause in re.split(r"[\n.;|]+|\b(?:while|whereas|but)\b", normalized, flags=re.I)
+        for clause in re.split(
+            r"[\n;|]+|(?<!\d)\.|\.(?!\d)|\b(?:while|whereas|but)\b",
+            normalized,
+            flags=re.I,
+        )
         if clause.strip()
     ]
+
+
+def _is_delimited_label_value(clause: str, match: re.Match[str]) -> bool:
+    """Do not treat numeric UI-label suffixes as measured values.
+
+    Manual labels such as ``[Correction Value 1]`` occur beside genuine
+    measurement roles (for example ``current measurement``).  Counting the
+    label suffix as the measurement makes the evaluator demand a value the
+    answer never claimed.  Bracketed numeric labels are identifiers, not
+    quantitative evidence.
+    """
+    prefix = clause[: match.start()]
+    return prefix.rfind("[") > prefix.rfind("]")
 
 
 def _is_nominal_set_value(clause: str, match: re.Match[str]) -> bool:
@@ -181,6 +199,31 @@ def _action_polarity(clause: str, match: re.Match[str]) -> str:
 
 
 def relation_profile(text: str) -> RelationProfile:
+    # Manuals sometimes split a model identifier at a visual label separator
+    # (for example, ``CA: EN100U``), while queries and final answers use the
+    # canonical hyphenated spelling (``CA-EN100U``).  Normalize only compact
+    # uppercase identifier shapes whose suffix contains a digit so ordinary
+    # prose labels such as ``Voltage: high`` remain untouched.
+    text = re.sub(
+        r"\b(?P<prefix>[A-Z]{2,4})\s*:\s*(?P<suffix>[A-Z]{1,4}\d[A-Z0-9]*)\b",
+        r"\g<prefix>-\g<suffix>",
+        text,
+    )
+    text = re.sub(
+        r"(?P<metric>\d)\s*(?P<unit>mm|cm)(?P<imperial>\d+(?:\.\d+)?[\"″])",
+        r"\g<metric> \g<unit> \g<imperial>",
+        text,
+        flags=re.IGNORECASE,
+    )
+    # Laser labels commonly serialize power as ``Output: 10 mW`` immediately
+    # after a wavelength field.  Treat only watt-valued Output labels as power
+    # so the preceding wavelength role cannot absorb both measurements.
+    text = re.sub(
+        r"\boutput\s*:\s*(?=[-+]?\d+(?:\.\d+)?\s*(?:milliwatts?|kilowatts?|watts?|mw|kw|w)\b)",
+        "Output power: ",
+        text,
+        flags=re.IGNORECASE,
+    )
     role_values: dict[str, set[str]] = {}
     actions: set[str] = set()
     action_polarities: set[str] = set()
@@ -194,6 +237,7 @@ def relation_profile(text: str) -> RelationProfile:
                 not match.group("unit")
                 and re.match(r"\s+times?\b", clause[match.end() :], flags=re.IGNORECASE)
             )
+            and not _is_delimited_label_value(clause, match)
         ]
         roles = [
             role_match

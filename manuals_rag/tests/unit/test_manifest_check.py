@@ -1,8 +1,68 @@
 import copy
 import importlib.util
 import json
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _provide_tracked_file_git_fixture_when_binary_is_absent(monkeypatch):
+    """Emulate the tiny tracked-file Git surface used by temporary fixtures.
+
+    The production service image intentionally omits the Git CLI. These unit
+    cases only need init/add/commit plus tracked-file queries; preserving those
+    semantics keeps the manifest freshness assertions active in that image.
+    """
+    if shutil.which("git") is not None:
+        return
+
+    original_run = subprocess.run
+    tracked_by_root: dict[Path, set[str]] = {}
+
+    def result(argv, *, returncode=0, stdout="", stderr="", check=False):
+        if check and returncode:
+            raise subprocess.CalledProcessError(
+                returncode, argv, output=stdout, stderr=stderr
+            )
+        return subprocess.CompletedProcess(argv, returncode, stdout, stderr)
+
+    def fake_run(argv, *args, **kwargs):
+        command = [str(item) for item in argv]
+        check = bool(kwargs.get("check"))
+        if not command or command[0] != "git":
+            return original_run(argv, *args, **kwargs)
+        if len(command) >= 3 and command[1] == "init":
+            root = Path(command[-1]).resolve()
+            tracked_by_root[root] = set()
+            return result(command, check=check)
+        if len(command) < 4 or command[1] != "-C":
+            return result(
+                command, returncode=1, stderr="unsupported fixture Git command", check=check
+            )
+        root = Path(command[2]).resolve()
+        operation = command[3:]
+        if root not in tracked_by_root:
+            return result(command, returncode=128, stderr="not a Git repository", check=check)
+        if operation and operation[0] == "add":
+            tracked_by_root[root].update(operation[1:])
+            return result(command, check=check)
+        if "commit" in operation:
+            return result(command, check=check)
+        if operation == ["rev-parse", "--show-toplevel"]:
+            return result(command, stdout=f"{root}\n", check=check)
+        if operation == ["rev-parse", "--show-prefix"]:
+            return result(command, stdout="", check=check)
+        if operation[:2] == ["ls-files", "--error-unmatch"] and len(operation) == 3:
+            returncode = 0 if operation[2] in tracked_by_root[root] else 1
+            return result(command, returncode=returncode, check=check)
+        return result(
+            command, returncode=1, stderr="unsupported fixture Git command", check=check
+        )
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
 
 def _load_manifest_check_module():

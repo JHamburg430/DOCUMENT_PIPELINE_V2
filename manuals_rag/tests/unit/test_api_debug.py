@@ -6,6 +6,7 @@ from apps.api import main
 from apps.api import debug as api_debug
 from manuals_rag_evals.retrieval_eval import RetrievalEvalCase
 from manuals_rag_schemas.documents import AnswerResponse, SearchResult
+from manuals_rag_permissions.auth import Principal
 
 
 client = TestClient(app)
@@ -59,8 +60,13 @@ def test_stream_answer_validation_receives_query(monkeypatch):
         insufficient_evidence=False,
     )
     seen_queries = []
+    seen_prompt = []
 
-    monkeypatch.setattr(api_debug, "_stream_llm_json", lambda **_kwargs: (generated.model_dump(), "{}"))
+    def fake_stream_llm_json(**kwargs):
+        seen_prompt.append(kwargs["messages"][-1]["content"])
+        return generated.model_dump(), "{}"
+
+    monkeypatch.setattr(api_debug, "_stream_llm_json", fake_stream_llm_json)
 
     def fake_validate(answer, results, query=""):
         seen_queries.append(query)
@@ -78,6 +84,8 @@ def test_stream_answer_validation_receives_query(monkeypatch):
 
     assert answer.answer == generated.answer
     assert seen_queries == [query]
+    assert "Atomic source-faithful evidence facts" in seen_prompt[0]
+    assert "Raw evidence excerpts for exact wording" in seen_prompt[0]
 
 
 def test_stream_conditioned_measurement_uses_exact_limit_without_model(monkeypatch):
@@ -730,6 +738,36 @@ def test_stream_step_payload_includes_retrieval_samples():
     assert payload["samples"][0]["content_preview"] == "Use 24 VDC power and verify the status LED."
 
 
+def test_stream_step_payload_separates_full_candidate_manifest_from_preview():
+    state = {
+        "dense_results": [
+            {
+                "chunk_id": f"chunk-{index}",
+                "score": 1.0 - index / 10,
+                "source_document_id": "doc-1",
+                "document_version_id": "ver-1",
+                "pages": [index],
+                "section_path": ["Setup"],
+                "content": f"Evidence {index}",
+                "metadata": {"retrieval_stage": "dense", "lane": "dense"},
+            }
+            for index in range(1, 5)
+        ]
+    }
+
+    payload = api_debug._stream_step_payload("run_dense_search", state, sample_limit=2)
+
+    assert payload["candidate_count"] == 4
+    assert [item["rank"] for item in payload["candidate_manifest"]] == [1, 2, 3, 4]
+    assert [item["chunk_id"] for item in payload["candidate_manifest"]] == [
+        "chunk-1", "chunk-2", "chunk-3", "chunk-4"
+    ]
+    assert payload["preview_count"] == 2
+    assert [item["chunk_id"] for item in payload["preview_samples"]] == ["chunk-1", "chunk-2"]
+    assert payload["samples"] == payload["preview_samples"]
+    assert payload["candidate_manifest"][0]["provenance"]["lane"] == "dense"
+
+
 def test_explain_retrieval_exposes_corrective_trace(monkeypatch):
     trace = {
         "attempted": True,
@@ -749,6 +787,11 @@ def test_explain_retrieval_exposes_corrective_trace(monkeypatch):
     )
     monkeypatch.setattr(main, "build_filters", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(main, "retrieve", lambda *_args, **_kwargs: [result])
+    monkeypatch.setattr(
+        main,
+        "fetch_all",
+        lambda *_args: [{"id": "manuals", "permissions_json": {"roles": ["admin"]}}],
+    )
 
     response = client.post(
         "/explain-retrieval",
@@ -832,9 +875,10 @@ def _install_fake_run_store(monkeypatch):
     def fake_execute(query, params=()):
         normalized = " ".join(query.split()).lower()
         if normalized.startswith("insert into app_runs"):
-            run_id, run_type, request_json = params
+            run_id, tenant_id, run_type, request_json = params
             runs[run_id] = {
                 "id": run_id,
+                "tenant_id": tenant_id,
                 "run_type": run_type,
                 "status": "queued",
                 "request_json": request_json,
@@ -845,8 +889,9 @@ def _install_fake_run_store(monkeypatch):
             }
             return
         if normalized.startswith("update app_runs set status = coalesce"):
-            status, progress_json, result_json, error, run_id = params
+            status, progress_json, result_json, error, run_id, tenant_id = params
             run = runs[run_id]
+            assert run["tenant_id"] == tenant_id
             if status is not None:
                 run["status"] = status
             if progress_json is not None:
@@ -857,8 +902,8 @@ def _install_fake_run_store(monkeypatch):
                 run["error"] = error
             return
         if normalized.startswith("insert into app_run_events"):
-            run_id, event_index, event_json = params
-            events.append({"run_id": run_id, "event_index": event_index, "event_json": main.json.loads(event_json)})
+            run_id, tenant_id, event_index, event_json = params
+            events.append({"run_id": run_id, "tenant_id": tenant_id, "event_index": event_index, "event_json": main.json.loads(event_json)})
             return
         if normalized.startswith("update app_runs set status = 'failed'"):
             for run in runs.values():
@@ -891,6 +936,12 @@ def _install_fake_run_store(monkeypatch):
 
     def fake_fetch_all(query, params=()):
         normalized = " ".join(query.split()).lower()
+        if "from corpora" in normalized:
+            requested = params[1] if len(params) > 1 else ["manuals_vendor_keyence"]
+            return [
+                {"id": corpus_id, "permissions_json": {"roles": ["admin", "auditor", "operator"]}}
+                for corpus_id in requested
+            ]
         if "from app_runs" in normalized:
             rows = [dict(run) for run in runs.values()]
             if "null::jsonb as result_json" in normalized:
@@ -1047,6 +1098,7 @@ def test_debug_query_endpoint_returns_pipeline_snapshot(monkeypatch):
 
 
 def test_debug_query_run_endpoints_return_polled_progress(monkeypatch):
+    _install_fake_run_store(monkeypatch)
     class ImmediateThread:
         def __init__(self, target=None, args=(), daemon=None):
             self.target = target
@@ -1083,8 +1135,8 @@ def test_debug_query_run_endpoints_return_polled_progress(monkeypatch):
 
 def test_streaming_eval_persists_completion_and_progress_events(monkeypatch):
     runs, events = _install_fake_run_store(monkeypatch)
-    monkeypatch.setattr(main, "_load_eval_cases", lambda payload: (["corpus"], None, [_fake_eval_case()], []))
-    monkeypatch.setattr(main, "_eval_search_scope", lambda corpus_ids, document_id: (corpus_ids, {}))
+    monkeypatch.setattr(main, "_load_eval_cases", lambda payload, tenant_id: (["corpus"], None, [_fake_eval_case()], []))
+    monkeypatch.setattr(main, "_eval_search_scope", lambda principal, corpus_ids, document_id: (corpus_ids, {}))
     monkeypatch.setattr(main, "score_search_results", lambda _case, _results: {"passed": True, "rank": 1})
     monkeypatch.setattr(main, "_score_answer", lambda _case, _answer, _retrieval: {"passed": True, "failure_reasons": []})
     monkeypatch.setattr(main, "_top_results_from_query_debug", lambda _result: [{"chunk_id": "chunk-1"}])
@@ -1128,7 +1180,7 @@ def test_streaming_eval_persists_completion_and_progress_events(monkeypatch):
 
 def test_async_eval_start_returns_run_id_and_persists_queued_event(monkeypatch):
     runs, events = _install_fake_run_store(monkeypatch)
-    monkeypatch.setattr(main, "_load_eval_cases", lambda payload: (["corpus"], None, [], ["no cases"]))
+    monkeypatch.setattr(main, "_load_eval_cases", lambda payload, tenant_id: (["corpus"], None, [], ["no cases"]))
 
     response = client.post(
         "/eval/end-to-end-run?sample_limit=5",
@@ -1150,8 +1202,8 @@ def test_async_eval_start_returns_run_id_and_persists_queued_event(monkeypatch):
 
 def test_streaming_eval_fails_when_nested_query_stream_does_not_complete(monkeypatch):
     runs, events = _install_fake_run_store(monkeypatch)
-    monkeypatch.setattr(main, "_load_eval_cases", lambda payload: (["corpus"], None, [_fake_eval_case()], []))
-    monkeypatch.setattr(main, "_eval_search_scope", lambda corpus_ids, document_id: (corpus_ids, {}))
+    monkeypatch.setattr(main, "_load_eval_cases", lambda payload, tenant_id: (["corpus"], None, [_fake_eval_case()], []))
+    monkeypatch.setattr(main, "_eval_search_scope", lambda principal, corpus_ids, document_id: (corpus_ids, {}))
     monkeypatch.setattr(main, "stream_query_debug_events", lambda _request, sample_limit=10: iter([{"event": "run_started", "step_sequence": []}]))
 
     response = client.post(
@@ -1238,8 +1290,8 @@ def test_get_run_can_omit_large_result_payload(monkeypatch):
 def test_debug_documents_endpoint_returns_recent_listing(monkeypatch):
     captured = {}
 
-    def fake_list_recent_documents(*, limit):
-        captured["limit"] = limit
+    def fake_list_recent_documents(*, limit, tenant_id):
+        captured.update({"limit": limit, "tenant_id": tenant_id})
         return [{"document_id": "doc-1", "source_filename": "CA-EN100U_Datasheet.pdf"}]
 
     monkeypatch.setattr(main, "list_recent_documents", fake_list_recent_documents)
@@ -1248,14 +1300,53 @@ def test_debug_documents_endpoint_returns_recent_listing(monkeypatch):
 
     assert response.status_code == 200
     assert response.json()[0]["document_id"] == "doc-1"
-    assert captured == {"limit": 5}
+    assert captured == {"limit": 5, "tenant_id": main.settings.default_tenant_id}
+
+
+def test_debug_ingestion_status_aggregates_chunk_counts_once(monkeypatch):
+    queries = []
+
+    def fake_fetch_all(query, params=()):
+        normalized = " ".join(query.split())
+        queries.append(normalized)
+        if "from source_documents where tenant_id = %s group by corpus_id" in normalized:
+            return [{"corpus_id": "manuals", "ingest_status": "indexed", "count": 1}]
+        if "from ingestion_runs ir join source_documents sd" in normalized and "group by status" in normalized:
+            return [{"status": "completed", "count": 1}]
+        if "from ingestion_runs ir" in normalized:
+            return [{"run_id": "run-1", "document_id": "doc-1", "status": "completed"}]
+        if "from source_documents sd" in normalized:
+            return [{"document_id": "doc-1", "ingest_status": "indexed"}]
+        if "from retrieval_chunks rc" in normalized and "group by source_document_id" in normalized:
+            return [{"source_document_id": "doc-1", "chunk_count": 42}]
+        if "from ingestion_run_steps" in normalized:
+            return [{"run_id": "run-1", "step_key": "parse", "sequence": 1, "status": "completed"}]
+        raise AssertionError(normalized)
+
+    class FakeRedis:
+        def llen(self, _queue):
+            return 0
+
+    monkeypatch.setattr(main, "ensure_ingestion_step_table", lambda: None)
+    monkeypatch.setattr(main, "fetch_all", fake_fetch_all)
+    monkeypatch.setattr(main, "redis_client", FakeRedis)
+
+    response = client.get("/debug/ingestion-status?limit=200", headers=ADMIN_HEADERS)
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["recent_runs"][0]["chunk_count"] == 42
+    assert payload["recent_documents"][0]["chunk_count"] == 42
+    assert payload["recent_runs"][0]["step_count"] == 1
+    assert sum("from retrieval_chunks rc" in query and "group by source_document_id" in query for query in queries) == 1
 
 
 def test_debug_document_snapshot_endpoint_returns_extraction_samples(monkeypatch):
     def fake_fetch_one(_query, _params):
-        return {
-            "document_id": "doc-1",
-            "corpus_id": "manuals_vendor_keyence",
+            return {
+                "document_id": "doc-1",
+                "tenant_id": main.settings.default_tenant_id,
+                "corpus_id": "manuals_vendor_keyence",
             "title": "CA-EN100U Datasheet",
             "source_filename": "CA-EN100U_Datasheet.pdf",
             "manufacturer": "Keyence",
@@ -1273,6 +1364,13 @@ def test_debug_document_snapshot_endpoint_returns_extraction_samples(monkeypatch
         }
 
     def fake_fetch_all(query, params):
+        if "from corpora" in query:
+            return [
+                {
+                    "id": "manuals_vendor_keyence",
+                    "permissions_json": {"roles": ["admin"]},
+                }
+            ]
         if "from logical_nodes" in query and "group by node_type" in query:
             return [{"node_type": "spec", "count": 3}, {"node_type": "paragraph", "count": 2}]
         if "from logical_nodes" in query:
@@ -1331,3 +1429,43 @@ def test_debug_document_snapshot_endpoint_returns_extraction_samples(monkeypatch
     assert payload["document"]["document_id"] == "doc-1"
     assert payload["logical_nodes"]["samples"][0]["spec_name"] == "Voltage"
     assert payload["retrieval_chunks"]["samples"][0]["chunk_type"] == "spec_record"
+
+
+def test_debug_ingestion_search_returns_bounded_component_previews(monkeypatch):
+    seen = {}
+    def fake_fetch_all(query, params=()):
+        seen["query"] = query
+        seen["params"] = params
+        return [{
+            "document_id": "doc-1", "corpus_id": "manuals", "source_filename": "manual.pdf",
+            "version_id": "ver-1", "page_count": 10, "component": "retrieval_chunk",
+            "page_from": 4, "preview": "Voltage: 24 V", "updated_at": None,
+        }]
+    monkeypatch.setattr(main, "fetch_all", fake_fetch_all)
+    rows = main.debug_ingestion_search(
+        "24 V",
+        limit=100,
+        principal=Principal(subject="test", role="admin", tenant_id="local-tenant"),
+    )
+    assert rows[0]["component"] == "retrieval_chunk"
+    assert "metadata_json" in seen["query"]
+    assert seen["params"][-1] == 100
+
+
+def test_debug_document_knowledge_graph_returns_persisted_graph(monkeypatch):
+    monkeypatch.setattr(main, "fetch_one", lambda *_args: {
+        "id": "doc-1", "tenant_id": "local-tenant", "corpus_id": "manuals",
+        "source_filename": "manual.pdf", "current_version_id": "ver-1",
+    })
+    def fake_fetch_all(query, *_args):
+        if "from corpora" in query:
+            return [{"id": "manuals", "permissions_json": {"roles": ["admin"]}}]
+        return [{
+            "graph": {"schema": "procedure-evidence-graph-v1", "nodes": [{"id": "document"}], "edges": []}
+        }]
+    monkeypatch.setattr(main, "fetch_all", fake_fetch_all)
+    payload = main.debug_document_knowledge_graph(
+        "doc-1", principal=Principal(subject="test", role="admin", tenant_id="local-tenant")
+    )
+    assert payload["available"] is True
+    assert payload["node_count"] == 1

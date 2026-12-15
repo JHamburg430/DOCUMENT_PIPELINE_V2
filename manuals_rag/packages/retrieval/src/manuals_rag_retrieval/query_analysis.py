@@ -94,6 +94,11 @@ def analyze_query(query: str) -> QueryAnalysis:
         r"\b(?:select|choose|use)(?:s|d)?\b.{0,30}\bbetween\b",
         lowered,
     )
+    display_code_lookup_shape = re.search(
+        r"\bwhat\s+does\s+(?:the\s+)?[a-z][a-z0-9_-]{1,10}\s+display\s+code\s+"
+        r"(?:indicate|mean|represent)\b",
+        lowered,
+    )
     if structured_lookup_field and (structured_lookup_shape or structured_reverse_lookup_shape):
         types.append("structured_lookup")
         preferred_chunk_types.extend(["table_record", "spec_record", "section_window"])
@@ -102,6 +107,9 @@ def analyze_query(query: str) -> QueryAnalysis:
         preferred_chunk_types.extend(["table_record", "spec_record", "section_window"])
     if named_choice_lookup_shape:
         types.append("structured_lookup")
+        preferred_chunk_types.extend(["table_record", "section_window"])
+    if display_code_lookup_shape:
+        types.extend(["structured_lookup", "troubleshooting"])
         preferred_chunk_types.extend(["table_record", "section_window"])
     requested_doc_kind = None
     if "datasheet" in lowered:
@@ -138,6 +146,7 @@ def analyze_query(query: str) -> QueryAnalysis:
         "weight",
         "capacity",
         "connector",
+        "tolerance",
     }
     explicit_spec_lookup = (
         "specification" in lowered
@@ -168,8 +177,11 @@ def analyze_query(query: str) -> QueryAnalysis:
         types.append("troubleshooting")
         types.append("structured_lookup")
         preferred_chunk_types.extend(["table_record", "section_window"])
-    if re.search(r"\b(?:compare|difference|versus)\b", lowered) or re.search(r"\bvs\.?\b", lowered) and not re.search(
-        r"\bvs\.?\s+series\b", lowered
+    if re.search(r"\b(?:compare|difference|versus)\b", lowered) or (
+        re.search(r"\bvs\.?\b", lowered)
+        and not re.search(r"\bvs\.?\s+series\b", lowered)
+        and not re.search(r"\bvs\.?\s+(?:camera|creator|viewer|system)\b", lowered)
+        and not re.search(r"\bvs[-:][a-z0-9]", lowered)
     ):
         types.append("comparison")
         preferred_chunk_types.extend(["spec_record", "datasheet_record", "table_record"])
@@ -195,12 +207,23 @@ def analyze_query(query: str) -> QueryAnalysis:
         types.append("general")
     model_match_spans: list[tuple[int, int]] = []
     model_matches: list[tuple[int, str]] = []
+    compact_protocols = {
+        "RS232",
+        "RS232C",
+        "RS485",
+        "TCPIP",
+        "UDPV4",
+        "IPV4",
+        "IPV6",
+        "ETHERNETIP",
+    }
     for match in re.finditer(r"\b[A-Z]{1,5}\d{0,4}(?:[-:][A-Z0-9]{1,8})+\b", query):
         if not any(char.isdigit() for char in match.group(0)):
             continue
+        if re.sub(r"[^A-Z0-9]", "", match.group(0).upper()) in compact_protocols:
+            continue
         model_matches.append((match.start(), match.group(0)))
         model_match_spans.append(match.span())
-    compact_protocols = {"RS232", "RS232C", "RS485", "TCPIP", "UDPV4", "IPV4", "IPV6"}
     for match in re.finditer(r"\b[A-Z]{2,5}\d{3,8}[A-Z]?\b", query):
         identifier = match.group(0)
         if identifier in compact_protocols:
@@ -215,6 +238,14 @@ def analyze_query(query: str) -> QueryAnalysis:
     ):
         group_name = "model" if match.group("model") else "article_model"
         model = match.group(group_name).upper()
+        # Connector standards such as M8/M12 describe an interface, not a
+        # product identity.  Treating ``with an M12 connector`` as a model
+        # makes otherwise valid evidence fail the product-scope guard.
+        suffix = query[match.end(group_name) : match.end(group_name) + 24]
+        if model in {"M8", "M12", "M16", "M23"} and re.match(
+            r"\s+(?:\d+[- ]?pin\s+)?connector\b", suffix, flags=re.IGNORECASE
+        ):
+            continue
         start = match.start(group_name)
         span = (start, match.end(group_name))
         if not any(existing_start == start for existing_start, _value in model_matches):

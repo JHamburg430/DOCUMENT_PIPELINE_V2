@@ -4,168 +4,267 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Manuals RAG Console</title>
-    <link rel="stylesheet" href="/styles.css?v=20260911-agent-chat" />
+    <link rel="stylesheet" href="/styles.css?v=20261117-agent-trace-003" />
   </head>
   <body>
-    <main class="app-shell">
+    <main id="app-content" class="app-shell">
       <header class="topbar">
         <div>
           <h1>Manuals RAG Console</h1>
-          <p id="connection-status">Connecting to API...</p>
+          <p id="connection-status" class="connection-status running" role="status" aria-live="polite">
+            <span class="connection-spinner" aria-hidden="true"></span>
+            <span data-connection-message>Connecting to API…</span>
+            <span class="connection-elapsed" data-connection-elapsed>0s</span>
+          </p>
+          <p id="ui-activity-indicator" class="ui-activity-indicator" role="status" aria-live="polite" hidden>
+            <span class="ui-loading-mark" aria-hidden="true"></span>
+            <span data-ui-activity-label>Working…</span>
+          </p>
         </div>
-        <nav class="tabs" aria-label="Views">
-          <button class="tab active" data-tab="matrix">Eval Matrix</button>
-          <button class="tab" data-tab="agent-chat">Agent</button>
-          <button class="tab" data-tab="search">Search</button>
-          <button class="tab" data-tab="agent-lab">Agent Lab</button>
-          <button class="tab" data-tab="ingestion">Ingestion</button>
-          <button class="tab" data-tab="history">Run History</button>
-        </nav>
+        <div class="topbar-actions">
+          <nav class="tabs" aria-label="Views">
+            <button class="tab active" data-tab="overview">Overview</button>
+            <button class="tab" data-tab="evaluation">Evaluation</button>
+            <button class="tab" data-tab="agent-chat">Workbench</button>
+            <button class="tab" data-tab="pipeline">Pipeline</button>
+            <button class="tab" data-tab="search">Search</button>
+            <button class="tab" data-tab="ingestion">Ingestion</button>
+            <button class="tab" data-tab="history">Run History</button>
+          </nav>
+        </div>
+        <div class="global-corpus-scope" role="group" aria-label="Corpus scope">
+          <label for="global-corpus-selector">Corpus scope</label>
+          <select id="global-corpus-selector" aria-describedby="global-corpus-scope-note">
+            <option value="">Loading corpora…</option>
+          </select>
+          <span id="global-corpus-scope-note" class="global-corpus-scope-note">All views and new runs use this corpus.</span>
+        </div>
       </header>
 
-      <section id="matrix" class="tab-panel active">
+      <section id="overview" class="tab-panel active">
+        <header class="panel evaluation-workspace-header">
+          <div><h2>Activity overview</h2><p class="muted">One live view of ingestion, metadata recovery, evaluations, and agent tests.</p></div>
+          <button class="overview-workbench-cta" type="button" data-open-workbench>Open live Agent Workbench →</button>
+          <div class="overview-header-status"><span id="overview-live-state" class="overview-live-state idle"><span class="overview-live-icon" aria-hidden="true"></span><strong>NO ACTIVE RUN</strong></span><span id="overview-updated" class="muted">Waiting for live state…</span><div id="overview-run-context" class="overview-run-context" role="status" aria-live="polite">No question set is running.</div></div>
+        </header>
+        <section class="panel overview-activity-panel">
+          <div id="overview-activity" class="metrics overview-activity-grid" aria-live="polite"><div class="empty-state">Synchronizing active processes…</div></div>
+        </section>
+        <section class="panel overview-agent-panel" aria-labelledby="overview-agent-title">
+          <div class="section-heading"><div><h2 id="overview-agent-title">Agent evaluation</h2><p class="panel-subtitle">Question-by-question progress, retrieval decisions, evidence checks, and answer history.</p></div><span id="overview-agent-run-badge" class="status-pill idle">No run loaded</span></div>
+          <div id="overview-agent-progress" class="overview-agent-progress" aria-live="polite"><div class="empty-state">Waiting for an evaluation run…</div></div>
+          <div id="overview-agent-history" class="overview-agent-history" role="log" aria-live="polite"><div class="empty-state">Previous question history will appear here.</div></div>
+        </section>
+        <section class="panel overview-improvement-panel"><div class="section-heading"><div><h2>Agent improvement loop</h2><p class="panel-subtitle">Failure evidence, recommended next step, and Codex actions.</p></div><span class="muted">Review before changing the harness</span></div><div id="overview-improvement-loop" class="overview-list" aria-live="polite">No improvement records yet.</div></section>
+        <section class="panel overview-runs-panel">
+          <div class="section-heading"><h2>Current runs</h2><span class="muted">Each setup remains isolated</span></div>
+          <div id="overview-runs" class="matrix-table-shell" aria-live="polite"></div>
+        </section>
+        <section class="panel overview-log-panel">
+          <div class="section-heading"><h2>Central activity log</h2><span class="muted">Durable events used for regression review</span></div>
+          <div id="overview-log" class="overview-log" aria-live="polite"></div>
+        </section>
+      </section>
+
+      <section class="production-readiness" aria-labelledby="production-readiness-heading">
+        <header class="production-readiness-header">
+          <div>
+            <span class="readiness-eyebrow">Release path</span>
+            <h2 id="production-readiness-heading">Production readiness</h2>
+          </div>
+          <p id="production-readiness-summary" aria-live="polite">Loading verified readiness evidence…</p>
+        </header>
+        <details class="production-readiness-details">
+          <summary><span>View release gates and corpus evidence</span><span class="readiness-details-hint">Detailed status</span></summary>
+          <div id="production-readiness-timeline" class="readiness-timeline" aria-live="polite">
+            <div class="readiness-loading">Synchronizing readiness gates…</div>
+          </div>
+          <section class="readiness-evidence-panel" aria-labelledby="readiness-evidence-heading">
+            <div class="section-heading"><div><h3 id="readiness-evidence-heading">Corpus-gate evidence</h3><p class="panel-subtitle">Saved preflight and content-audit reports only; no report is treated as authoritative unless it explicitly says so.</p></div></div>
+            <div id="production-readiness-evidence" class="readiness-evidence-grid" aria-live="polite"><div class="readiness-loading">Discovering saved reports…</div></div>
+          </section>
+        </details>
+      </section>
+
+      <button type="button" class="workbench-resizer console-resizer" data-layout-resizer="readiness" aria-label="Resize space above the Workbench" aria-valuemin="6" aria-valuemax="28" aria-valuenow="8" title="Drag to resize the space above the Workbench"><span aria-hidden="true"></span></button>
+
+      <section id="verification-ledger" class="tab-panel">
+        <header class="panel evaluation-workspace-header">
+          <div>
+            <h2>Controller Verification Ledger</h2>
+            <p class="muted">Facet-by-facet evidence state from the latest agent retrieval run. Synthesis is allowed only when every required facet is confirmed.</p>
+          </div>
+          <span id="verification-ledger-status" class="status-pill">No run loaded</span>
+        </header>
+        <section class="panel ledger-summary-panel">
+          <div id="verification-ledger-summary" class="matrix-summary empty-state">Run a question from the Evaluation → Live Agent Retrieval Lab to populate this page.</div>
+        </section>
         <section class="panel">
-          <div class="section-heading">
-            <h2>Eval Matrix</h2>
-            <span id="matrix-run-id" class="muted">Loading question-bank matrix...</span>
+          <div class="section-heading"><h2>Required facets</h2><span class="muted">Controller-owned completion state</span></div>
+          <div id="verification-ledger-table" class="matrix-table-shell"></div>
+        </section>
+        <section class="panel">
+          <div class="section-heading"><h2>Evidence and contradictions</h2><span class="muted">Evidence retained for answer synthesis</span></div>
+          <div id="verification-ledger-details" class="ledger-details"></div>
+        </section>
+      </section>
+
+      <section id="evaluation" class="tab-panel">
+        <header class="panel evaluation-workspace-header">
+          <div>
+            <h2>Complete pipeline evaluation</h2>
+            <p class="muted">Evaluate the selected corpus end to end: source admission, metadata scope, query understanding, retrieval, evidence assembly, and grounded answers.</p>
           </div>
-          <div class="matrix-actions">
-            <button id="matrix-run-all-bank" type="button">Run All Bank</button>
-            <label>
-              Column
-              <select id="matrix-column"></select>
-            </label>
-            <button id="matrix-run-column" type="button">Evaluate Column</button>
-            <label class="inline-check">
-              <input id="matrix-use-model-judge" type="checkbox" />
-              <span>Use diagnostic model judge for answer information</span>
-            </label>
-            <label class="inline-check">
-              <input id="matrix-stop-on-answer-failure" type="checkbox" checked />
-              <span>Stop on first answer failure</span>
-            </label>
-            <button id="matrix-refresh" type="button">Refresh</button>
-            <button id="matrix-clear-results" type="button">Clear Results</button>
-            <button id="matrix-stop" type="button" disabled>Stop</button>
-          </div>
-          <details class="matrix-generation-controls" open>
-            <summary>Question generation</summary>
-            <div class="matrix-generation-grid">
-              <label data-generation-field="always">
-                Type
-                <select id="matrix-generation-task">
-                  <option value="single_step_retrieval">Single-step</option>
-                  <option value="multi_step_retrieval">Multi-step</option>
+          <nav class="evaluation-subtabs" aria-label="Pipeline evaluation views">
+            <button class="evaluation-subtab active" data-eval-view="pipeline-component-suite">Component evaluations</button>
+            <button class="evaluation-subtab" data-eval-view="question-matrix-workspace">Full agent evaluation</button>
+          </nav>
+        </header>
+        <section id="pipeline-component-suite" class="panel pipeline-component-suite" aria-labelledby="pipeline-component-suite-title">
+          <div class="pipeline-suite-heading">
+            <div>
+              <span class="run-overview-eyebrow">PIPELINE QUALITY MAP</span>
+              <h2 id="pipeline-component-suite-title">Component evaluation suite</h2>
+              <p class="muted">A single corpus-scoped view from source admission through grounded answers. Each card reports pass/fail coverage, timing, and the next focused run.</p>
+            </div>
+            <div class="pipeline-suite-actions">
+              <span id="pipeline-suite-context" class="muted"><span class="ui-loading-mark" aria-hidden="true"></span> Loading selected corpus…</span>
+              <label class="pipeline-question-selector">
+                <span>Question view</span>
+                <select id="pipeline-question-selector" aria-label="Question view">
+                  <option value="all">All questions</option>
                 </select>
               </label>
-              <label data-generation-field="multi">
-                Multi-step family
-                <select id="matrix-generation-family">
-                  <option value="all">All</option>
-                  <option value="contextual_section">Contextual section</option>
-                  <option value="warning_step">Warning + step</option>
-                  <option value="cross_document">Cross-document</option>
-                  <option value="sibling_table_rows">Sibling table rows</option>
-                </select>
-              </label>
-              <label data-generation-field="always">
-                Questions
-                <input id="matrix-generation-count" type="number" min="1" max="10000" value="20" />
-              </label>
-              <label data-generation-field="always">
-                Chunk offset
-                <input id="matrix-generation-offset" type="number" min="0" value="0" />
-              </label>
-              <label data-generation-field="always">
-                Attempt window
-                <input id="matrix-generation-window" type="number" min="0" value="0" />
-              </label>
-              <label data-generation-field="single">
-                Questions per window
-                <input id="matrix-generation-per-window" type="number" min="1" max="20" value="1" />
-              </label>
-              <label data-generation-field="single-llm">
-                Model context
-                <input id="matrix-generation-num-ctx" type="number" min="0" max="262144" value="4096" />
-              </label>
-              <label data-generation-field="always">
-                Query timeout
-                <input id="matrix-generation-timeout" type="number" min="1" max="3600" value="60" />
-              </label>
-              <label class="inline-check" data-generation-field="single">
-                <input id="matrix-generation-resume" type="checkbox" checked />
-                <span>Use prior questions as generation history</span>
-              </label>
-              <label class="matrix-generation-prompt" data-generation-field="single-llm">
-                Prompt guidance
-                <textarea id="matrix-generation-prompt" rows="3">Generate realistic engineer, technician, sales, support, or manager questions that are specific to the supplied source content. First use the document context to identify the product/device, parent article, feature area, and source-backed answer. Prefer concrete procedures, specs, limits, warnings, settings, table row subjects, units, symptoms, and user-visible product anchors when the source supports them. Optimize for useful retrieval questions, not exhaustive coverage of every parseable cell. Avoid vague questions, filename/document artifacts, and questions about storage format, display precision, parser coordinates, or internal representation unless clearly user-facing. If the source window cannot support a specific non-duplicative user-style question, return NONE.</textarea>
-              </label>
-              <div class="matrix-generation-buttons">
-                <button id="matrix-generate-questions" type="button">Generate Questions</button>
-                <button id="matrix-clear-questions" type="button">Clear Questions</button>
-                <button id="matrix-reset-bank" type="button">Reset Bank</button>
+              <span id="pipeline-suite-load-status" class="pipeline-suite-load-status" role="status" aria-live="polite" hidden>
+                <span class="ui-loading-mark" aria-hidden="true"></span>
+                <span data-pipeline-suite-load-label>Loading component suite…</span>
+              </span>
+              <span id="pipeline-suite-run-feedback" class="pipeline-suite-run-feedback" role="status" aria-live="polite"></span>
+              <button id="run-pipeline-component-suite" type="button">Run all components</button>
+              <button id="refresh-pipeline-component-suite" class="secondary-button" type="button">Refresh</button>
+            </div>
+          </div>
+          <div id="pipeline-suite-overview" class="pipeline-suite-overview empty-state">Loading component evidence…</div>
+          <div id="pipeline-suite-diagnostic-note" class="pipeline-suite-diagnostic-note" role="status"></div>
+          <div id="pipeline-suite-selection-detail" class="pipeline-suite-selection-detail" aria-live="polite"></div>
+          <div id="pipeline-suite-cards" class="pipeline-suite-cards" aria-live="polite"></div>
+          <section id="pipeline-agent-evaluations" class="pipeline-agent-evaluations" aria-labelledby="pipeline-agent-evaluations-title">
+            <div class="pipeline-agent-evaluations-heading">
+              <div>
+                <span class="run-overview-eyebrow">AGENT COMPONENTS</span>
+                <h3 id="pipeline-agent-evaluations-title">Agent structure, context, memory, and grounding</h3>
+                <p class="muted">Run each controller category independently. These checks isolate agent behavior before the full agent evaluation uses the complete retrieval and answer path.</p>
               </div>
+              <span id="pipeline-agent-evaluations-status" class="status-pill idle">Not loaded</span>
+            </div>
+            <div id="pipeline-agent-evaluation-categories" class="pipeline-agent-evaluation-categories" aria-live="polite"></div>
+          </section>
+          <p class="pipeline-suite-note"><strong>How to read this:</strong> every card is a selected-corpus component evaluation and can be run independently. The full agent evaluation is separate and is the only run that exercises the complete controller, retrieval, evidence, and answer path together.</p>
+        </section>
+        <section id="question-matrix-workspace" class="panel evaluation-section">
+          <div class="section-heading">
+            <div><h2>Full agent evaluation</h2><p class="muted">Runs the selected question set through the production agent controller, using the component pipeline for retrieval, evidence organization, and answer generation.</p></div>
+            <span id="matrix-run-id" class="muted">Loading full-agent results...</span>
+          </div>
+          <section id="matrix-run-overview" class="matrix-run-overview idle" aria-live="polite">
+            <div>
+              <span class="run-overview-eyebrow">Current activity</span>
+              <strong>No evaluation is running</strong>
+            <small>This is the live end-to-end agent evaluation for the selected corpus. Component checks remain independent.</small>
+            </div>
+          </section>
+          <details class="evaluation-disclosure matrix-run-controls" open>
+            <summary><span>Full-agent run controls</span><small>Run and reconcile the end-to-end agent evaluation</small></summary>
+            <div class="matrix-actions">
+              <button id="run-full-agent-evaluation" type="button">Run full agent evaluation</button>
+              <button id="matrix-refresh" type="button">Refresh</button>
+              <button id="matrix-stop" type="button" disabled>Stop</button>
             </div>
           </details>
-          <div id="matrix-action-status" class="empty-state">No matrix job running.</div>
-          <div class="matrix-view-controls">
-            <label>
-              Find
-              <input id="matrix-filter-text" placeholder="Question, dataset, source, answer..." />
-            </label>
-            <label>
-              Run or Analysis
-              <input id="matrix-filter-run" placeholder="Run id, live job id, dataset..." />
-            </label>
-            <label>
-              Type
-              <select id="matrix-filter-type">
-                <option value="">All types</option>
-                <option value="single">Single</option>
-                <option value="multi_step">Multi-step</option>
-                <option value="multi_doc">Multi-doc</option>
-              </select>
-            </label>
-            <label>
-              Any Stage
-              <select id="matrix-filter-status">
-                <option value="">Any status</option>
-                <option value="pass">Pass</option>
-                <option value="fail">Fail</option>
-                <option value="blank">Blank</option>
-              </select>
-            </label>
-            <button id="matrix-clear-filters" type="button">Clear Filters</button>
-          </div>
-          <details class="matrix-column-picker">
-            <summary>Columns and stage filters</summary>
-            <div id="matrix-column-picker"></div>
+          <details class="evaluation-disclosure matrix-activity-disclosure">
+            <summary><span>Live activity</span><small>Recent events and generated questions</small></summary>
+            <div id="matrix-action-status" class="empty-state">No matrix job running.</div>
           </details>
+          <details class="evaluation-disclosure matrix-view-disclosure">
+            <summary><span>Find and filter</span><small>Narrow rows or choose visible stages</small></summary>
+            <div class="matrix-view-controls">
+              <label>
+                Find
+                <input id="matrix-filter-text" placeholder="Question, dataset, source, answer..." />
+              </label>
+              <label>
+                Run or Analysis
+                <input id="matrix-filter-run" placeholder="Run id, live job id, dataset..." />
+              </label>
+              <label>
+                Type
+                <select id="matrix-filter-type">
+                  <option value="">All types</option>
+                  <option value="single">Single</option>
+                  <option value="multi_step">Multi-step</option>
+                  <option value="multi_doc">Multi-doc</option>
+                </select>
+              </label>
+              <label>
+                Any Stage
+                <select id="matrix-filter-status">
+                  <option value="">Any status</option>
+                  <option value="pass">Pass</option>
+                  <option value="fail">Fail</option>
+                  <option value="blank">Blank</option>
+                </select>
+              </label>
+              <button id="matrix-clear-filters" type="button">Clear Filters</button>
+            </div>
+            <details class="matrix-column-picker">
+              <summary>Columns and stage filters</summary>
+              <div id="matrix-column-picker"></div>
+            </details>
+          </details>
+          <div class="matrix-progress-heading">
+            <div>
+              <h3>Question-pipeline diagnostics</h3>
+              <p>Only stages scored by the selected run are shown. Unscored stages stay hidden until an evaluation records a result for them.</p>
+            </div>
+            <small>Swipe to see scored stages</small>
+          </div>
           <div id="matrix-summary" class="matrix-summary empty-state">No evaluation loaded.</div>
-          <div id="matrix-table"></div>
-          <div id="matrix-detail"></div>
+          <details class="evaluation-disclosure matrix-results-disclosure" open>
+            <summary><span>Matrix rows</span><small>Scored columns only · tap a row for details</small></summary>
+            <div id="matrix-table" class="matrix-table-shell"></div>
+          </details>
+          <details class="evaluation-disclosure matrix-detail-disclosure">
+            <summary><span>Selected question details</span><small>Evidence, stage outcomes, and live events</small></summary>
+            <div id="matrix-detail"></div>
+          </details>
         </section>
       </section>
 
       <section id="agent-chat" class="tab-panel">
-        <section class="agent-chat-shell" aria-label="Manuals agent">
-          <header class="panel agent-chat-header">
+        <div class="agent-workbench-grid">
+        <section class="agent-chat-shell agent-chat-column" aria-label="Manuals agent conversation">
+          <header class="panel agent-chat-header workbench-hero">
             <div>
+              <span class="workbench-eyebrow">LIVE AGENT WORKBENCH</span>
               <h2>Manuals Agent</h2>
-              <p class="muted">Ask a technical question and get a grounded answer with source citations. Each question is independently verified against the selected corpus.</p>
+              <p class="muted">Watch the agent plan, search, verify, recover, and answer. Every visible note is controller state; rejected evidence never becomes proof.</p>
+              <p id="agent-chat-release-status" class="muted">Loading current acceptance and enablement status…</p>
             </div>
             <div class="agent-chat-actions">
               <span id="agent-chat-status" class="status-pill">Ready</span>
+              <button id="agent-chat-exit-fullscreen" class="secondary-button agent-chat-fullscreen-exit" type="button">Exit</button>
               <button id="agent-chat-new" class="secondary-button" type="button">New conversation</button>
             </div>
           </header>
+
+          <button type="button" class="workbench-resizer workbench-resizer-hero" data-layout-resizer="hero" aria-label="Resize Workbench header" aria-valuemin="56" aria-valuemax="160" aria-valuenow="72" title="Drag to resize the Workbench header"><span aria-hidden="true"></span></button>
 
           <details class="panel agent-chat-settings">
             <summary>Agent settings</summary>
             <div class="agent-chat-settings-grid">
               <label>
                 Corpus IDs
-                <input id="agent-chat-corpus" value="manuals_vendor_keyence" />
+                <input id="agent-chat-corpus" value="rag_canary_ljs8000_docling_20261022_v2" />
               </label>
               <label>
                 Backend
@@ -175,27 +274,95 @@
                 </select>
               </label>
               <label>
+                Retrieval policy
+                <select id="agent-chat-policy-mode">
+                  <option value="shadow">Shadow recommendation (safe)</option>
+                  <option value="learned">Learned strategy (opt-in)</option>
+                </select>
+              </label>
+              <label>
                 Maximum hops
-                <input id="agent-chat-max-hops" type="number" min="1" max="8" value="4" />
+                <input id="agent-chat-max-hops" type="number" min="1" max="8" value="3" />
               </label>
-              <label class="inline-check agent-chat-trace-toggle">
-                <input id="agent-chat-show-trace" type="checkbox" checked />
-                <span>Show live retrieval trace</span>
+              <label>
+                Maximum tool calls
+                <input id="agent-chat-max-tools" type="number" min="1" max="6" value="2" />
               </label>
+              <label>
+                Interactive budget (seconds)
+                <input id="agent-chat-max-seconds" type="number" min="10" max="300" value="60" />
+              </label>
+              <p class="agent-chat-budget-note">Workbench uses a bounded interactive profile. Batch evaluations keep their separate accuracy budget.</p>
+              <label class="inline-check agent-chat-memory-toggle">
+                <input id="agent-chat-memory-enabled" type="checkbox" checked />
+                <span>Use session memory</span>
+              </label>
+              <div class="agent-chat-memory-control">
+                <span id="agent-chat-memory-status" class="model-meta">Session memory empty</span>
+                <button id="agent-chat-clear-memory" class="secondary-button" type="button">Clear memory</button>
+              </div>
+              <p class="agent-chat-layout-hint">Drag the handles between the header, conversation, and composer to resize them. Your layout is remembered on this device.</p>
             </div>
           </details>
 
-          <section id="agent-chat-messages" class="agent-chat-messages" aria-live="polite">
+          <section class="agent-question-drawer" aria-label="Workbench evaluation questions">
+            <button id="agent-question-drawer-toggle" class="agent-question-drawer-toggle" type="button" aria-expanded="false" aria-controls="agent-question-drawer-panel" title="Open evaluation question list">
+              <span aria-hidden="true">▸</span><span>Questions</span>
+            </button>
+            <aside id="agent-question-drawer-panel" class="agent-question-drawer-panel" hidden>
+              <div class="agent-question-drawer-header">
+                <div>
+                  <span class="workbench-eyebrow">EVALUATION SET</span>
+                  <h3>Questions</h3>
+                  <p id="agent-chat-question-bank-status" class="muted">Loading the current question set…</p>
+                </div>
+                <button id="agent-question-drawer-close" class="secondary-button" type="button" aria-label="Close question list">×</button>
+              </div>
+              <div class="agent-question-drawer-actions">
+                <button id="agent-chat-generate-questions" type="button">Generate &amp; add reviewed questions</button>
+                <button id="agent-chat-run-all-questions" class="secondary-button" type="button">Run all questions · model judged</button>
+                <button id="agent-chat-refresh-questions" class="secondary-button" type="button">Refresh</button>
+              </div>
+              <div class="agent-question-generation-controls" aria-label="Question generation controls">
+                <label>
+                  Questions to generate
+                  <input id="agent-chat-generation-count" type="number" min="1" max="100" value="10" inputmode="numeric" />
+                </label>
+                <label>
+                  Generation method
+                  <select id="agent-chat-generation-task">
+                    <option value="single_step_retrieval">Single-step · model + reviewer</option>
+                    <option value="multi_step_retrieval">Multi-step · source-backed cases</option>
+                  </select>
+                </label>
+                <label>
+                  Question timeout (seconds)
+                  <input id="agent-chat-generation-timeout" type="number" min="30" max="3600" value="180" inputmode="numeric" />
+                </label>
+                <label class="inline-check">
+                  <input id="agent-chat-generation-resume" type="checkbox" checked />
+                  <span>Reuse reviewed questions to avoid duplicates</span>
+                </label>
+              </div>
+              <p id="agent-chat-generation-scope" class="agent-question-generation-note">Source corpus: selected Workbench corpus · Single-step uses the local question model, source-claim validation, and a separate reviewer; “Run all” uses the model-judged evaluation path.</p>
+              <div id="agent-chat-question-job-status" class="agent-chat-question-job-status" role="status" aria-live="polite">No question-generation job started from this Workbench.</div>
+              <div id="agent-chat-question-presets" class="agent-chat-question-list" aria-live="polite">
+                <div class="agent-chat-question-empty">Loading evaluation questions…</div>
+              </div>
+            </aside>
+          </section>
+
+          <section id="agent-chat-messages" class="agent-chat-messages" data-scroll-key="agent-chat-messages" aria-live="polite">
+            <div id="agent-chat-question-run-output" class="agent-chat-question-run-output" aria-live="polite">
+              <div class="agent-chat-question-run-empty">Run all questions to see each question, stage, and result here.</div>
+            </div>
             <div class="agent-chat-welcome">
               <h3>What do you need to find?</h3>
               <p>Ask about setup, wiring, specifications, troubleshooting, compatibility, or procedures in the indexed manuals.</p>
-              <div class="agent-chat-suggestions">
-                <button type="button" data-agent-suggestion="Which cable model connects the LJ-X8000 RS-232C port, and what is its connector orientation?">Find a cable and orientation</button>
-                <button type="button" data-agent-suggestion="Compare the key commissioning requirements for the SV2 and LJ-S8000 systems.">Compare two products</button>
-                <button type="button" data-agent-suggestion="What should I check when a trigger signal error occurs?">Troubleshoot an error</button>
-              </div>
             </div>
           </section>
+
+          <button type="button" class="workbench-resizer workbench-resizer-composer" data-layout-resizer="composer" aria-label="Resize conversation and composer" aria-valuemin="72" aria-valuemax="180" aria-valuenow="87" title="Drag to resize the composer"><span aria-hidden="true"></span></button>
 
           <form id="agent-chat-form" class="panel agent-chat-composer">
             <label for="agent-chat-query">Ask the manuals agent</label>
@@ -206,17 +373,91 @@
             <small class="muted">Enter to send · Shift+Enter for a new line</small>
           </form>
         </section>
+        <div class="agent-workbench-divider" data-agent-workbench-divider role="separator" aria-orientation="vertical" aria-valuemin="35" aria-valuemax="70" aria-valuenow="56" tabindex="0" aria-label="Resize conversation and diagnostics panels" title="Drag to resize conversation and diagnostics panels"><span aria-hidden="true"></span></div>
+        <aside class="agent-diagnostics-column" aria-label="Live controller and evidence diagnostics">
+          <section class="agent-diagnostics-fixed" aria-label="Live agent diagnostics panel">
+            <div class="agent-diagnostics-heading">
+              <div>
+                <span class="workbench-eyebrow">LIVE DIAGNOSTICS</span>
+                <h2>Notebook · ledger · controller</h2>
+                <p>Select an agent response to inspect that run. The three panes update live without expanding the conversation.</p>
+              </div>
+              <span class="diagnostics-sticky-note">Selected run</span>
+            </div>
+            <section id="agent-chat-live-diagnostics" class="agent-chat-live-diagnostics" data-scroll-key="agent-chat-live-diagnostics" aria-live="polite">
+              <div class="empty-state">Send a question to watch the controller, retrieval hops, evidence decisions, and answer gate here.</div>
+            </section>
+          </section>
+          <section class="workbench-stage-rail" aria-label="Agent stages">
+            <div class="workbench-stage active" data-workbench-stage="planning"><span>01</span><strong>Plan</strong><small>Split required facets</small></div>
+            <div class="workbench-stage" data-workbench-stage="retrieval"><span>02</span><strong>Search</strong><small>Use retrieval tools</small></div>
+            <div class="workbench-stage" data-workbench-stage="verification"><span>03</span><strong>Verify</strong><small>Quote + provenance</small></div>
+            <div class="workbench-stage" data-workbench-stage="recovery"><span>04</span><strong>Recover</strong><small>Change strategy if needed</small></div>
+            <div class="workbench-stage" data-workbench-stage="answer"><span>05</span><strong>Answer</strong><small>Only when the gate opens</small></div>
+          </section>
+        </aside>
+        </div>
+      </section>
+
+      <section id="pipeline" class="tab-panel">
+        <header class="panel evaluation-workspace-header pipeline-header">
+          <div>
+            <span class="workbench-eyebrow">HAYSTACK VIEW</span>
+            <h2>Retrieval pipeline</h2>
+            <p class="muted">Inspect how the current retrieval lanes fit together. This is an opt-in graph; the live Agent Workbench remains the default runtime.</p>
+          </div>
+          <span id="haystack-pipeline-status" class="status-pill">Loading</span>
+        </header>
+        <section class="panel routing-monitor-panel pipeline-routing-monitor-panel" aria-labelledby="pipeline-routing-monitor-title"><div class="section-heading"><div><h2 id="pipeline-routing-monitor-title">Live inference routing</h2><p class="panel-subtitle">This is the actual node/gateway placement for current LLM and embedding calls.</p></div><span id="pipeline-routing-monitor-status" class="live-monitor-status" role="status" aria-live="polite"><span class="activity-dot"></span>Connecting…</span></div><div id="pipeline-routing-monitor" class="routing-monitor-feed" role="log" aria-live="polite"><div class="empty-state">Waiting for routed model traffic…</div></div></section>
+        <section class="panel pipeline-studio-controls" aria-label="Haystack Studio tools">
+          <div class="section-heading">
+            <div>
+              <h3>Haystack Studio bridge</h3>
+              <p class="panel-subtitle">Export this graph to deepset Studio, or load a validated YAML created there for local inspection. Imported pipelines are not activated in the Workbench automatically.</p>
+            </div>
+            <span id="haystack-pipeline-import-status" class="status-pill idle" role="status">Ready</span>
+          </div>
+          <div class="pipeline-studio-toolbar">
+            <button id="haystack-open-studio" class="primary-button" type="button">Open in Studio</button>
+            <button id="haystack-download-yaml" class="secondary-button" type="button">Download YAML</button>
+            <label class="pipeline-file-picker">
+              <span>Import Studio YAML</span>
+              <input id="haystack-studio-yaml" type="file" accept=".yaml,.yml,text/yaml,application/yaml" />
+            </label>
+            <label class="pipeline-select-field">
+              <span>Selected pipeline</span>
+              <select id="haystack-pipeline-selector" aria-label="Select a Studio YAML pipeline">
+                <option value="__current__">Current retrieval graph</option>
+              </select>
+            </label>
+          </div>
+        </section>
+        <section class="pipeline-summary-grid" aria-label="Haystack pipeline summary">
+          <article class="panel pipeline-summary-card"><span class="pipeline-card-label">Haystack</span><strong id="haystack-pipeline-version">—</strong><small id="haystack-pipeline-mode">Checking installed component…</small></article>
+          <article class="panel pipeline-summary-card"><span class="pipeline-card-label">Components</span><strong id="haystack-pipeline-node-count">—</strong><small>Inspectable graph nodes</small></article>
+          <article class="panel pipeline-summary-card"><span class="pipeline-card-label">Serialization</span><strong id="haystack-pipeline-serialization">—</strong><small>Pipeline YAML availability</small></article>
+        </section>
+        <section class="pipeline-layout">
+          <article class="panel pipeline-graph-panel">
+            <div class="section-heading"><div><h3>Graph</h3><p class="panel-subtitle">The same bounded dense, sparse, lexical, fusion, rerank, and evidence-context lanes used by retrieval.</p></div><span class="muted">Read-only</span></div>
+            <pre id="haystack-pipeline-mermaid" class="pipeline-code" aria-label="Haystack pipeline graph">Loading pipeline graph…</pre>
+          </article>
+          <article class="panel pipeline-components-panel">
+            <div class="section-heading"><div><h3>Components</h3><p class="panel-subtitle">Responsibilities and source functions behind each node.</p></div></div>
+            <div id="haystack-pipeline-components" class="pipeline-components-list" aria-live="polite"><div class="empty-state">Loading pipeline components…</div></div>
+          </article>
+        </section>
+        <details class="panel pipeline-serialization-panel">
+          <summary><span>Haystack serialization</span><span id="haystack-pipeline-serialization-hint" class="muted">Loading…</span></summary>
+          <p id="haystack-pipeline-note" class="muted">The serialized form is useful for review and future migration work. It is not automatically activated in production.</p>
+          <pre id="haystack-pipeline-yaml" class="pipeline-code">No serialized pipeline loaded.</pre>
+        </details>
       </section>
 
       <section id="agent-lab" class="tab-panel">
-        <section class="panel agent-lab-controls">
-          <div class="section-heading">
-            <div>
-              <h2>Live Agent Retrieval Lab</h2>
-              <p class="muted">Watch planning, strategy selection, dependent-query refinement, evidence sufficiency, recovery, and answer generation as they happen.</p>
-            </div>
-            <span id="agent-lab-status" class="status-pill">Ready</span>
-          </div>
+        <details class="panel agent-lab-controls evaluation-section evaluation-disclosure">
+          <summary><span>Advanced Controller Diagnostics</span><span id="agent-lab-status" class="status-pill">Ready</span></summary>
+          <p class="muted">Watch planning, strategy selection, dependent-query refinement, evidence sufficiency, recovery, and answer generation as they happen.</p>
           <div class="agent-control-grid">
             <label class="agent-query-field">
               Multi-hop question
@@ -224,7 +465,7 @@
             </label>
             <label>
               Corpus IDs
-              <input id="agent-corpus" value="manuals_vendor_keyence" />
+              <input id="agent-corpus" value="rag_canary_ljs8000_docling_20261022_v2" />
             </label>
             <label>
               Backend
@@ -235,36 +476,25 @@
               </select>
             </label>
             <label>
+              Retrieval policy
+              <select id="agent-policy-mode">
+                <option value="shadow">Shadow recommendation (safe)</option>
+                <option value="learned">Learned strategy (opt-in)</option>
+              </select>
+            </label>
+            <label>
               Maximum hops
-              <input id="agent-max-hops" type="number" min="1" max="8" value="4" />
+              <input id="agent-max-hops" type="number" min="1" max="8" value="6" />
             </label>
             <button id="run-agent-test" type="button">Run Live Test</button>
           </div>
-        </section>
-        <section id="agent-results" class="agent-results" aria-live="polite">
-          <div class="empty-state">Run a question to compare the agent backends and inspect every retrieval hop.</div>
-        </section>
-        <section class="panel agent-matrix-panel">
-          <div class="section-heading">
-            <div>
-              <h2>Agent Evaluation Matrix</h2>
-              <p class="muted">Each row is a test question. Columns isolate tool routing, retrieval coverage, reasoning dependencies, evidence sufficiency, grounded synthesis, and operating cost.</p>
-            </div>
-            <span id="agent-matrix-status" class="status-pill">Not run</span>
-          </div>
-          <div class="matrix-actions">
-            <label>Dataset <input id="agent-matrix-dataset" value="tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl" /></label>
-            <label>Questions <input id="agent-matrix-limit" type="number" min="1" max="1000" value="48" /></label>
-            <label>Max hops <input id="agent-matrix-hops" type="number" min="1" max="8" value="6" /></label>
-            <label>Corpus <input id="agent-matrix-corpus" value="manuals_vendor_keyence" /></label>
-            <label class="inline-check"><input id="agent-matrix-no-llm" type="checkbox" /><span>Deterministic planners</span></label>
-            <button id="run-agent-matrix" type="button">Run Agent Matrix</button>
-            <button id="refresh-agent-matrix" type="button">Refresh</button>
-          </div>
-          <div id="agent-matrix-summary" class="matrix-summary empty-state">No agent evaluation loaded.</div>
-          <div id="agent-matrix-table"></div>
-          <div id="agent-matrix-detail"></div>
-        </section>
+        </details>
+        <details id="agent-results-disclosure" class="panel evaluation-disclosure agent-results-disclosure">
+          <summary><span>Live agent trace</span><small>Planning, retrieval hops, verification, and answer</small></summary>
+          <section id="agent-results" class="agent-results" aria-live="polite">
+            <div class="empty-state">Run a question to compare the agent backends and inspect every retrieval hop.</div>
+          </section>
+        </details>
       </section>
 
       <section id="search" class="tab-panel">
@@ -277,7 +507,7 @@
             </label>
             <label>
               Corpus IDs
-              <input id="query-corpus" value="manuals_vendor_keyence" />
+              <input id="query-corpus" value="rag_canary_ljs8000_docling_20261022_v2" />
             </label>
             <button id="run-query" type="button">Run Query</button>
           </div>
@@ -313,7 +543,7 @@
             <div class="ingestion-upload-controls">
               <label>
                 Corpus ID
-                <input id="ingestion-corpus" value="manuals_vendor_keyence" />
+                <input id="ingestion-corpus" value="rag_canary_ljs8000_docling_20261022_v2" />
               </label>
               <label class="ingestion-file-field">
                 PDF documents
@@ -363,9 +593,21 @@
             <div id="ingestion-runs"></div>
             <div id="ingestion-step-detail" class="ingestion-step-detail empty-state">Select a run and then a step to inspect its details.</div>
           </section>
+          <section class="ingestion-explorer" aria-labelledby="ingestion-explorer-heading">
+            <div class="section-heading">
+              <div><h3 id="ingestion-explorer-heading">Document output explorer</h3><p class="muted">Search metadata, logical nodes, table structures, chunks, graph payloads, and page provenance.</p></div>
+            </div>
+            <div class="ingestion-explorer-controls">
+              <label>Search generated output<input id="ingestion-explorer-query" placeholder="model, version, table value, phrase..." /></label>
+              <button id="ingestion-explorer-search" type="button">Search</button>
+            </div>
+            <div id="ingestion-explorer-status" class="empty-state">Enter a term to search all ingested documents.</div>
+            <div id="ingestion-explorer-results"></div>
+            <div id="ingestion-graph-view" class="ingestion-graph-view empty-state">Select “View graph” on a document to inspect its extracted knowledge graph.</div>
+          </section>
         </section>
       </section>
     </main>
-    <script src="/app.js?v=20260911-agent-chat"></script>
+    <script src="/app.js?v=20261117-agent-trace-003"></script>
   </body>
 </html>

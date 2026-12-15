@@ -4,10 +4,29 @@ import pytest
 
 from manuals_rag_chunking.hierarchical import _is_low_information_node, build_chunks
 from manuals_rag_normalizers.normalize import normalize_nodes
-from manuals_rag_parsers.docling_parser import parse_document
+from manuals_rag_parsers.docling_parser import _fallback_parse, _page_labels, parse_document
 from manuals_rag_schemas.documents import LogicalNode
 from manuals_rag_schemas.enums import ChunkType, NodeType
 from tests.helpers import tmp_eval_small_pdf_path
+
+
+def test_page_labels_are_explicitly_separate_from_physical_coordinates():
+    class FakePdf:
+        page_count = 2
+
+        def get_page_label(self, page_index):
+            return {0: "i", 1: "5-81"}[page_index]
+
+    labels = _page_labels(FakePdf())
+    assert labels == {1: ("i", "pdf_page_label"), 2: ("5-81", "pdf_page_label")}
+
+
+def test_page_label_fallback_is_not_presented_as_printed_label():
+    class PhysicalOnlyPdf:
+        page_count = 2
+
+    labels = _page_labels(PhysicalOnlyPdf())
+    assert labels == {1: ("1", "physical_fallback"), 2: ("2", "physical_fallback")}
 
 
 def test_chunking_builds_l1_l2_l3():
@@ -161,6 +180,64 @@ def test_chunking_carries_document_level_filter_metadata():
     assert chunk.metadata_json["document_topics"] == ["configuration", "communications"]
 
 
+def test_chunk_metadata_keeps_authoritative_identity_and_page_coordinate_contract():
+    node = LogicalNode(
+        id="n-provenance",
+        document_version_id="version-authoritative",
+        node_type=NodeType.spec,
+        ordinal=1,
+        depth=2,
+        page_from=168,
+        page_to=168,
+        page_label="5-81",
+        page_label_source="pdf_page_label",
+        text_raw="The controller requires the shielded cable.",
+        text_normalized="The controller requires the shielded cable.",
+        section_path_json=["Installation"],
+        token_count=7,
+    )
+    chunks = build_chunks(
+        source_document_id="document-authoritative",
+        document_version_id="version-authoritative",
+        title="Manual",
+        nodes=[node],
+        metadata={
+            "source_document_id": "stale-document-metadata",
+            "document_version_id": "stale-version-metadata",
+        },
+    )
+    chunk = next(item for item in chunks if item.chunk_level == 1)
+    assert chunk.metadata_json["source_document_id"] == "document-authoritative"
+    assert chunk.metadata_json["document_version_id"] == "version-authoritative"
+    assert chunk.metadata_json["page_coordinate_system"] == "physical_1_based"
+    assert chunk.metadata_json["page_from"] == 168
+    assert chunk.metadata_json["page_label"] == "5-81"
+    assert chunk.metadata_json["page_label_source"] == "pdf_page_label"
+    assert chunk.metadata_json["source_provenance"]["logical_node_id"] == "n-provenance"
+
+
+def test_multi_page_chunk_metadata_preserves_all_printed_labels():
+    nodes = [
+        LogicalNode(
+            id="n-page-a", document_version_id="v1", node_type=NodeType.paragraph,
+            ordinal=1, depth=2, page_from=30, page_to=30, page_label="30",
+            page_label_source="pdf_page_label", text_raw="A warning applies to the controller.",
+            text_normalized="A warning applies to the controller.", section_path_json=["Safety"], token_count=35,
+        ),
+        LogicalNode(
+            id="n-page-b", document_version_id="v1", node_type=NodeType.paragraph,
+            ordinal=2, depth=2, page_from=664, page_to=664, page_label="5-81",
+            page_label_source="pdf_page_label", text_raw="The cable accessory is required for setup.",
+            text_normalized="The cable accessory is required for setup.", section_path_json=["Safety"], token_count=35,
+        ),
+    ]
+    chunks = build_chunks(source_document_id="d1", document_version_id="v1", title="Manual", nodes=nodes, metadata={})
+    window = next(item for item in chunks if item.chunk_level == 2)
+    assert window.metadata_json["page_from"] == 30
+    assert window.metadata_json["page_to"] == 664
+    assert window.metadata_json["page_labels"] == ["30", "5-81"]
+
+
 def test_atomic_chunks_include_local_rerank_context_and_small_section_windows():
     nodes = [
         LogicalNode(
@@ -240,6 +317,72 @@ def test_atomic_chunks_include_local_rerank_context_and_small_section_windows():
     assert all(chunk.content.startswith("Manual | 3.3 Checking the Data Output Flow Chart and Timing Diagrams") for chunk in section_windows)
 
 
+def test_claim_bearing_troubleshooting_paragraph_is_materialized_as_atomic_chunk():
+    claim = "When the sensor program is damaged, initialization is necessary."
+    node = LogicalNode(
+        id="claim-node",
+        document_version_id="v1",
+        node_type=NodeType.paragraph,
+        ordinal=1,
+        depth=2,
+        page_from=42,
+        page_to=42,
+        text_raw=claim,
+        text_normalized=claim,
+        section_path_json=["Troubleshooting", "Initialization errors"],
+        token_count=len(claim.split()),
+    )
+
+    chunks = build_chunks(
+        source_document_id="d1",
+        document_version_id="v1",
+        title="Manual",
+        nodes=[node],
+        metadata={"manufacturer": "Keyence", "document_kind": "manual"},
+    )
+
+    atomic = [chunk for chunk in chunks if chunk.chunk_type == ChunkType.atomic_text]
+    assert len(atomic) == 1
+    assert atomic[0].content == claim
+    assert atomic[0].page_from == 42
+    assert atomic[0].metadata_json["node_type"] == NodeType.paragraph.value
+
+
+def test_consolidated_chunks_reference_only_persisted_source_nodes():
+    nodes = [
+        LogicalNode(
+            id=f"source-{index}",
+            document_version_id="v1",
+            node_type=NodeType.paragraph,
+            ordinal=index,
+            depth=2,
+            page_from=33,
+            page_to=33,
+            text_raw=text,
+            text_normalized=text,
+            section_path_json=["Specifications"],
+            token_count=len(text.split()),
+        )
+        for index, text in enumerate(
+            ("Measurement range 245 mm", "Repeatability 1.0 micrometre", "Width 72.0 mm"),
+            start=1,
+        )
+    ]
+
+    chunks = build_chunks(
+        source_document_id="d1",
+        document_version_id="v1",
+        title="Manual",
+        nodes=nodes,
+        metadata={"manufacturer": "Keyence", "document_kind": "brochure"},
+    )
+
+    persisted_ids = {node.id for node in nodes}
+    assert chunks
+    assert all(set(chunk.logical_node_ids_json) <= persisted_ids for chunk in chunks)
+    assert any("Measurement range 245 mm" in chunk.content for chunk in chunks)
+
+
 def test_structured_tables_do_not_emit_redundant_raw_table_chunk():
     raw_text = "Item | Value\nCurrent | 1 A\nVoltage | 24 V\nResponse time | 2 ms"
     nodes = [
@@ -293,6 +436,35 @@ def test_table_nodes_are_not_dropped_by_phone_like_numeric_content():
     )
 
     assert _is_low_information_node(node) is False
+
+
+def test_large_numeric_technical_page_is_not_dropped_as_phone_footer():
+    text = "Controller communication settings\n" + " ".join(
+        ["Address 0028 65.0 Command Result output area"] * 80
+    )
+    node = LogicalNode(
+        id="large-numeric-page",
+        document_version_id="v1",
+        node_type=NodeType.paragraph,
+        ordinal=1,
+        depth=2,
+        page_from=952,
+        page_to=952,
+        text_raw=text,
+        text_normalized=text,
+        section_path_json=["EtherCAT"],
+        token_count=len(text.split()),
+    )
+
+    assert _is_low_information_node(node) is False
+    chunks = build_chunks(
+        source_document_id="d1",
+        document_version_id="v1",
+        title="manual.pdf",
+        nodes=[node],
+        metadata={"document_kind": "manual"},
+    )
+    assert any("0028" in chunk.content and "65.0" in chunk.content for chunk in chunks)
 
 
 def test_chunking_does_not_emit_structured_chunk_for_low_information_spec_like_node():
@@ -547,3 +719,32 @@ def test_lj_x8000_docling_table_cells_are_retrievable_from_table_chunks():
         )
         for _, chunk_text in searchable_chunks
     )
+
+
+def test_lj_x8000_pymupdf_fallback_is_geometry_backed_and_does_not_invent_groups():
+    """The degraded parser must preserve extracted cells without manual-specific synthesis."""
+    pdf_path = tmp_eval_small_pdf_path("AS_151019_LJ-X8000_C_689092_KA_US_2055_2.pdf")
+    parsed = _fallback_parse("fallback-table-audit", pdf_path.read_bytes())
+    table_nodes = [
+        node
+        for node in parsed.logical_nodes
+        if node.node_type == NodeType.table
+        and node.table_json
+        and (node.table_json.get("provenance") or {}).get("detector") == "pymupdf_find_tables"
+    ]
+
+    assert table_nodes
+    assert {34, 35, 36, 45, 47}.issubset({node.page_from for node in table_nodes})
+    assert all(node.table_json.get("pdf_row_group_labels") is None for node in table_nodes)
+    assert all(
+        cell.get("text")
+        and cell.get("row_span") == 1
+        and cell.get("col_span") == 1
+        for node in table_nodes
+        for cell in node.table_json.get("cells", [])
+    )
+
+    sensor_table = next(node for node in table_nodes if node.page_from == 36 and node.table_json.get("column_count") >= 8)
+    cells = sensor_table.table_json["cells"]
+    assert any(cell.get("row_header") and "Z-axis (height)" in cell["text"] for cell in cells)
+    assert any("0.5 μm 0.000020\"" in cell["text"] for cell in cells)

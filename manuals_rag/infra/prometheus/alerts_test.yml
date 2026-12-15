@@ -1,0 +1,63 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: missing API target is a critical alert
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ManualsRagApiDown
+        exp_alerts:
+          - exp_labels:
+              job: api
+              service: manuals-rag
+              severity: critical
+              owner: manuals-rag-operations
+              escalation: immediate-page
+            exp_annotations:
+              summary: Manuals RAG API is unreachable
+              description: The API scrape target has been down for more than two minutes.
+              runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+  - name: unready API is critical after five minutes
+    interval: 1m
+    input_series:
+      - series: 'manuals_readiness_ready{instance="api:8600",job="api"}'
+        values: '0+0x6'
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: ManualsRagNotReady
+        exp_alerts:
+          - exp_labels:
+              service: manuals-rag
+              severity: critical
+              owner: manuals-rag-operations
+              escalation: immediate-page
+            exp_annotations:
+              summary: Manuals RAG is not ready
+              description: The API has reported a failed readiness state for five minutes.
+              runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+  - name: low-volume abstentions use request counts instead of requests per second
+    interval: 1m
+    input_series:
+      - series: 'manuals_answer_abstain_total{instance="api:8600",job="api"}'
+        values: '0+1x21'
+      - series: 'manuals_query_duration_seconds_count{instance="api:8600",job="api",stage="full"}'
+        values: '0+1x21'
+    alert_rule_test:
+      - eval_time: 21m
+        alertname: ManualsRagAbstentionRateHigh
+        exp_alerts:
+          - exp_labels:
+              service: manuals-rag
+              severity: warning
+              owner: manuals-rag-operations
+              escalation: operations-ticket
+            exp_annotations:
+              summary: Manuals RAG abstention rate is high
+              description: More than half of observed full-query requests have abstained for ten minutes.
+              runbook: manuals_rag/docs/runbooks/observability_alerting.md

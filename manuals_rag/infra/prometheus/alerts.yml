@@ -1,0 +1,69 @@
+groups:
+  - name: manuals-rag-availability
+    rules:
+      - alert: ManualsRagApiDown
+        expr: up{job="api"} == 0 or absent(up{job="api"})
+        for: 2m
+        labels:
+          severity: critical
+          service: manuals-rag
+          owner: manuals-rag-operations
+          escalation: immediate-page
+        annotations:
+          summary: Manuals RAG API is unreachable
+          description: The API scrape target has been down for more than two minutes.
+          runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+      - alert: ManualsRagNotReady
+        expr: min(manuals_readiness_ready{job="api"}) == 0 or absent(manuals_readiness_ready{job="api"})
+        for: 5m
+        labels:
+          severity: critical
+          service: manuals-rag
+          owner: manuals-rag-operations
+          escalation: immediate-page
+        annotations:
+          summary: Manuals RAG is not ready
+          description: The API has reported a failed readiness state for five minutes.
+          runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+  - name: manuals-rag-quality
+    rules:
+      - alert: ManualsRagQueryLatencyHigh
+        expr: histogram_quantile(0.95, sum by (le) (rate(manuals_query_duration_seconds_bucket{stage="full"}[10m]))) > 120
+        for: 10m
+        labels:
+          severity: warning
+          service: manuals-rag
+          owner: manuals-rag-operations
+          escalation: operations-ticket
+        annotations:
+          summary: Manuals RAG query latency is high
+          description: Full-query p95 latency has exceeded 120 seconds for ten minutes.
+          runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+      - alert: ManualsRagAbstentionRateHigh
+        expr: sum(increase(manuals_answer_abstain_total[10m])) / clamp_min(sum(increase(manuals_query_duration_seconds_count{stage="full"}[10m])), 1) > 0.50
+        for: 10m
+        labels:
+          severity: warning
+          service: manuals-rag
+          owner: manuals-rag-operations
+          escalation: operations-ticket
+        annotations:
+          summary: Manuals RAG abstention rate is high
+          description: More than half of observed full-query requests have abstained for ten minutes.
+          runbook: manuals_rag/docs/runbooks/observability_alerting.md
+
+      - alert: ManualsRagAgenticControllerErrors
+        expr: increase(manuals_agentic_retrieval_runs_total{outcome="controller_error"}[10m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+          service: manuals-rag
+          owner: manuals-rag-operations
+          escalation: operations-ticket
+        annotations:
+          summary: Manuals RAG agentic controller errors detected
+          description: Agentic controller errors have occurred in the last ten minutes.
+          runbook: manuals_rag/docs/runbooks/observability_alerting.md

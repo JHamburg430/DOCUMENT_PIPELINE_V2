@@ -21,6 +21,8 @@ from manuals_rag_retrieval.retriever import (
     _comparison_table_content_terms,
     _dedupe_results,
     _exact_identifier_document_ids,
+    _exact_anchor_search,
+    _exact_anchor_terms,
     _has_explicit_document_scope,
     _lexical_table_content_terms,
     _lexical_table_symbol_terms,
@@ -42,6 +44,7 @@ from manuals_rag_retrieval.retriever import (
     run_dense_search,
     run_sparse_search,
     run_special_search,
+    should_run_special_lane,
     run_table_lexical_search,
     run_table_search,
     select_documents_from_metadata,
@@ -419,15 +422,28 @@ def _expected_evidence_row_key_probe(
     chunk_ids = [str(item.get("chunk_id")) for item in expected_evidence if item.get("chunk_id")]
     if not chunk_ids:
         return {"items": []}
-    rows = fetch_all(
-        """
-        select id, document_version_id, source_document_id, title, section_path_text,
-               page_from, page_to, content, metadata_json, priority_score
-        from retrieval_chunks
-        where id = any(%s)
-        """,
-        (chunk_ids,),
-    )
+    try:
+        rows = fetch_all(
+            """
+            select id, document_version_id, source_document_id, title, section_path_text,
+                   page_from, page_to, content, metadata_json, priority_score
+            from retrieval_chunks
+            where id = any(%s)
+            """,
+            (chunk_ids,),
+        )
+    except Exception as exc:
+        # Retrieval debugging must remain usable with saved/offline stage
+        # inputs.  A database probe is diagnostic enrichment, not a required
+        # retrieval dependency; do not turn an unavailable store into a hard
+        # failure or imply that the expected chunks are absent.
+        return {
+            "database_probe_error": str(exc),
+            "items": [
+                {"chunk_id": chunk_id, "found_in_database": None, "database_probe_available": False}
+                for chunk_id in chunk_ids
+            ],
+        }
     rows_by_id = {str(row["id"]): row for row in rows}
     normalized_query = _normalized_row_key(query)
     query_row_keys = [_normalized_row_key(match.group(0)) for match in re.finditer(r"\b[A-Z][A-Za-z0-9]*(?:[-\s][A-Z0-9][A-Za-z0-9]*)*\b", query)]
@@ -917,7 +933,10 @@ def debug_retrieval_query(
             search_filters = {**filters, "source_document_id": exact_document_ids}
     chunk_search_filters = _chunk_search_filters(filters, search_filters, analysis)
     supplemental_filters = chunk_search_filters if exact_document_ids else filters
-    stage_limit = max(stage_candidate_limit or max(top_k * 2, 10), top_k)
+    # This is a diagnostic recall run, not the small final answer context.
+    # Keep enough candidates for lexical/facet evidence to survive family
+    # selection and reranking.
+    stage_limit = max(stage_candidate_limit or 40, top_k)
     fused_limit = max(stage_limit * 2, top_k * 4, 20)
 
     stage_timings_seconds: dict[str, float] = {}
@@ -936,6 +955,21 @@ def debug_retrieval_query(
     sparse = timed_stage(
         "sparse",
         lambda: _annotate_stage_metadata(run_sparse_search(store, query, corpus_ids, chunk_search_filters, limit=stage_limit), "sparse"),
+    )
+    can_run_exact_anchor = all(
+        hasattr(analysis, attribute)
+        for attribute in ("product_identifiers", "raw_query")
+    )
+    exact_anchor = (
+        timed_stage(
+            "exact_anchor",
+            lambda: _annotate_stage_metadata(
+                _exact_anchor_search(store, query, corpus_ids, chunk_search_filters),
+                "exact_anchor",
+            ) if _exact_anchor_terms(query, analysis) else [],
+        )
+        if can_run_exact_anchor
+        else []
     )
     table = timed_stage(
         "table",
@@ -957,12 +991,28 @@ def debug_retrieval_query(
     )
     special = timed_stage(
         "special",
-        lambda: _annotate_stage_metadata(run_special_search(store, query, corpus_ids, chunk_search_filters, analysis, limit=stage_limit), "special"),
+        lambda: _annotate_stage_metadata(
+            run_special_search(store, query, corpus_ids, chunk_search_filters, analysis, limit=stage_limit),
+            "special",
+        ) if not hasattr(analysis, "raw_query") or should_run_special_lane(analysis) else [],
     )
     fused = timed_stage(
         "fused",
         lambda: _annotate_stage_metadata(
-            fuse_results(store, [dense, sparse, table, table_lexical, contextual_lexical, special], limit=fused_limit),
+            fuse_results(
+                store,
+                [exact_anchor, dense, sparse, table, table_lexical, contextual_lexical, special],
+                query=query,
+                filters=search_filters,
+                lane_names=["exact_anchor", "dense", "sparse", "table", "table_lexical", "contextual_lexical", "special"],
+                lane_quotas={
+                    "exact_anchor": min(4, fused_limit),
+                    "table_lexical": min(3, fused_limit),
+                    "contextual_lexical": min(2, fused_limit),
+                    "sparse": min(2, fused_limit),
+                },
+                limit=fused_limit,
+            ),
             "fused",
         ),
     )
@@ -987,11 +1037,11 @@ def debug_retrieval_query(
     )
     enriched = timed_stage(
         "enrich_candidates_for_rerank",
-        lambda: enrich_candidates_for_rerank(family_selected, analysis, limit=stage_limit),
+        lambda: enrich_candidates_for_rerank(family_selected, analysis, limit=max(stage_limit, top_k * 4)),
     )
     reranked = timed_stage(
         "reranked",
-        lambda: _annotate_stage_metadata(rerank_results(enriched, query, limit=stage_limit), "reranked"),
+        lambda: _annotate_stage_metadata(rerank_results(enriched, query, limit=max(stage_limit, top_k * 4)), "reranked"),
     )
     troubleshooting_siblings = timed_stage(
         "troubleshooting_table_siblings",
@@ -1035,6 +1085,7 @@ def debug_retrieval_query(
         lambda: _annotate_stage_metadata(assemble_context(deduped, limit=top_k), "assembled"),
     )
     full_stage_results = {
+        "exact_anchor": exact_anchor,
         "dense": dense,
         "sparse": sparse,
         "table": table,
@@ -1123,7 +1174,7 @@ def debug_retrieval_report(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "corpus_ids": corpus_ids,
         "top_k": top_k,
-        "stage_candidate_limit": stage_candidate_limit or max(top_k * 2, 10),
+        "stage_candidate_limit": stage_candidate_limit or 40,
         "query_count": len(queries),
         "cases": cases,
     }

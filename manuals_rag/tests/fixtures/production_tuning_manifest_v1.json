@@ -1,0 +1,25 @@
+{
+  "datasets": [
+    {
+      "case_count": 48,
+      "path": "tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl",
+      "referenced_document_count": 10,
+      "sha256": "1445a60a0245fe28327b465d86e880be76c1f22b73e241240369eda56a418f0b"
+    },
+    {
+      "case_count": 1,
+      "path": "tests/fixtures/agentic_dependent_retrieval_eval.jsonl",
+      "referenced_document_count": 1,
+      "sha256": "feb446ca10baa3841874d60cf6371c4232f197e07e876c69661c11c76f99f34e"
+    },
+    {
+      "case_count": 16,
+      "path": "tests/fixtures/lj_x8000_prod_smoke_agent_matrix_v1.jsonl",
+      "referenced_document_count": 1,
+      "sha256": "32aaa26fec9bcfb89dee691493f17f9628821548a199aec0441737b173f18f1d"
+    }
+  ],
+  "generated_at": "2026-10-22T00:00:00Z",
+  "note": "Pins every local agent/retrieval fixture known to have informed implementation or targeted repair.",
+  "schema_version": "manuals-rag-tuning-manifest-v1"
+}

@@ -172,6 +172,23 @@ def attach_expected_evidence_graph(case: dict[str, Any]) -> dict[str, Any]:
         **case,
         "source_metadata": metadata,
         "expected_evidence_graph": graph.model_dump(),
+        "evaluation_contract_enabled": True,
+        "require_provenance": True,
+        "min_recall_at_k": 1.0,
+        "expected_facets": [
+            {
+                "facet_id": node.node_id,
+                "label": node.answer_facet,
+                "required": node.required,
+                "expected_chunk_ids": node.expected_chunk_ids,
+                "expected_document_ids": node.expected_document_ids,
+                "expected_version_ids": [str(case.get("document_version_id"))]
+                if case.get("document_version_id")
+                else [],
+                "expected_terms": node.expected_terms,
+            }
+            for node in graph.nodes
+        ],
     }
     if str(case.get("generation_method") or "").startswith(
         "table_sibling_error_cause_action"

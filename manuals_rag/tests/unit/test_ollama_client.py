@@ -1,3 +1,5 @@
+import pytest
+
 from manuals_rag_common.ollama import (
     build_chat_payload,
     capture_ollama_usage,
@@ -7,7 +9,16 @@ from manuals_rag_common.ollama import (
     model_family,
     summarize_ollama_usage,
     supports_thinking_control,
+    clear_thinking_capability_cache,
+    resolve_thinking_setting,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_direct_ollama_client_path(monkeypatch):
+    """These tests exercise the direct client; gateway routing has its own suite."""
+    monkeypatch.delenv("INFERENCE_NODE_BROKER_URL", raising=False)
+    monkeypatch.delenv("INFERENCE_GATEWAY_URL", raising=False)
 
 
 def test_model_family_detects_qwen_and_gpt_oss():
@@ -33,6 +44,58 @@ def test_qwen_payload_disables_thinking_and_uses_json_schema():
     assert payload["options"]["num_predict"] == -1
     assert payload["options"]["num_ctx"] == 8192
     assert payload["options"]["num_batch"] == 64
+
+
+def test_qwen_payload_accepts_deterministic_sampling_controls():
+    payload = build_chat_payload(
+        model="qwen3.5:4b",
+        messages=[{"role": "user", "content": "Return metadata."}],
+        json_schema={"type": "object"},
+        temperature=0.0,
+        seed=123456,
+    )
+
+    assert payload["options"]["temperature"] == 0.0
+    assert payload["options"]["seed"] == 123456
+
+
+def test_qwen_payload_uses_named_thinking_level_without_prompt_directive():
+    payload = build_chat_payload(
+        model="qwen3.5:9b",
+        messages=[{"role": "user", "content": "Find the answer."}],
+        think="high",
+    )
+    assert payload["think"] == "high"
+    assert "/think" not in payload["messages"][0]["content"]
+
+
+def test_thinking_level_is_selected_from_ollama_capabilities(monkeypatch):
+    class Response:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"thinking": {"values": ["low", "medium", "high"]}}
+
+    class Client:
+        def __init__(self):
+            self.calls = 0
+
+        def post(self, path, json):
+            assert path == "/api/show"
+            self.calls += 1
+            return Response()
+
+    import manuals_rag_common.ollama as module
+
+    clear_thinking_capability_cache()
+    client = Client()
+    assert resolve_thinking_setting(client=client, model="qwen3.5:9b", purpose="agentic_retrieval_plan", think="high") == "high"
+    assert resolve_thinking_setting(client=client, model="qwen3.5:9b", purpose="agentic_retrieval_plan", think="high") == "high"
+    assert client.calls == 1
+    clear_thinking_capability_cache()
+    monkeypatch.setenv("OLLAMA_THINKING_ROUTING", "medium")
+    assert module.configured_thinking("agentic_retrieval_plan", None) == "medium"
 
 
 def test_gpt_oss_payload_omits_think_control():

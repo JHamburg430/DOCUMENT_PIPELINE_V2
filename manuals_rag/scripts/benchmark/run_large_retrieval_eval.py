@@ -35,7 +35,10 @@ from manuals_rag_evals.retrieval_eval import (
     multi_step_case_quality_rejection_reason,
     score_answer_response,
     score_search_results,
+    QuestionGenerationFailureBudget,
+    QuestionGenerationFailureBudgetExceeded,
 )
+from manuals_rag_common.config import settings
 from manuals_rag_evals.retrieval_eval import RetrievalEvalCase
 
 
@@ -90,8 +93,26 @@ def timeout_evaluation(case: dict[str, Any], *, elapsed_seconds: float, timeout_
     }
 
 
+def error_evaluation(case: dict[str, Any], *, elapsed_seconds: float, exc: Exception) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "rank": None,
+        "matched_terms": [],
+        "missing_terms": list(case.get("expected_terms") or []),
+        "candidate_recall": False,
+        "failure_category": "eval_error",
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "error_type": type(exc).__name__,
+        "error_message": str(exc)[:500],
+    }
+
+
 def is_query_timeout_exception(exc: Exception) -> bool:
-    if isinstance(exc, QueryTimeoutError):
+    if isinstance(exc, TimeoutError):
+        return True
+    exception_module = type(exc).__module__
+    exception_name = type(exc).__name__
+    if exception_module.startswith(("httpx", "httpcore")) and exception_name.endswith("Timeout"):
         return True
     return "Search exceeded per-query timeout" in str(exc)
 
@@ -210,6 +231,34 @@ def select_held_out_documents(
     return sorted(documents, key=partition_key)[:count]
 
 
+def source_document_ids_from_datasets(paths: list[Path]) -> set[str]:
+    """Collect every expected source document referenced by evaluation datasets."""
+    document_ids: set[str] = set()
+    for path in paths:
+        for record in read_jsonl(path):
+            case = record.get("case") if isinstance(record.get("case"), dict) else record
+            source_document_id = str(case.get("source_document_id") or "").strip()
+            if source_document_id:
+                document_ids.add(source_document_id)
+            expected_evidence = case.get("expected_evidence")
+            if isinstance(expected_evidence, list):
+                for item in expected_evidence:
+                    if not isinstance(item, dict):
+                        continue
+                    document_id = str(item.get("source_document_id") or "").strip()
+                    if document_id:
+                        document_ids.add(document_id)
+            graph = case.get("expected_evidence_graph")
+            if isinstance(graph, dict):
+                for node in graph.get("nodes") or []:
+                    if not isinstance(node, dict):
+                        continue
+                    document_id = str(node.get("source_document_id") or "").strip()
+                    if document_id:
+                        document_ids.add(document_id)
+    return document_ids
+
+
 def create_corpus(corpus_id: str) -> None:
     _json_request(
         f"{API_BASE}/corpora",
@@ -219,8 +268,17 @@ def create_corpus(corpus_id: str) -> None:
     )
 
 
-def requeue_embed_job(*, run_id: str, document_id: str, version_id: str) -> None:
-    payload = json.dumps({"run_id": run_id, "document_id": document_id, "version_id": version_id}, separators=(",", ":"))
+def requeue_embed_job(*, run_id: str, document_id: str, version_id: str, corpus_id: str) -> None:
+    payload = json.dumps(
+        {
+            "run_id": run_id,
+            "document_id": document_id,
+            "version_id": version_id,
+            "tenant_id": os.getenv("DEFAULT_TENANT_ID", "local-tenant"),
+            "corpus_id": corpus_id,
+        },
+        separators=(",", ":"),
+    )
     subprocess.run(
         ["docker", "exec", "compose-redis-1", "redis-cli", "LPUSH", "embed_jobs", payload],
         check=True,
@@ -254,7 +312,12 @@ def upload_and_ingest(file_path: Path, *, corpus_id: str) -> dict[str, Any]:
         if run["status"] == "parsed":
             parsed_polls += 1
             if parsed_polls >= 3 and not requeued:
-                requeue_embed_job(run_id=run_id, document_id=document["document_id"], version_id=document["version_id"])
+                requeue_embed_job(
+                    run_id=run_id,
+                    document_id=document["document_id"],
+                    version_id=document["version_id"],
+                    corpus_id=corpus_id,
+                )
                 requeued = True
             time.sleep(2)
             continue
@@ -582,6 +645,13 @@ def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
             handle.write(json.dumps(record, ensure_ascii=True) + "\n")
 
 
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8") as handle:
@@ -775,6 +845,7 @@ def build_single_step_generation_cases_until_target(
     prompt_guidance: str | None,
     num_ctx: int | None,
     timeout_seconds: float | None,
+    failure_budget: QuestionGenerationFailureBudget | None = None,
 ) -> list[RetrievalEvalCase]:
     from manuals_rag_evals.retrieval_eval import _section_context_key
 
@@ -806,18 +877,22 @@ def build_single_step_generation_cases_until_target(
             cursor += window_size
             continue
         remaining = max_cases - len(accepted)
-        batch = build_eval_cases_from_chunks(
-            window_chunks,
-            max_cases=remaining,
-            per_chunk_limit=per_chunk_limit,
-            use_llm_generation=use_llm_generation,
-            previous_questions_by_chunk_id=previous_by_chunk,
-            previous_questions_by_section_key=previous_by_section,
-            previous_questions_global=accepted_query_texts,
-            prompt_guidance=prompt_guidance,
-            num_ctx=num_ctx,
-            timeout_seconds=timeout_seconds,
-        )
+        try:
+            batch = build_eval_cases_from_chunks(
+                window_chunks,
+                max_cases=remaining,
+                per_chunk_limit=per_chunk_limit,
+                use_llm_generation=use_llm_generation,
+                previous_questions_by_chunk_id=previous_by_chunk,
+                previous_questions_by_section_key=previous_by_section,
+                previous_questions_global=accepted_query_texts,
+                prompt_guidance=prompt_guidance,
+                num_ctx=num_ctx,
+                timeout_seconds=timeout_seconds,
+                failure_budget=failure_budget,
+            )
+        except QuestionGenerationFailureBudgetExceeded:
+            break
         globally_distinct_batch: list[RetrievalEvalCase] = []
         for case in batch:
             if _has_near_duplicate_query(case.query, accepted_query_texts):
@@ -828,6 +903,8 @@ def build_single_step_generation_cases_until_target(
         for case in globally_distinct_batch:
             previous_by_chunk.setdefault(str(case.source_chunk_id), []).append(case.query)
             previous_by_section.setdefault(_section_context_key(case.to_dict()), []).append(case.query)
+        if failure_budget is not None and failure_budget.exhausted:
+            break
         cursor += window_size
     return accepted
 
@@ -1036,6 +1113,16 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--exclude-document-dataset",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Exclude every expected source document referenced by this JSONL dataset from "
+            "held-out question generation. Repeat for multiple tuning datasets."
+        ),
+    )
+    parser.add_argument(
         "--dataset-path",
         type=Path,
         default=None,
@@ -1196,9 +1283,17 @@ def main() -> int:
             print(json.dumps({"ingesting": path.name, "size_bytes": path.stat().st_size}, indent=2), flush=True)
             ingested_docs.append(upload_and_ingest(path, corpus_id=corpus_id))
 
+    excluded_document_ids = source_document_ids_from_datasets(args.exclude_document_dataset)
+    eligible_generation_docs = [
+        item
+        for item in ingested_docs
+        if str(item.get("document_id") or item.get("id") or "") not in excluded_document_ids
+    ]
+    if args.exclude_document_dataset and not eligible_generation_docs:
+        raise SystemExit("No documents remain after excluding tuning-dataset source documents.")
     try:
         generation_docs = select_held_out_documents(
-            ingested_docs,
+            eligible_generation_docs,
             count=args.held_out_document_count,
             seed=args.seed,
         )
@@ -1215,6 +1310,10 @@ def main() -> int:
         "seed": args.seed,
         "requested_count": args.held_out_document_count,
         "searchable_document_count": len(ingested_docs),
+        "eligible_generation_document_count": len(eligible_generation_docs),
+        "excluded_document_count": len(excluded_document_ids),
+        "excluded_document_ids": sorted(excluded_document_ids),
+        "exclusion_datasets": [str(path) for path in args.exclude_document_dataset],
         "generation_document_count": len(generation_docs),
         "generation_documents": [
             {
@@ -1225,6 +1324,8 @@ def main() -> int:
         ],
     }
 
+    generation_failure_budget = None
+    generation_stop_reason = "not_applicable"
     if args.dataset_path:
         cases, rejected_cases = load_eval_cases_and_rejections_from_dataset(
             args.dataset_path,
@@ -1264,6 +1365,10 @@ def main() -> int:
                 )
             ]
         else:
+            generation_failure_budget = QuestionGenerationFailureBudget(
+                total_limit=settings.ollama_eval_question_generation_failure_budget,
+                consecutive_limit=settings.ollama_eval_question_generation_consecutive_failure_budget,
+            )
             previous_questions_by_chunk_id, previous_questions_by_section_key = load_previous_questions_from_datasets(
                 args.previous_questions_dataset
             )
@@ -1284,15 +1389,39 @@ def main() -> int:
                         if args.question_generation_timeout_seconds > 0
                         else None
                     ),
+                    failure_budget=generation_failure_budget,
                 )
             ]
 
+            if generation_failure_budget.exhausted:
+                generation_stop_reason = generation_failure_budget.exhausted_reason or "failure_budget_exhausted"
+            elif len(cases) >= args.max_queries:
+                generation_stop_reason = "target_reached"
+            else:
+                generation_stop_reason = "source_chunks_exhausted"
+
     if not cases:
         partition_label = "document holdout" if args.held_out_document_count else "selected documents"
-        raise SystemExit(
-            f"No eligible {args.retrieval_task} cases were generated from the {partition_label}; "
-            "adjust the partition, case family, or generation window."
+        reason = (
+            f"; generation stopped because {generation_stop_reason}"
+            if generation_failure_budget and generation_failure_budget.exhausted
+            else ""
         )
+        raise SystemExit(
+            f"No eligible {args.retrieval_task} cases were generated from the {partition_label}{reason}; "
+            "no dataset was written. Adjust the partition, case family, or generation window."
+        )
+
+    target_reached = len(cases) >= args.max_queries
+    generation_outcome = "full_target" if target_reached else "bounded_partial"
+    generation_metadata = {
+        "generation_outcome": generation_outcome,
+        "generation_stop_reason": generation_stop_reason,
+        "generation_target_questions": args.max_queries,
+        "generation_accepted_questions": len(cases),
+        "generation_failure_count": generation_failure_budget.total_failures if generation_failure_budget else 0,
+        "generation_consecutive_failures": generation_failure_budget.consecutive_failures if generation_failure_budget else 0,
+    }
 
     reused_retrieval_by_case_id: dict[str, dict[str, Any]] = {}
     if args.retrieval_results_path:
@@ -1332,15 +1461,18 @@ def main() -> int:
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     dataset_path = OUTPUT_DIR / f"retrieval_eval_dataset_{timestamp}.jsonl"
     results_path = OUTPUT_DIR / f"retrieval_eval_results_{timestamp}.jsonl"
+    progress_path = OUTPUT_DIR / f"retrieval_eval_results_{timestamp}.partial.jsonl"
     summary_path = OUTPUT_DIR / f"retrieval_eval_summary_{timestamp}.json"
     manifest_path = OUTPUT_DIR / f"retrieval_eval_manifest_{timestamp}.json"
 
     write_jsonl(dataset_path, cases)
+    write_jsonl(progress_path, [])
     if args.skip_evaluation:
         summary = {
             "total_questions": len(cases),
             "retrieval_task": args.retrieval_task,
             "evaluation_skipped": True,
+            **generation_metadata,
         }
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         manifest_path.write_text(
@@ -1367,6 +1499,7 @@ def main() -> int:
                     "summary_path": str(summary_path),
                     "results_path": None,
                     "evaluation_skipped": True,
+                    **generation_metadata,
                     "selected_documents": [str(path) for path in selected_docs],
                 },
                 indent=2,
@@ -1376,6 +1509,7 @@ def main() -> int:
         )
         print(json.dumps(summary, indent=2), flush=True)
         print(json.dumps({"dataset_path": str(dataset_path), "summary_path": str(summary_path), "results_path": None}, indent=2), flush=True)
+        print(json.dumps({"event": "question_generation_outcome", **generation_metadata}), flush=True)
         return 0
 
     results: list[dict[str, Any]] = []
@@ -1400,7 +1534,10 @@ def main() -> int:
                     )
             search_results = search_payload.get("top_results", [])
             eval_case = RetrievalEvalCase(**case)
-            evaluation = score_search_results(eval_case, search_results)
+            # Score the configured retrieval result set.  The prior default of
+            # five hid candidates that the production retriever returns in its
+            # ten-result budget.
+            evaluation = score_search_results(eval_case, search_results, top_k=10)
             evaluation["elapsed_seconds"] = round(time.time() - start_time, 3)
             if args.response_mode == "answer_with_citations":
                 answer = dict(search_payload.get("answer") or {})
@@ -1420,19 +1557,26 @@ def main() -> int:
             if answer_evaluation is not None:
                 answer_evaluation["elapsed_seconds"] = evaluation["elapsed_seconds"]
         except Exception as exc:
-            if not is_query_timeout_exception(exc):
-                raise
             search_results = []
-            evaluation = timeout_evaluation(
-                case,
-                elapsed_seconds=time.time() - start_time,
-                timeout_seconds=args.per_query_timeout_seconds,
-            )
+            if is_query_timeout_exception(exc):
+                evaluation = timeout_evaluation(
+                    case,
+                    elapsed_seconds=time.time() - start_time,
+                    timeout_seconds=args.per_query_timeout_seconds,
+                )
+                failure_reason = "eval_timeout"
+            else:
+                evaluation = error_evaluation(
+                    case,
+                    elapsed_seconds=time.time() - start_time,
+                    exc=exc,
+                )
+                failure_reason = "eval_error"
             if args.response_mode == "answer_with_citations":
                 answer = {}
                 answer_evaluation = {
                     "passed": False,
-                    "failure_reasons": ["eval_timeout"],
+                    "failure_reasons": [failure_reason],
                     "expected_document_used": False,
                     "elapsed_seconds": evaluation["elapsed_seconds"],
                 }
@@ -1442,6 +1586,7 @@ def main() -> int:
             result_record["answer"] = answer or {}
             result_record["answer_evaluation"] = answer_evaluation or {}
         results.append(result_record)
+        append_jsonl(progress_path, result_record)
         print(
             json.dumps(
                 {
@@ -1494,7 +1639,9 @@ def main() -> int:
                 "rejected_cases": rejected_cases,
                 "dataset_path": str(dataset_path),
                 "results_path": str(results_path),
+                "progress_path": str(progress_path),
                 "summary_path": str(summary_path),
+                **generation_metadata,
                 "selected_documents": [str(path) for path in selected_docs],
             },
             indent=2,
@@ -1504,6 +1651,7 @@ def main() -> int:
     )
     print(json.dumps(summary, indent=2), flush=True)
     print(json.dumps({"dataset_path": str(dataset_path), "results_path": str(results_path), "summary_path": str(summary_path)}, indent=2), flush=True)
+    print(json.dumps({"event": "question_generation_outcome", **generation_metadata}), flush=True)
     return 0
 
 

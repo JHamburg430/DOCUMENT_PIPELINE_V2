@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -16,10 +18,13 @@ from manuals_rag_answering.generator import (
     SYSTEM_PROMPT,
     _evidence_text,
     _direct_evidence_summary,
+    _distinctive_query_coverage,
     _concise_conditioned_measurement_answer,
     _concise_contamination_action_answer,
+    _concise_correction_field_answer,
     _concise_capability_answer,
     _concise_alignment_components_answer,
+    _concise_allowed_character_answer,
     _concise_instruction_answer,
     _concise_labeled_list_answer,
     _concise_matching_model_answer,
@@ -38,7 +43,10 @@ from manuals_rag_answering.generator import (
     _concise_structured_fact_answer,
     _concise_structured_table_answer,
     _concise_troubleshooting_answer,
+    _concise_requested_manual_value_answer,
     _extract_json_summary,
+    _extract_json_facts,
+    _fact_records_for_result,
     _fallback_answer,
     _fallback_answer_from_summaries,
     _fallback_relevance_judgments,
@@ -48,15 +56,22 @@ from manuals_rag_answering.generator import (
     _order_troubleshooting_results,
     _normalize_generated_answer_payload,
     _parse_relevance_response,
+    _query_evidence_overlap_score,
     _relevance_prompt,
     _repair_query_model_separators,
     _scope_answer_results_to_query_models,
+    should_use_deterministic_relevance,
     _structured_fact_evidence_results,
     _summary_source_documents,
     generate_answer_with_trace,
     prioritize_results_for_answer,
     summarize_results_for_answer,
     validate_answer,
+)
+from manuals_rag_answering.context_manager import (
+    build_fact_ledger,
+    build_raw_evidence_excerpts,
+    pack_answer_context,
 )
 from manuals_rag_common.config import settings
 from manuals_rag_common.db import fetch_all, fetch_one
@@ -68,7 +83,7 @@ from manuals_rag_schemas.documents import SearchResult
 logger = logging.getLogger(__name__)
 
 
-def list_recent_documents(*, limit: int = 50) -> list[dict[str, Any]]:
+def list_recent_documents(*, limit: int = 50, tenant_id: str) -> list[dict[str, Any]]:
     rows = fetch_all(
         """
         select
@@ -88,10 +103,11 @@ def list_recent_documents(*, limit: int = 50) -> list[dict[str, Any]]:
             dv.quality_score
         from source_documents sd
         left join document_versions dv on dv.id = sd.current_version_id
+        where sd.tenant_id = %s
         order by sd.updated_at desc
         limit %s
         """,
-        (limit,),
+        (tenant_id, limit),
     )
     return [dict(row) for row in rows]
 
@@ -137,12 +153,71 @@ def _attach_result_metadata(
     return _attach_relevance_judgments(serialized, judgments)
 
 
-def _serialize_stage(name: str, results: list[dict[str, Any]], *, sample_limit: int) -> dict[str, Any]:
-    return {
+def _serialize_stage(
+    name: str,
+    results: list[dict[str, Any]],
+    *,
+    sample_limit: int,
+    skipped: bool = False,
+    skip_reason: str | None = None,
+) -> dict[str, Any]:
+    preview_samples = [_serialize_search_result(result) for result in results[:sample_limit]]
+    payload = {
         "name": name,
         "count": len(results),
-        "samples": [_serialize_search_result(result) for result in results[:sample_limit]],
+        "candidate_count": len(results),
+        "candidate_manifest": _candidate_manifest(results),
+        "preview_count": len(preview_samples),
+        "preview_samples": preview_samples,
+        # ``samples`` is retained as the legacy preview alias so persisted
+        # artifacts and older clients remain readable.
+        "samples": preview_samples,
     }
+    if skipped:
+        payload["skipped"] = True
+        payload["skip_reason"] = skip_reason or "not applicable for this query"
+    return payload
+
+
+def _compact_provenance(result: dict[str, Any]) -> dict[str, Any]:
+    """Return bounded lane/provenance fields for candidate telemetry."""
+    metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+    provenance: dict[str, Any] = {}
+    for key in ("retrieval_stage", "retrieval_source", "retrieval_sources", "lane", "source", "provenance"):
+        value = result.get(key) if key in result else metadata.get(key)
+        if value in (None, "", [], {}):
+            continue
+        if isinstance(value, (str, int, float, bool)):
+            provenance[key] = value
+        elif isinstance(value, (list, tuple)):
+            provenance[key] = [str(item) for item in value[:8]]
+        else:
+            provenance[key] = str(value)[:240]
+    return provenance
+
+
+def _serialize_candidate_identity(result: dict[str, Any], *, rank: int) -> dict[str, Any]:
+    """Serialize identity/rank data without copying answer-bearing content."""
+    metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+    return {
+        "rank": rank,
+        "chunk_id": result.get("chunk_id"),
+        "source_document_id": result.get("source_document_id"),
+        "document_version_id": result.get("document_version_id"),
+        "score": result.get("score"),
+        "pages": result.get("pages") or [],
+        "section_path": result.get("section_path") or [],
+        "chunk_type": metadata.get("chunk_type") or result.get("chunk_type"),
+        "retrieval_stage": metadata.get("retrieval_stage") or result.get("retrieval_stage"),
+        "provenance": _compact_provenance(result),
+    }
+
+
+def _candidate_manifest(results: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        _serialize_candidate_identity(result, rank=rank)
+        for rank, result in enumerate(results, start=1)
+    ]
 
 
 def _serialize_step_result_sample(result: dict[str, Any]) -> dict[str, Any]:
@@ -162,9 +237,15 @@ def _serialize_step_result_sample(result: dict[str, Any]) -> dict[str, Any]:
 
 
 def _step_results_payload(results: list[dict[str, Any]], *, sample_limit: int = 3) -> dict[str, Any]:
+    preview_samples = [_serialize_step_result_sample(result) for result in results[:sample_limit]]
     return {
         "count": len(results),
-        "samples": [_serialize_step_result_sample(result) for result in results[:sample_limit]],
+        "candidate_count": len(results),
+        "candidate_manifest": _candidate_manifest(results),
+        "preview_count": len(preview_samples),
+        "preview_samples": preview_samples,
+        # Backward-compatible alias for consumers written before the manifest.
+        "samples": preview_samples,
     }
 
 
@@ -182,7 +263,11 @@ def _stream_step_payload(step_name: str, state: dict[str, Any], *, sample_limit:
     if step_name == "run_sparse_search":
         return _step_results_payload([dict(result) for result in state.get("sparse_results", [])], sample_limit=sample_limit)
     if step_name == "run_special_search":
-        return _step_results_payload([dict(result) for result in state.get("special_results", [])], sample_limit=sample_limit)
+        payload = _step_results_payload([dict(result) for result in state.get("special_results", [])], sample_limit=sample_limit)
+        if state.get("special_search_skipped"):
+            payload["skipped"] = True
+            payload["skip_reason"] = "special recovery lane not required for this query"
+        return payload
     if step_name == "fuse_results":
         return {
             "input_counts": {
@@ -196,14 +281,19 @@ def _stream_step_payload(step_name: str, state: dict[str, Any], *, sample_limit:
         return _step_results_payload([dict(result) for result in state.get("retrieval_results", [])], sample_limit=sample_limit)
     if step_name == "assemble_context":
         results = [dict(result) for result in state.get("retrieval_results", [])]
+        preview_samples = [_serialize_search_result(result) for result in results[:sample_limit]]
         return {
             "count": len(results),
+            "candidate_count": len(results),
+            "candidate_manifest": _candidate_manifest(results),
+            "preview_count": len(preview_samples),
+            "preview_samples": preview_samples,
             "total_content_chars": sum(len(str(result.get("content") or "")) for result in results),
             # The eval matrix scores this payload directly.  Keep the complete
             # retrieval evidence here; the compact step serializer intentionally
             # drops content/context/metadata and made answer-bearing results look
             # like misses whenever the expected anchor was outside its preview.
-            "samples": [_serialize_search_result(result) for result in results[:sample_limit]],
+            "samples": preview_samples,
         }
     if step_name == "judge_answer_inputs":
         prioritized = state.get("prioritized") or {}
@@ -254,7 +344,7 @@ def build_query_debug_snapshot(
     step_timings_ms = dict(state.get("step_timings_ms", {}))
     retrieval_results = [dict(result) for result in state.get("retrieval_results", [])]
     validated_results = [SearchResult.model_validate(result) for result in retrieval_results]
-    candidate_results = validated_results[:12]
+    candidate_results = validated_results[:settings.answer_relevance_candidate_limit]
     relevance_started = perf_counter()
     prioritized = prioritize_results_for_answer(request.query, candidate_results)
     relevance_duration_ms = round((perf_counter() - relevance_started) * 1000, 2)
@@ -289,7 +379,13 @@ def build_query_debug_snapshot(
             "duration_ms": step_timings_ms.get("run_sparse_search"),
         },
         {
-            **_serialize_stage("special_results", [dict(result) for result in state.get("special_results", [])], sample_limit=sample_limit),
+            **_serialize_stage(
+                "special_results",
+                [dict(result) for result in state.get("special_results", [])],
+                sample_limit=sample_limit,
+                skipped=bool(state.get("special_search_skipped")),
+                skip_reason="special recovery lane not required for this query",
+            ),
             "duration_ms": step_timings_ms.get("run_special_search"),
         },
         {
@@ -376,7 +472,13 @@ def _query_debug_payload(
             "duration_ms": state["step_timings_ms"].get("run_sparse_search"),
         },
         {
-            **_serialize_stage("special_results", [dict(result) for result in state.get("special_results", [])], sample_limit=sample_limit),
+            **_serialize_stage(
+                "special_results",
+                [dict(result) for result in state.get("special_results", [])],
+                sample_limit=sample_limit,
+                skipped=bool(state.get("special_search_skipped")),
+                skip_reason="special recovery lane not required for this query",
+            ),
             "duration_ms": state["step_timings_ms"].get("run_special_search"),
         },
         {
@@ -486,7 +588,7 @@ def execute_query_debug_run(
 
     retrieval_results = [dict(result) for result in state.get("retrieval_results", [])]
     validated_results = [SearchResult.model_validate(result) for result in retrieval_results]
-    candidate_results = validated_results[:12]
+    candidate_results = validated_results[:settings.answer_relevance_candidate_limit]
 
     report("judge_answer_inputs", "Running relevance review")
     relevance_started = perf_counter()
@@ -701,6 +803,23 @@ def _stream_prioritize_results_for_answer(
         for result in candidate_results
     ]
     fallback = _fallback_relevance_judgments(query, candidate_results)
+    if should_use_deterministic_relevance(query, candidate_results, fallback):
+        fallback_by_id = {item["chunk_id"]: item for item in fallback}
+        ordered_results = sorted(
+            candidate_results,
+            key=lambda result: (
+                str((result.metadata or {}).get("retrieval_stage") or "") == "exact_anchor_preserved",
+                fallback_by_id.get(result.chunk_id, {}).get("verdict") == "relevant",
+                _distinctive_query_coverage(query, result),
+                _query_evidence_overlap_score(query, result),
+            ),
+            reverse=True,
+        )
+        return {
+            "judgments": fallback,
+            "prioritized_results": ordered_results,
+            "selection_source": "deterministic_anchor_relevance",
+        }
     try:
         for attempt, strict in enumerate((False, True), start=1):
             _parsed, raw_response = _stream_llm_json(
@@ -751,6 +870,19 @@ def _stream_prioritize_results_for_answer(
         judgments = fallback
 
     judgment_by_chunk_id = {item["chunk_id"]: item for item in judgments}
+    exact_anchor_evidence = sorted(
+        [
+            result
+            for result in candidate_results
+            if str((result.metadata or {}).get("retrieval_stage") or "") == "exact_anchor_preserved"
+        ],
+        key=lambda result: (
+            _distinctive_query_coverage(query, result),
+            _query_evidence_overlap_score(query, result),
+            -len(result.pages),
+        ),
+        reverse=True,
+    )[:2]
     _instruction_answer, instruction_results = _concise_instruction_answer(
         query,
         candidate_results,
@@ -776,6 +908,7 @@ def _stream_prioritize_results_for_answer(
         *matching_model_results,
         *part_number_results,
         *structured_fact_results,
+        *exact_anchor_evidence,
     ]
     prioritized_results.extend(
         result
@@ -807,6 +940,7 @@ def _stream_summarize_chunk(query: str, result: SearchResult, *, emit: Any) -> d
             "section_path": result.section_path,
             "summary": direct_summary,
             "summary_source": "direct_evidence",
+            "facts": _fact_records_for_result(result, [direct_summary]),
             "source_document_id": result.source_document_id,
             "document_version_id": result.document_version_id,
             "source_documents": [
@@ -845,9 +979,11 @@ def _stream_summarize_chunk(query: str, result: SearchResult, *, emit: Any) -> d
             purpose="chunk_summary",
         )
         summary = _extract_json_summary(raw)
+        facts = _extract_json_facts(_parsed, raw) or [summary]
     except Exception as exc:
         logger.warning("Streaming chunk summary failed for %s; using fallback summary: %s", result.chunk_id, exc)
         summary = _fallback_summary(query, result)
+        facts = [summary]
     return {
         "chunk_id": result.chunk_id,
         "title": result.title,
@@ -855,6 +991,7 @@ def _stream_summarize_chunk(query: str, result: SearchResult, *, emit: Any) -> d
         "section_path": result.section_path,
         "summary": summary,
         "summary_source": "model",
+        "facts": _fact_records_for_result(result, facts),
         "source_document_id": result.source_document_id,
         "document_version_id": result.document_version_id,
         "source_documents": [
@@ -898,6 +1035,14 @@ def _stream_merge_summary_batch(query: str, batch: list[dict[str, Any]], *, emit
         "pages": sorted({page for item in batch for page in item.get("pages", [])}),
         "section_path": batch[0].get("section_path", []),
         "summary": summary[:2000],
+        # Preserve the original fact ledger through recursive compression;
+        # only the human-readable overview is rewritten.
+        "facts": [
+            fact
+            for item in batch
+            for fact in (item.get("facts") or [])
+            if isinstance(fact, dict) and fact.get("fact")
+        ],
         "source_document_id": batch[0]["source_document_id"],
         "document_version_id": batch[0]["document_version_id"],
         "source_documents": _summary_source_documents(batch),
@@ -910,7 +1055,20 @@ def _stream_summarize_results_for_answer(
     *,
     emit: Any,
 ) -> list[dict[str, Any]]:
-    summaries = [_stream_summarize_chunk(query, result, emit=emit) for result in results]
+    worker_count = min(max(1, settings.answer_evidence_max_concurrency), len(results))
+    if worker_count <= 1:
+        summaries = [_stream_summarize_chunk(query, result, emit=emit) for result in results]
+    else:
+        # Evidence items are independent after relevance ordering. Keep result
+        # order stable while allowing the gateway to place separate calls on
+        # available GPU nodes.
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="evidence-summary") as executor:
+            summaries = list(
+                executor.map(
+                    lambda result: _stream_summarize_chunk(query, result, emit=emit),
+                    results,
+                )
+            )
     while len(summaries) > 4:
         merged: list[dict[str, Any]] = []
         for index in range(0, len(summaries), 3):
@@ -970,6 +1128,120 @@ def _stream_generate_answer_with_trace(
         return answer, trace
     results = _scope_answer_results_to_query_models(query, results)
     prioritized_results = _scope_answer_results_to_query_models(query, prioritized_results)
+    fact_ledger = build_fact_ledger(summarized_evidence)
+    raw_evidence = build_raw_evidence_excerpts(prioritized_results)
+    packed_context = pack_answer_context(
+        facts=fact_ledger,
+        raw_evidence=raw_evidence,
+    )
+    trace["final_answer"]["fact_ledger"] = packed_context["facts"]
+    trace["final_answer"]["raw_evidence"] = packed_context["raw_evidence"]
+    trace["final_answer"]["context_management"] = {
+        "token_budget": packed_context["token_budget"],
+        "estimated_tokens": packed_context["estimated_tokens"],
+        "facts_included": len(packed_context["facts"]),
+        "facts_dropped": packed_context["facts_dropped"],
+        "raw_evidence_included": len(packed_context["raw_evidence"]),
+        "raw_evidence_dropped": packed_context["raw_evidence_dropped"],
+        "dropped_fact_sources": packed_context["dropped_fact_sources"],
+        "dropped_raw_sources": packed_context["dropped_raw_sources"],
+    }
+
+    def table_validation_results(table_results: list[SearchResult]) -> list[SearchResult]:
+        """Keep exact-anchor passages available to the streamed validator."""
+        selected = list(table_results)
+        selected_ids = {result.chunk_id for result in selected}
+        selected.extend(
+            result
+            for result in results
+            if str((result.metadata or {}).get("retrieval_stage") or "") == "exact_anchor_preserved"
+            and result.chunk_id not in selected_ids
+        )
+        return selected
+    correction_field_answer, correction_field_results = _concise_correction_field_answer(query, results)
+    if correction_field_answer:
+        answer = validate_answer(
+            _fallback_answer(query, correction_field_results),
+            correction_field_results,
+            query=query,
+        )
+        answer.answer = correction_field_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "correction_field"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "correction_field",
+                "used_fallback": True,
+                "answer_source": "deterministic_correction_field",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    allowed_character_answer, allowed_character_results = _concise_allowed_character_answer(query, results)
+    if allowed_character_answer:
+        answer = validate_answer(
+            _fallback_answer(query, allowed_character_results),
+            allowed_character_results,
+            query=query,
+        )
+        answer.answer = allowed_character_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "allowed_characters"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "allowed_characters",
+                "used_fallback": True,
+                "answer_source": "deterministic_allowed_characters",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    requested_value_answer, requested_value_results = _concise_requested_manual_value_answer(query, results)
+    if requested_value_answer:
+        answer = validate_answer(
+            _fallback_answer(query, requested_value_results),
+            requested_value_results,
+            query=query,
+        )
+        answer.answer = requested_value_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "requested_manual_value"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "requested_manual_value",
+                "used_fallback": True,
+                "answer_source": "deterministic_requested_manual_value",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
     specialized_action_query = bool(
         (
             re.search(r"\bresponse[- ]time\b", query, flags=re.IGNORECASE)
@@ -1464,7 +1736,7 @@ def _stream_generate_answer_with_trace(
     if table_answer:
         answer = validate_answer(
             _fallback_answer(query, table_results),
-            table_results,
+            table_validation_results(table_results),
             query=query,
         )
         answer.answer = table_answer
@@ -1509,7 +1781,7 @@ def _stream_generate_answer_with_trace(
     if table_answer:
         answer = validate_answer(
             _fallback_answer(query, table_results),
-            table_results,
+            table_validation_results(table_results),
             query=query,
         )
         answer.answer = table_answer
@@ -1628,7 +1900,18 @@ def _stream_generate_answer_with_trace(
         return answer, trace
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Question: {query}\nEvidence summaries: {json.dumps(summarized_evidence)}"},
+        {
+            "role": "user",
+            "content": (
+                f"Question: {query}\n"
+                "Atomic source-faithful evidence facts: "
+                f"{json.dumps(packed_context['facts'])}\n"
+                "Evidence summaries (overview only): "
+                f"{json.dumps(summarized_evidence)}\n"
+                "Raw evidence excerpts for exact wording and verification: "
+                f"{json.dumps(packed_context['raw_evidence'])}"
+            ),
+        },
     ]
     last_error: Exception | None = None
     for attempt in range(2):
@@ -1729,13 +2012,17 @@ def stream_query_debug_events(
     sample_limit: int = 10,
 ) -> Any:
     events: list[dict[str, Any]] = []
+    events_lock = Lock()
 
     def emit(event: dict[str, Any]) -> None:
-        events.append(event)
+        with events_lock:
+            events.append(event)
 
     def flush() -> Any:
-        while events:
-            yield events.pop(0)
+        with events_lock:
+            pending = list(events)
+            events.clear()
+        yield from pending
 
     state: dict[str, Any] = {
         "query": request.query,
@@ -1768,7 +2055,14 @@ def stream_query_debug_events(
         state.update(next_state)
         state["step_timings_ms"] = timings
         completed_steps.append(step_name)
-        emit(step_event(step_name, "completed", duration_ms=elapsed_ms, payload=_stream_step_payload(step_name, state)))
+        emit(
+            step_event(
+                step_name,
+                "completed",
+                duration_ms=elapsed_ms,
+                payload=_stream_step_payload(step_name, state, sample_limit=sample_limit),
+            )
+        )
         yield from flush()
 
     try:

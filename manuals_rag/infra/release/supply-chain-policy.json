@@ -1,0 +1,56 @@
+{
+  "build_inputs": [
+    ".dockerignore",
+    "apps",
+    "packages",
+    "scripts",
+    "tests/fixtures"
+  ],
+  "dependencies": {
+    "lock_binding": "release_manifest_sha256",
+    "manifest": "requirements.txt",
+    "require_exact_top_level_pins": true
+  },
+  "licenses": {
+    "allow_unknown": false,
+    "deny": [
+      "AGPL-1.0-ONLY",
+      "AGPL-1.0-OR-LATER",
+      "AGPL-3.0-ONLY",
+      "AGPL-3.0-OR-LATER",
+      "GPL-2.0-ONLY",
+      "GPL-2.0-OR-LATER",
+      "GPL-3.0-ONLY",
+      "GPL-3.0-OR-LATER",
+      "SSPL-1.0"
+    ]
+  },
+  "production_compose": "infra/compose/docker-compose.production.yml",
+  "production_dockerfile": "infra/docker/python-service.production.Dockerfile",
+  "required_build_args": [
+    "PYTHON_BASE_IMAGE"
+  ],
+  "required_images": [
+    "ALERTMANAGER_IMAGE",
+    "GRAFANA_IMAGE",
+    "MANUALS_RAG_IMAGE",
+    "MINIO_IMAGE",
+    "POSTGRES_IMAGE",
+    "PROMETHEUS_IMAGE",
+    "QDRANT_IMAGE",
+    "REDIS_IMAGE"
+  ],
+  "sbom": {
+    "completeness_property": "manuals-rag:final-image-complete",
+    "format": "cyclonedx-json"
+  },
+  "scan": {
+    "deny_severities": [
+      "CRITICAL",
+      "HIGH"
+    ],
+    "max_database_age_hours": 48,
+    "max_report_age_hours": 24
+  },
+  "schema_version": 1
+}

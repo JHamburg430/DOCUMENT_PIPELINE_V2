@@ -14,6 +14,11 @@ from manuals_rag_retrieval.retriever import (
     _contextual_lexical_limit,
     _dedupe_results,
     _preserve_identifier_dense_candidates,
+    _preserve_exact_anchor_candidates,
+    _preserve_query_aligned_evidence,
+    _query_alignment_score,
+    _query_evidence_anchor_score,
+    _exact_anchor_search,
     _promote_identifier_contextual_candidates,
     _promote_measurement_candidates,
     _promote_named_operation_candidates,
@@ -28,13 +33,19 @@ from manuals_rag_retrieval.retriever import (
     assemble_context,
     build_filters,
     enrich_candidates_for_rerank,
+    expand_retrieval_query,
     fuse_results,
+    merge_retrieval_lanes,
+    PRE_RERANK_DENSE_LANE_LIMIT,
+    PRE_RERANK_FUSED_LIMIT,
+    PRE_RERANK_SPARSE_LANE_LIMIT,
     rerank_results,
     retrieve,
     run_contextual_lexical_search,
     run_dense_search,
     run_sparse_search,
     run_special_search,
+    should_run_special_lane,
     run_table_search,
     run_table_lexical_search,
 )
@@ -49,6 +60,7 @@ class QueryState(TypedDict, total=False):
     dense_results: list[dict]
     sparse_results: list[dict]
     special_results: list[dict]
+    exact_anchor_results: list[dict]
     table_results: list[dict]
     contextual_lexical_results: list[dict]
     table_lexical_results: list[dict]
@@ -67,15 +79,65 @@ def build_query_filters(state: QueryState) -> QueryState:
     return {**state, "filters": build_filters(state["query"], state.get("filters", {}))}
 
 
+def _run_raw_and_expanded_lanes(
+    search_fn,
+    lane_prefix: str,
+    query: str,
+    corpus_ids: list[str],
+    filters: dict[str, object],
+    *,
+    lane_limit: int,
+    merged_limit: int,
+) -> list:
+    """Run raw and bounded expanded variants without changing final context."""
+    expanded = expand_retrieval_query(query)
+    lanes = [
+        (
+            f"{lane_prefix}_raw",
+            query,
+            search_fn(query, corpus_ids, filters, limit=lane_limit),
+        )
+    ]
+    if expanded != query:
+        lanes.append(
+            (
+                f"{lane_prefix}_expanded",
+                expanded,
+                search_fn(expanded, corpus_ids, filters, limit=lane_limit),
+            )
+        )
+    return merge_retrieval_lanes(lanes, limit=merged_limit)
+
+
 def run_dense(state: QueryState) -> QueryState:
     store = QdrantStore()
-    results = run_dense_search(store, state["query"], state["corpus_ids"], state["filters"])
+    results = _run_raw_and_expanded_lanes(
+        lambda query, corpus_ids, filters, limit: run_dense_search(
+            store, query, corpus_ids, filters, limit=limit
+        ),
+        "dense",
+        state["query"],
+        state["corpus_ids"],
+        state["filters"],
+        lane_limit=PRE_RERANK_DENSE_LANE_LIMIT,
+        merged_limit=PRE_RERANK_DENSE_LANE_LIMIT * 2,
+    )
     return {**state, "dense_results": [result.model_dump() for result in results]}
 
 
 def run_sparse(state: QueryState) -> QueryState:
     store = QdrantStore()
-    results = run_sparse_search(store, state["query"], state["corpus_ids"], state["filters"])
+    results = _run_raw_and_expanded_lanes(
+        lambda query, corpus_ids, filters, limit: run_sparse_search(
+            store, query, corpus_ids, filters, limit=limit
+        ),
+        "sparse",
+        state["query"],
+        state["corpus_ids"],
+        state["filters"],
+        lane_limit=PRE_RERANK_SPARSE_LANE_LIMIT,
+        merged_limit=PRE_RERANK_SPARSE_LANE_LIMIT * 2,
+    )
     return {**state, "sparse_results": [result.model_dump() for result in results]}
 
 
@@ -85,11 +147,72 @@ def run_special(state: QueryState) -> QueryState:
 
     store = QdrantStore()
     analysis = QueryAnalysis(**state["analysis"])
+    if not should_run_special_lane(analysis):
+        return {
+            **state,
+            "special_results": [],
+            "special_search_skipped": True,
+            "exact_anchor_results": [],
+            "table_results": [],
+            "contextual_lexical_results": [],
+        }
+    retrieval_query = expand_retrieval_query(state["query"])
     dense_results = [SearchResult.model_validate(item) for item in state.get("dense_results", [])]
-    special = run_special_search(store, state["query"], state["corpus_ids"], state["filters"], analysis)
-    table = run_table_search(store, state["query"], state["corpus_ids"], state["filters"])
+    exact_anchor = _exact_anchor_search(store, state["query"], state["corpus_ids"], state["filters"])
+    special_lanes = [
+        (
+            "special_raw",
+            state["query"],
+            run_special_search(store, state["query"], state["corpus_ids"], state["filters"], analysis),
+        )
+    ]
+    if retrieval_query != state["query"]:
+        special_lanes.append(
+            (
+                "special_expanded",
+                retrieval_query,
+                run_special_search(store, retrieval_query, state["corpus_ids"], state["filters"], analysis),
+            )
+        )
+    special = [
+        *exact_anchor,
+        *merge_retrieval_lanes(special_lanes, limit=PRE_RERANK_FUSED_LIMIT),
+    ]
+    # The special lane is the bounded lexical/structured recovery path. If a
+    # dense or sparse candidate contains a strong query anchor but the special
+    # filter itself missed it, retain that candidate as an explicitly marked
+    # fallback. This keeps the lane diagnostic honest while preventing a
+    # known exact field/row from disappearing before fusion.
+    special_fallbacks = []
+    for candidate in [
+        *[SearchResult.model_validate(item) for item in state.get("dense_results", [])],
+        *[SearchResult.model_validate(item) for item in state.get("sparse_results", [])],
+    ]:
+        if _query_evidence_anchor_score(candidate, state["query"]) < 0.75:
+            continue
+        if _query_alignment_score(candidate, analysis) < 0.35:
+            continue
+        special_fallbacks.append(
+            candidate.model_copy(
+                update={
+                    "metadata": {
+                        **candidate.metadata,
+                        "retrieval_stage": "special_fallback",
+                        "special_fallback_source": candidate.metadata.get("retrieval_stage") or "dense_or_sparse",
+                    }
+                }
+            )
+        )
+    special = _preserve_exact_anchor_candidates(
+        special,
+        special_fallbacks,
+        analysis,
+        limit=PRE_RERANK_FUSED_LIMIT,
+        retained_limit=6,
+    )
+    table = run_table_search(store, retrieval_query, state["corpus_ids"], state["filters"])
     contextual = run_contextual_lexical_search(
-        state["query"],
+        retrieval_query,
         state["corpus_ids"],
         state.get("request_filters", state["filters"]),
         analysis,
@@ -98,6 +221,7 @@ def run_special(state: QueryState) -> QueryState:
     return {
         **state,
         "special_results": [result.model_dump() for result in special],
+        "exact_anchor_results": [result.model_dump() for result in exact_anchor],
         "table_results": [result.model_dump() for result in table],
         "contextual_lexical_results": [result.model_dump() for result in contextual],
         "dense_results": [r.model_dump() for r in dense_results],
@@ -122,8 +246,50 @@ def fuse(state: QueryState) -> QueryState:
         [SearchResult.model_validate(item) for item in state.get("contextual_lexical_results", [])],
         [SearchResult.model_validate(item) for item in state.get("special_results", [])],
     ]
-    fused = fuse_results(store, result_sets, limit=30)
-    fused = _preserve_identifier_dense_candidates(fused, result_sets[0], analysis, limit=30)
+    fused = fuse_results(
+        store,
+        result_sets,
+        query=state["query"],
+        filters=state.get("request_filters", state["filters"]),
+        limit=PRE_RERANK_FUSED_LIMIT,
+        lane_names=["dense", "sparse", "table", "table_lexical", "contextual_lexical", "special"],
+        lane_quotas={
+            "dense": 2,
+            "sparse": 2,
+            "table": 2,
+            "table_lexical": 2,
+            "contextual_lexical": 2,
+            "special": 2,
+        },
+    )
+    # Fusion is the first bounded boundary after all retrieval lanes. Keep a
+    # small set of query-aligned answer-bearing candidates from the source
+    # lanes before identifier/table promotions run; otherwise a high-scoring
+    # broad result can evict the page-bearing evidence that a later reranker
+    # needs to retain. This is query-derived and bounded, not an evaluation
+    # target injection.
+    fused = _preserve_query_aligned_evidence(
+        fused,
+        [
+            *result_sets[0],
+            *result_sets[1],
+            *result_sets[2],
+            *result_sets[3],
+            *result_sets[4],
+            *result_sets[5],
+        ],
+        analysis,
+        limit=PRE_RERANK_FUSED_LIMIT,
+        retained_limit=8,
+    )
+    fused = _preserve_identifier_dense_candidates(fused, result_sets[0], analysis, limit=PRE_RERANK_FUSED_LIMIT)
+    exact_anchor_results = [SearchResult.model_validate(item) for item in state.get("exact_anchor_results", [])]
+    fused = _preserve_exact_anchor_candidates(
+        fused,
+        exact_anchor_results,
+        analysis,
+        limit=PRE_RERANK_FUSED_LIMIT,
+    )
     return {
         **state,
         "table_lexical_results": [result.model_dump() for result in table_lexical_results],
@@ -143,12 +309,20 @@ def rerank(state: QueryState) -> QueryState:
     dense_results = [SearchResult.model_validate(item) for item in state.get("dense_results", [])]
     sparse_results = [SearchResult.model_validate(item) for item in state.get("sparse_results", [])]
     special_results = [SearchResult.model_validate(item) for item in state.get("special_results", [])]
-    rescored = _apply_family_scoring(fused, analysis, stage="family_scored")[:30]
+    exact_anchor_results = [SearchResult.model_validate(item) for item in state.get("exact_anchor_results", [])]
+    rescored = _apply_family_scoring(fused, analysis, stage="family_scored")[:48]
     completed = _annotate_completeness(rescored)
     aligned = _apply_query_alignment(completed, analysis, stage="query_aligned")
-    family_selected = _select_family_candidates(aligned, analysis, filters=state["filters"], limit=12)
-    enriched = enrich_candidates_for_rerank(family_selected, analysis, limit=12)
-    reranked = rerank_results(enriched, state["query"], limit=12)
+    family_selected = _select_family_candidates(aligned, analysis, filters=state["filters"], limit=48)
+    enriched = enrich_candidates_for_rerank(family_selected, analysis, limit=48)
+    reranked = rerank_results(enriched, state["query"], limit=48)
+    reranked = _preserve_query_aligned_evidence(
+        reranked,
+        [*fused, *dense_results, *sparse_results, *special_results, *table_lexical_results, *contextual_results],
+        analysis,
+        limit=30,
+        retained_limit=6,
+    )
     troubleshooting_siblings = _troubleshooting_table_siblings(
         [*reranked, *table_lexical_results],
         analysis,
@@ -200,6 +374,60 @@ def rerank(state: QueryState) -> QueryState:
         analysis=analysis,
         limit=12,
     )
+    reranked = _preserve_query_aligned_evidence(
+        reranked,
+        [
+            *fused,
+            *dense_results,
+            *sparse_results,
+            *special_results,
+            *exact_anchor_results,
+            *table_lexical_results,
+            *contextual_results,
+        ],
+        analysis,
+        limit=12,
+    )
+    # Exact lexical hits are captured before reranking and must remain
+    # available to the final context assembler when a model reranker prefers
+    # a broad section window over a concise value-bearing record.
+    reranked = _preserve_exact_anchor_candidates(
+        reranked,
+        exact_anchor_results,
+        analysis,
+        limit=12,
+    )
+    branch_candidates = [
+        *fused,
+        *dense_results,
+        *sparse_results,
+        *special_results,
+        *table_lexical_results,
+        *contextual_results,
+    ]
+    # The evaluator and answer planner inspect a small top window. Promote
+    # strong relationship-bearing records from every retrieval branch into
+    # that window, including exact hits surfaced by special retrieval rather
+    # than only the dedicated exact-anchor search.
+    exact_stage_candidates = [
+        result
+        for result in branch_candidates
+        if str(result.metadata.get("retrieval_stage") or "") == "exact_anchor"
+        and _query_evidence_anchor_score(result, state["query"]) >= 0.5
+        and _query_alignment_score(result, analysis) >= 0.5
+    ]
+    strong_relationship_candidates = [
+        result
+        for result in branch_candidates
+        if _query_evidence_anchor_score(result, state["query"]) >= 1.0
+    ]
+    reranked = _preserve_exact_anchor_candidates(
+        reranked,
+        [*exact_stage_candidates, *strong_relationship_candidates],
+        analysis,
+        limit=12,
+        retained_limit=6,
+    )
     return {**state, "retrieval_results": [result.model_dump() for result in reranked]}
 
 
@@ -209,6 +437,60 @@ def assemble(state: QueryState) -> QueryState:
     reranked = [SearchResult.model_validate(item) for item in state.get("retrieval_results", [])]
     analysis = QueryAnalysis(**state["analysis"])
     assembled = assemble_context(_dedupe_results(reranked, analysis))
+    # Context assembly is bounded, but it must not evict a query-aligned
+    # exact-anchor passage that was deliberately preserved by reranking. Keep
+    # those proof candidates visible to the answer validator even when broad
+    # parent context filled the initial context budget.
+    exact_preserved = [
+        result
+        for result in reranked
+        if str((result.metadata or {}).get("retrieval_stage") or "") in {
+            "exact_anchor_preserved",
+            "special_fallback",
+        }
+    ]
+    exact_preserved.extend(
+        SearchResult.model_validate(item)
+        for item in state.get("exact_anchor_results", [])
+    )
+    for item in (
+        *state.get("dense_results", []),
+        *state.get("sparse_results", []),
+        *state.get("special_results", []),
+    ):
+        candidate = SearchResult.model_validate(item)
+        if (
+            _query_evidence_anchor_score(candidate, state["query"]) >= 0.75
+            and _query_alignment_score(candidate, analysis) >= 0.35
+        ):
+            exact_preserved.append(
+                candidate.model_copy(
+                    update={
+                        "metadata": {
+                            **candidate.metadata,
+                            "retrieval_stage": "context_anchor_fallback",
+                        }
+                    }
+                )
+            )
+    assembled = _preserve_exact_anchor_candidates(
+        assembled,
+        exact_preserved,
+        analysis,
+        limit=12,
+        retained_limit=4,
+    )
+    # Context assembly can still discard a useful reranked record when the
+    # first ten results collapse onto broad section windows. Re-apply the
+    # same query-derived retention rule against the pre-assembly list so the
+    # final answer context keeps a bounded set of answer-bearing records.
+    assembled = _preserve_query_aligned_evidence(
+        assembled,
+        reranked,
+        analysis,
+        limit=12,
+        retained_limit=4,
+    )
     return {**state, "retrieval_results": [result.model_dump() for result in assembled]}
 
 
@@ -217,10 +499,14 @@ def retrieve_documents(state: QueryState) -> QueryState:
     retrieval_trace = {}
     if results:
         retrieval_trace = dict(results[0].metadata.get("corrective_retrieval") or {})
+    routing_evidence = {}
+    if results:
+        routing_evidence = dict(results[0].metadata.get("routing_evidence_record") or {})
     return {
         **state,
         "retrieval_results": [result.model_dump() for result in results],
         "retrieval_trace": retrieval_trace,
+        "routing_evidence": routing_evidence,
     }
 
 

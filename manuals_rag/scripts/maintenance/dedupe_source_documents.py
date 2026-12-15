@@ -1,3 +1,10 @@
+"""Dry-run-first cleanup for exact-SHA duplicate source documents.
+
+Corpus role authorization is deliberately outside this maintenance tool's
+scope. Removing a duplicate is not a substitute for enforcing corpus-level
+permissions at request authorization time.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -7,9 +14,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue
+
 from manuals_rag_common.config import settings
 from manuals_rag_common.db import execute, fetch_all
-from manuals_rag_retrieval.qdrant_store import QdrantStore
+from manuals_rag_retrieval.qdrant_store import (
+    QdrantStore,
+    bm25_collection_name,
+    collection_name,
+    document_metadata_collection_name,
+)
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -129,13 +143,60 @@ def _build_plan() -> dict[str, Any]:
     }
 
 
-def _delete_duplicate_document(store: QdrantStore, document: dict[str, Any]) -> None:
-    store.delete_document_chunks(
-        document["corpus_id"],
-        source_document_id=document["id"],
-        document_version_id=document.get("current_version_id"),
+def _count_document_points(store: QdrantStore, collection: str, document_id: str) -> int:
+    if not store.client.collection_exists(collection):
+        return 0
+    result = store.client.count(
+        collection_name=collection,
+        count_filter=Filter(
+            must=[
+                FieldCondition(
+                    key="source_document_id",
+                    match=MatchValue(value=document_id),
+                )
+            ]
+        ),
+        exact=True,
     )
-    execute("delete from source_documents where id = %s", (document["id"],))
+    return int(result.count)
+
+
+def _remaining_qdrant_points(store: QdrantStore, document: dict[str, Any]) -> dict[str, int]:
+    corpus_id = str(document["corpus_id"])
+    document_id = str(document["id"])
+    return {
+        "dense": _count_document_points(store, collection_name(corpus_id), document_id),
+        "bm25": _count_document_points(store, bm25_collection_name(corpus_id), document_id),
+        "document_metadata": _count_document_points(
+            store,
+            document_metadata_collection_name(corpus_id),
+            document_id,
+        ),
+    }
+
+
+def _delete_duplicate_document(store: QdrantStore, document: dict[str, Any]) -> dict[str, int]:
+    corpus_id = str(document["corpus_id"])
+    document_id = str(document["id"])
+    store.delete_document_chunks(
+        corpus_id,
+        source_document_id=document_id,
+    )
+    store.delete_bm25_document_chunks(
+        corpus_id,
+        source_document_id=document_id,
+    )
+    store.delete_document_metadata(
+        corpus_id,
+        source_document_id=document_id,
+    )
+    remaining = _remaining_qdrant_points(store, document)
+    if any(remaining.values()):
+        raise RuntimeError(
+            f"Refusing PostgreSQL delete for {document_id}; Qdrant points remain: {remaining}"
+        )
+    execute("delete from source_documents where id = %s", (document_id,))
+    return remaining
 
 
 def _write_report(plan: dict[str, Any], *, suffix: str) -> Path:
@@ -146,10 +207,10 @@ def _write_report(plan: dict[str, Any], *, suffix: str) -> Path:
     return path
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Remove duplicate source documents by sha256.")
     parser.add_argument("--apply", action="store_true", help="Delete duplicates instead of printing a dry-run plan.")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     plan = _build_plan()
     report_path = _write_report(plan, suffix="plan")
@@ -160,9 +221,17 @@ def main() -> None:
 
     store = QdrantStore()
     deleted_documents = 0
+    qdrant_cleanup: list[dict[str, Any]] = []
     for group in plan["groups"]:
         for document in group["duplicates"]:
-            _delete_duplicate_document(store, document)
+            remaining = _delete_duplicate_document(store, document)
+            qdrant_cleanup.append(
+                {
+                    "document_id": document["id"],
+                    "corpus_id": document["corpus_id"],
+                    "remaining_points": remaining,
+                }
+            )
             deleted_documents += 1
 
     result = {
@@ -170,6 +239,7 @@ def main() -> None:
         "deleted_document_count": deleted_documents,
         "group_count": plan["group_count"],
         "default_corpus_id": settings.default_corpus_id,
+        "qdrant_cleanup": qdrant_cleanup,
     }
     result_path = _write_report(result, suffix="applied")
     print(json.dumps({"result": str(result_path), **result}, indent=2))

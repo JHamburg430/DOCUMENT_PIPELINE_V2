@@ -1,0 +1,19 @@
+{
+  "schema": "manuals-rag-answerable-agent-suite-v1",
+  "suite_id": "ljs8000-docling-v2-answerable-v1",
+  "corpus_id": "rag_canary_ljs8000_docling_20261022_v2",
+  "document_id": "0cc31aa2-f237-4749-9619-7d2d0fabdb28",
+  "document_version_id": "30c7b0c9-6e4d-446c-af1f-ec9c19974f39",
+  "source_filename": "rag_canary_ljs8000_20261022.pdf",
+  "source_sha256": "b1c6ab38fec3124fec6dcd3f82bc5fc9dcead8f595f02e06bc033b9c2dc01b53",
+  "answerable_case_count": 2,
+  "cases_path": "tests/fixtures/ljs8000_docling_v2_answerable_agent_eval_v1.jsonl",
+  "answerability_contract": {
+    "requires_source_evidence": true,
+    "requires_document_and_version_scope": true,
+    "requires_page_provenance": true,
+    "requires_expected_terms_in_source_snippet": true,
+    "requires_answerable_outcome": true,
+    "requires_non_script_like_question": true
+  }
+}

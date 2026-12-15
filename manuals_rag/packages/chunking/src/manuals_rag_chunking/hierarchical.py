@@ -22,6 +22,31 @@ LOW_INFORMATION_PATTERNS = [
     re.compile(r"\.(?:gif|png|jpe?g|svg|webp|bmp)\b", re.IGNORECASE),
 ]
 PHONE_PATTERN = re.compile(r"(?:\+?\d[\d\-\s()]{6,}\d)")
+TECHNICAL_TABLE_TERMS = (
+    "address",
+    "area",
+    "command",
+    "input",
+    "output",
+    "parameter",
+    "result",
+    "setting",
+)
+CLAIM_SIGNAL_TERMS = (
+    "cause",
+    "error",
+    "failure",
+    "fault",
+    "damaged",
+    "initialize",
+    "initialization",
+    "occurs",
+    "occurring",
+    "symptom",
+    "remedy",
+    "solution",
+    "troubleshoot",
+)
 
 
 def _priority_for(node: LogicalNode) -> float:
@@ -47,6 +72,12 @@ def _has_retrieval_signal(node: LogicalNode) -> bool:
     if any(char.isdigit() for char in text):
         return True
     if node.keywords_json:
+        return True
+    # Concise troubleshooting and diagnostic claims are answer-bearing even
+    # when they contain no number or formal technical keyword. Keep them as
+    # atomic evidence instead of making them searchable only through a broad
+    # parent section chunk.
+    if node.token_count >= 6 and any(term in text for term in CLAIM_SIGNAL_TERMS):
         return True
     if "[" in text and "]" in text:
         return True
@@ -78,13 +109,21 @@ def _is_low_information_node(node: LogicalNode) -> bool:
         return True
     if node.node_type == NodeType.table:
         return False
+    tokens = text.split()
     if any(pattern.search(text) for pattern in LOW_INFORMATION_PATTERNS):
         return True
     if PHONE_PATTERN.search(text):
+        # Large PDF table blocks frequently contain comma-separated numeric
+        # cells (for example byte addresses and values).  They can resemble
+        # phone numbers to this conservative footer filter, but dropping the
+        # whole block loses otherwise exact retrieval evidence.  Keep a
+        # substantial technical block when it carries table vocabulary; the
+        # short contact/footer cases remain filtered.
+        if len(tokens) >= 40 and any(term in text.lower() for term in TECHNICAL_TABLE_TERMS):
+            return False
         return True
     if node.node_type == NodeType.spec:
         return False
-    tokens = text.split()
     if len(tokens) <= 2 and not any(char.isdigit() for char in text) and not node.keywords_json:
         return True
     if len(tokens) <= 3 and sum(1 for token in tokens if any(char.isalpha() for char in token)) <= 1:
@@ -168,7 +207,11 @@ def _merge_node_pair(document_version_id: str, current: LogicalNode, candidate: 
     merged_keywords = sorted(set((current.keywords_json or []) + (candidate.keywords_json or [])))
     return current.model_copy(
         update={
-            "id": deterministic_uuid(document_version_id, "merged-node", current.id, candidate.id),
+            # Chunking consolidation is a retrieval-only view over persisted
+            # logical nodes.  Keep the leading source node's stable identity so
+            # every chunk reference remains resolvable after persistence.  A
+            # synthetic merged ID would never be inserted into logical_nodes.
+            "id": current.id,
             "text_raw": f"{current.text_raw.strip()} {candidate.text_raw.strip()}".strip(),
             "text_normalized": merged_text,
             "token_count": len(merged_text.split()),
@@ -256,6 +299,19 @@ def _base_chunk_metadata(node: LogicalNode, metadata: dict[str, Any], chunk_type
     return {
         **metadata,
         "node_type": node.node_type.value,
+        "page_from": node.page_from,
+        "page_to": node.page_to,
+        "page_coordinate_system": node.page_coordinate_system,
+        "page_label": node.page_label,
+        "page_label_source": node.page_label_source,
+        "source_provenance": {
+            "logical_node_id": node.id,
+            "document_version_id": node.document_version_id,
+            "physical_page_from": node.page_from,
+            "physical_page_to": node.page_to,
+            "page_label": node.page_label,
+            "page_label_source": node.page_label_source,
+        },
         "section_path": section_path,
         "chunk_family": chunk_type.value,
         "warning_level": node.warning_level,
@@ -271,6 +327,27 @@ def _base_chunk_metadata(node: LogicalNode, metadata: dict[str, Any], chunk_type
         "unit_tokens": unit_tokens[:10],
         "identifier_tokens": sorted(set(identifier_tokens))[:20],
         "protocol_terms": protocol_terms[:10],
+    }
+
+
+def _span_page_metadata(nodes: list[LogicalNode]) -> dict[str, Any]:
+    """Describe a multi-node chunk without collapsing printed and physical pages."""
+    labels = _dedupe_texts([node.page_label for node in nodes if node.page_label])
+    sources = _dedupe_texts([node.page_label_source for node in nodes if node.page_label_source])
+    return {
+        "page_from": min(node.page_from for node in nodes),
+        "page_to": max(node.page_to for node in nodes),
+        "page_coordinate_system": "physical_1_based",
+        "page_labels": labels,
+        "page_label_sources": sources,
+        "source_provenance": {
+            "logical_node_ids": [node.id for node in nodes],
+            "document_version_id": nodes[0].document_version_id,
+            "physical_page_from": min(node.page_from for node in nodes),
+            "physical_page_to": max(node.page_to for node in nodes),
+            "page_labels": labels,
+            "page_label_sources": sources,
+        },
     }
 
 
@@ -491,7 +568,8 @@ def _table_header_and_cell_chunks(
         row_headers = _dedupe_texts(
             [
                 *_pdf_row_group_labels_for_cell(cell, node.table_json),
-                *(_table_row_headers_for_cell(cell, cells) or _fallback_row_headers_for_cell(cell, cells)),
+                *_table_row_headers_for_cell(cell, cells),
+                *_fallback_row_headers_for_cell(cell, cells),
             ]
         )
         context_parts = []
@@ -673,6 +751,14 @@ def build_chunks(
     source_document_id = str(source_document_id)
     document_version_id = str(document_version_id)
     document_kind = str(metadata.get("document_kind", ""))
+    # These identifiers are function inputs, not model-extracted metadata.
+    # Keep them authoritative on every chunk even when an older metadata
+    # record contains stale or absent identity fields.
+    chunk_metadata = {
+        **metadata,
+        "source_document_id": source_document_id,
+        "document_version_id": document_version_id,
+    }
     nodes = _consolidate_nodes_for_chunking(document_version_id, nodes)
     chunks: list[RetrievalChunk] = []
     section_groups: dict[str, list[LogicalNode]] = defaultdict(list)
@@ -725,14 +811,14 @@ def build_chunks(
                     document_version_id=document_version_id,
                     title=title,
                     section_key=section_key,
-                    metadata=metadata,
+                    metadata=chunk_metadata,
                 )
 
             content_for_sparse, content_for_dense = _content_variants(
                 node,
                 title=title,
                 section_key=section_key,
-                metadata=metadata,
+                metadata=chunk_metadata,
                 chunk_type=chunk_type,
                 content=content,
             )
@@ -741,7 +827,7 @@ def build_chunks(
                     node,
                     title=title,
                     section_key=section_key,
-                    metadata=metadata,
+                    metadata=chunk_metadata,
                     chunk_type=chunk_type,
                     content=local_rerank_context,
                 )
@@ -764,7 +850,7 @@ def build_chunks(
                         content_for_dense=content_for_dense,
                         content_for_rerank=local_rerank_context if chunk_type in {ChunkType.atomic_text, ChunkType.procedure_record} else content,
                         metadata_json={
-                            **_base_chunk_metadata(node, metadata, chunk_type, node.section_path_json),
+                            **_base_chunk_metadata(node, chunk_metadata, chunk_type, node.section_path_json),
                             "local_rerank_context": local_rerank_context if chunk_type in {ChunkType.atomic_text, ChunkType.procedure_record} else None,
                         },
                         priority_score=_priority_for(node),
@@ -795,7 +881,8 @@ def build_chunks(
                     content_for_dense=text,
                     content_for_rerank=text,
                     metadata_json={
-                        **metadata,
+                        **chunk_metadata,
+                        **_span_page_metadata(group),
                         "section_path": section_key.split(" / ") if section_key else [],
                         "section_window": True,
                         "window_index": index,
@@ -821,7 +908,11 @@ def build_chunks(
                 content_for_sparse=full_text,
                 content_for_dense=full_text,
                 content_for_rerank=full_text,
-                metadata_json={**metadata, "section_path": section_key.split(" / ") if section_key else []},
+                metadata_json={
+                    **chunk_metadata,
+                    **_span_page_metadata(grouped),
+                    "section_path": section_key.split(" / ") if section_key else [],
+                },
                 priority_score=max(_priority_for(node) for node in grouped),
             )
         )
@@ -838,7 +929,7 @@ def build_chunks(
                 exemplar,
                 title=title,
                 section_key=section_key,
-                metadata=metadata,
+                metadata=chunk_metadata,
                 chunk_type=ChunkType.procedure_record,
                 content=text,
             )
@@ -858,7 +949,11 @@ def build_chunks(
                     content_for_sparse=sparse,
                     content_for_dense=dense,
                     content_for_rerank=text,
-                    metadata_json={**_base_chunk_metadata(exemplar, metadata, ChunkType.procedure_record, exemplar.section_path_json), "grouped_procedure": True},
+                    metadata_json={
+                        **_base_chunk_metadata(exemplar, chunk_metadata, ChunkType.procedure_record, exemplar.section_path_json),
+                        **_span_page_metadata(group),
+                        "grouped_procedure": True,
+                    },
                     priority_score=15.0,
                 )
             )

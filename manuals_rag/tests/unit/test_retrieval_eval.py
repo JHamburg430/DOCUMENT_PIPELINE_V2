@@ -4,6 +4,7 @@ import pytest
 
 from manuals_rag_evals.retrieval_eval import (
     RetrievalEvalCase,
+    score_evidence_contract,
     USER_STYLE_QUERY_FEW_SHOT_EXAMPLES,
     USER_STYLE_QUERY_REVIEW_SYSTEM_PROMPT,
     build_eval_cases_from_chunks,
@@ -21,12 +22,212 @@ from manuals_rag_evals.retrieval_eval import (
     _answer_scoring_terms,
     _configuration_location_answer_completeness,
     _question_generation_trace_fields,
+    _question_quality_static_check,
+    _post_ollama_generate_with_optional_trace,
+    _request_generated_queries,
     _safe_query_label,
     _short_answer_anchor,
     _structured_eval_input,
     _troubleshooting_query_qualifier,
     _troubleshooting_row_identifier,
 )
+
+
+@pytest.fixture(autouse=True)
+def _disable_environment_configured_inference_gateway(monkeypatch):
+    """Keep direct-client unit cases independent of the runner environment.
+
+    Gateway-specific cases opt in explicitly by overriding this patch. Without
+    this boundary, a production-like ``INFERENCE_GATEWAY_URL`` causes the
+    generation tests' fake HTTP clients to be silently bypassed.
+    """
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.inference_gateway.enabled",
+        lambda: False,
+    )
+
+
+def test_question_generation_uses_inference_gateway_when_enabled(monkeypatch):
+    captured = {}
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.inference_gateway.enabled",
+        lambda: True,
+    )
+
+    def fake_generate(**kwargs):
+        captured.update(kwargs)
+        return {"response": "NONE", "_inference_routing": {"node_id": "gpu-a"}}
+
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.inference_gateway.generate",
+        fake_generate,
+    )
+    result = _post_ollama_generate_with_optional_trace(
+        client=None,  # gateway path must not touch the direct client
+        request_payload={
+            "model": "qwen3.5:27b",
+            "prompt": "generate one question",
+            "stream": False,
+            "think": False,
+            "format": "json",
+            "options": {"num_ctx": 32768, "num_predict": 700},
+        },
+        trace_event="question_generation_model_stream",
+        trace_fields={"chunk_id": "gateway-route-1"},
+        timeout_seconds=180,
+    )
+    assert result == "NONE"
+    assert captured["model"] == "qwen3.5:27b"
+    assert captured["purpose"] == "question_generation_model_stream"
+    assert captured["options"]["num_ctx"] == 32768
+    assert captured["response_format"] == "json"
+
+
+def test_question_quality_static_check_rejects_concatenated_source_fragments():
+    result = _question_quality_static_check(
+        "When Mounting the Head Mounting the Head, what warning should be followed?",
+        "Mounting the Head. Read the installation cautions carefully.",
+    )
+    assert result is not None
+    assert result[0] == "mechanical_source_copy"
+
+
+def test_question_quality_static_check_rejects_mechanical_generic_label_question():
+    result = _question_quality_static_check(
+        "What must match the valid number for a tool to run on LJ-S8000?",
+        "The currently valid execute number determines whether the tool runs.",
+    )
+    assert result is not None
+    assert result[0] == "mechanical_question"
+
+
+def test_question_quality_static_check_accepts_novice_support_question():
+    assert _question_quality_static_check(
+        "What power voltage does the CV-X482 need?",
+        "Power supply voltage: 24 VDC.",
+    ) is None
+
+
+def test_question_generation_prompt_includes_dynamic_background_and_bias_rules(monkeypatch):
+    captured = {}
+
+    def fake_post(**kwargs):
+        captured.update(kwargs["request_payload"])
+        return "NONE"
+
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval._post_ollama_generate_with_optional_trace",
+        fake_post,
+    )
+    chunk = {
+        "id": "prompt-context-1",
+        "content": "Power supply voltage: 24 VDC.",
+        "source_filename": "device.pdf",
+        "document_title": "Device User Manual",
+        "section_path_text": "Power",
+        "product_model": "MODEL-A",
+        "metadata_json": {
+            "document_kind": "manual",
+            "parent_context": "This section covers powering MODEL-A during installation.",
+            "table_row_headers": ["Power supply voltage"],
+        },
+    }
+    _request_generated_queries(chunk, anchors=["power", "voltage"], previous_questions=[])
+    prompt = captured["prompt"]
+    assert "generation_context" in prompt
+    assert "Power supply voltage: 24 VDC." in prompt
+    assert "Use only user-known discriminators" in prompt
+    assert "not like a benchmark template" in prompt
+
+
+@pytest.mark.parametrize(
+    ("query", "content", "expected"),
+    [
+        (
+            "What Z-axis measurement range does the LJ-S015 sensor cover?",
+            "Model name: Measurement range (Z); LJ-S015: \u00b14 mm (F.S. = 8 mm); "
+            "LJ-S025: \u00b19 mm (F.S. = 18 mm); LJ-S040: \u00b118mm (F.S. = 36 mm)",
+            "LJ-S015: \u00b14 mm (F.S. = 8 mm)",
+        ),
+        (
+            "What detecting distance range do LR-TB2000 laser sensors cover?",
+            "Type: M12 connector; Detecting distance: 60 to 2000 mm; "
+            "Spot diameter: Approx. 4 mm; Model: LR-TB2000 LR-TB2000C LR-TB2000CL",
+            "Detecting distance: 60 to 2000 mm",
+        ),
+        (
+            "What electronic shutter range does the VJ-H500CX support?",
+            "Model: Electronic shutter; VJ-H500CX: Settable from 0.017 msec to 100 msec",
+            "VJ-H500CX: Settable from 0.017 msec to 100 msec",
+        ),
+        (
+            "Which EMC standards does the CA-U5 power supply meet?",
+            "Model: EMC standard; CA-U5: FCC Part15B ClassA, EN55011 ClassA, EN61000-6-2; "
+            "Model: Relative humidity; CA-U5: 85%RH or less (No condensation)",
+            "Model: EMC standard; CA-U5: FCC Part15B ClassA, EN55011 ClassA, EN61000-6-2",
+        ),
+        (
+            "What DC voltage range powers this laser sensor?",
+            "Power voltage | 20 to 30 VDC, including 10% ripple (P-P), Class 2 or LPS\n"
+            "I/O | Control output | 30 VDC or less, 50 mA or less, residual voltage: 2 V or less",
+            "Power voltage | 20 to 30 VDC, including 10% ripple (P-P), Class 2 or LPS",
+        ),
+        (
+            "What input voltage range does the CA-U5 power supply accept?",
+            "Input conditions | Rated input voltage | 85 to 264 VAC, 110 to 370 VDC\n"
+            "Output conditions | Rated output voltage | 24 VDC",
+            "Input conditions | Rated input voltage | 85 to 264 VAC, 110 to 370 VDC",
+        ),
+    ],
+)
+def test_query_aligned_expected_snippet_keeps_the_answer_value(query, content, expected):
+    from manuals_rag_evals.retrieval_eval import _query_aligned_expected_snippet
+
+    assert _query_aligned_expected_snippet(query, content) == expected
+
+
+def test_query_aligned_expected_snippet_keeps_display_code_cause():
+    from manuals_rag_evals.retrieval_eval import _query_aligned_expected_snippet
+
+    content = (
+        "Display: ErC; Cause: Excessive current is flowing through the output wire.; "
+        "Solution: Check whether the output wires are connected correctly."
+    )
+    assert _query_aligned_expected_snippet(
+        "What does the ErC display code indicate on the LR-W500?",
+        content,
+    ) == "Display: ErC; Cause: Excessive current is flowing through the output wire."
+
+
+def test_query_aligned_expected_snippet_keeps_multi_sentence_how_procedure():
+    from manuals_rag_evals.retrieval_eval import _query_aligned_expected_snippet
+
+    content = (
+        "Position a workpiece matching the registered color. "
+        "Then press and hold the [SET] button and the down button. "
+        "When registration succeeds, the setting value flashes three times."
+    )
+    assert _query_aligned_expected_snippet(
+        "How do I add a new workpiece color?",
+        content,
+    ) == (
+        "Position a workpiece matching the registered color; "
+        "Then press and hold the [SET] button and the down button; "
+        "When registration succeeds, the setting value flashes three times."
+    )
+
+
+def test_query_aligned_expected_snippet_distinguishes_plural_table_row_label():
+    from manuals_rag_evals.retrieval_eval import _query_aligned_expected_snippet
+
+    content = (
+        "Protection zone | 2 zones | 1 zone\n"
+        "Warning zone | 2 zones | 2 zones"
+    )
+    assert _query_aligned_expected_snippet(
+        "How many protection zones does the model support?",
+        content,
+    ) == "Protection zone | 2 zones | 1 zone"
 
 
 def test_query_aligned_expected_snippet_separates_multiple_rows_in_one_chunk():
@@ -49,7 +250,8 @@ def test_query_aligned_expected_snippet_separates_multiple_rows_in_one_chunk():
     assert "Small defects" in defects
     assert "Intensity Threshold Level" in defects
     assert "Uncheck High Speed Mode" not in defects
-    assert below_four.startswith("Corrective action: Uncheck High Speed Mode")
+    assert below_four.startswith("Status: The Segment Size cannot be set to under 4")
+    assert "Corrective action: Uncheck High Speed Mode" in below_four
     assert "set to under 4" in below_four
     assert "Small defects" not in below_four
 
@@ -146,6 +348,59 @@ def test_answer_scoring_uses_the_query_relevant_source_clause():
     assert source == "query_relevant_expected_snippet_terms"
     assert "explosion-proof" in terms
     assert not {"danger", "purpose", "protect"}.intersection(terms)
+
+
+def test_evidence_contract_reports_facet_recall_and_provenance_failures_together():
+    case = RetrievalEvalCase(
+        case_id="case-measurement-facet",
+        query="Which field contains the pre-correction measurement?",
+        source_document_id="doc-lj-s8000",
+        document_version_id="ver-lj-s8000",
+        source_chunk_id="chunk-pre-correction",
+        source_title="Manual",
+        source_filename="manual.pdf",
+        chunk_type="spec_record",
+        section_path="Measurement data",
+        page_from=12,
+        page_to=12,
+        expected_terms=["pre-correction", "measurement"],
+        expected_snippet="Pre-correction measurement value is stored in MeasurementValueBeforeCorrection.",
+        generation_method="unit_test",
+        source_metadata={},
+        expected_pages=[12],
+        expected_evidence=[{
+            "chunk_id": "chunk-pre-correction",
+            "source_document_id": "doc-lj-s8000",
+            "document_version_id": "ver-lj-s8000",
+            "field": "pre-correction measurement",
+            "expected_terms": ["pre-correction", "measurementvaluebeforecorrection"],
+            "expected_pages": [12],
+        }],
+        require_provenance=True,
+        min_recall_at_k=1.0,
+    )
+
+    scored = score_evidence_contract(case, [{
+        "chunk_id": "wrong-chunk",
+        "source_document_id": "doc-lj-s8000",
+        "document_version_id": "ver-lj-s8000",
+        "pages": [13],
+        "content": "Measurement settings are shown here, but this is not the pre-correction field.",
+    }])
+
+    assert scored["passed"] is False
+    assert {"required_facet_missing", "minimum_recall_not_met"}.issubset(set(scored["failure_reasons"]))
+
+    wrong_page = score_evidence_contract(case, [{
+        "chunk_id": "chunk-pre-correction",
+        "source_document_id": "doc-lj-s8000",
+        "document_version_id": "ver-lj-s8000",
+        "pages": [13],
+        "field": "pre-correction measurement",
+        "content": "Pre-correction measurement value is stored in MeasurementValueBeforeCorrection.",
+    }])
+    assert wrong_page["passed"] is False
+    assert "provenance_missing_or_wrong_page" in wrong_page["failure_reasons"]
 
 
 def test_answer_scoring_requires_the_complete_named_alternative_phrase():
@@ -371,6 +626,43 @@ def test_large_retrieval_eval_rejects_oversized_document_holdout():
 
     with pytest.raises(ValueError, match="exceeds"):
         module.select_held_out_documents([{"document_id": "doc-1"}], count=2, seed=42)
+
+
+def test_large_retrieval_eval_collects_all_source_documents_from_exclusion_datasets(tmp_path):
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "benchmark" / "run_large_retrieval_eval.py"
+    spec = importlib.util.spec_from_file_location("run_large_retrieval_eval", script_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    dataset = tmp_path / "tuning.jsonl"
+    dataset.write_text(
+        "\n".join(
+            [
+                json.dumps({"case": {"source_document_id": "doc-primary"}}),
+                json.dumps(
+                    {
+                        "source_document_id": "doc-secondary",
+                        "expected_evidence": [{"source_document_id": "doc-evidence"}],
+                        "expected_evidence_graph": {
+                            "nodes": [{"source_document_id": "doc-graph"}]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert module.source_document_ids_from_datasets([dataset]) == {
+        "doc-primary",
+        "doc-secondary",
+        "doc-evidence",
+        "doc-graph",
+    }
 
 
 def test_large_retrieval_eval_fetch_chunks_adds_fallback_context_window(monkeypatch):
@@ -803,7 +1095,32 @@ def test_large_retrieval_eval_recognizes_wrapped_query_timeouts():
 
     assert module.is_query_timeout_exception(module.QueryTimeoutError("Search exceeded per-query timeout of 12 seconds."))
     assert module.is_query_timeout_exception(RuntimeError("Search exceeded per-query timeout of 12 seconds."))
+    HttpxReadTimeout = type("ReadTimeout", (Exception,), {"__module__": "httpx"})
+    assert module.is_query_timeout_exception(HttpxReadTimeout("timed out"))
     assert not module.is_query_timeout_exception(RuntimeError("qdrant collection unavailable"))
+
+
+def test_large_retrieval_eval_records_non_timeout_errors_fail_closed():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[2] / "scripts" / "benchmark" / "run_large_retrieval_eval.py"
+    spec = importlib.util.spec_from_file_location("run_large_retrieval_eval", script_path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    evaluation = module.error_evaluation(
+        {"expected_terms": ["24", "vdc"]},
+        elapsed_seconds=1.2345,
+        exc=RuntimeError("qdrant collection unavailable"),
+    )
+
+    assert evaluation["passed"] is False
+    assert evaluation["failure_category"] == "eval_error"
+    assert evaluation["error_type"] == "RuntimeError"
+    assert evaluation["error_message"] == "qdrant collection unavailable"
+    assert evaluation["elapsed_seconds"] == 1.234
 
 
 def test_large_retrieval_eval_enforces_elapsed_timeout_after_swallowed_signal(monkeypatch):
@@ -5478,7 +5795,7 @@ def test_llm_generation_prompt_uses_generic_few_shot_examples(monkeypatch):
     assert request_bodies[0]["think"] is False
     assert request_bodies[0]["model"] == "qwen3.5:27b"
     assert request_bodies[0]["options"]["num_ctx"] == 32768
-    assert "format" not in request_bodies[0]
+    assert request_bodies[0]["format"] == "json"
 
 
 def test_parse_generated_queries_accepts_common_model_json_wrappers():
@@ -5517,6 +5834,14 @@ def test_parse_generated_queries_accepts_top_level_query_arrays():
 def test_parse_generated_queries_rejects_empty_model_response():
     with pytest.raises(ValueError, match="empty generated-query response"):
         _parse_generated_queries("")
+
+
+def test_question_generation_accepts_json_encoded_none_sentinel():
+    from manuals_rag_evals.retrieval_eval import _generated_query_response_is_none
+
+    assert _generated_query_response_is_none('"NONE"') is True
+    assert _generated_query_response_is_none("NONE") is True
+    assert _generated_query_response_is_none('{"queries":[]}') is False
 
 
 def test_parse_query_review_accepts_structured_categories():
@@ -6438,6 +6763,296 @@ def test_score_search_results_accepts_strong_duplicate_manual_evidence_for_unsco
     assert evaluation["match_reason"] == "cross_document_semantic_evidence"
 
 
+def test_score_search_results_accepts_structured_iv4_temperature_from_duplicate_manual():
+    case = RetrievalEvalCase(
+        case_id="iv4-temperature-duplicate",
+        query="What operating ambient temperature range is allowed for the IV4 Series without freezing?",
+        source_document_id="iv4-brochure",
+        document_version_id="iv4-brochure-version",
+        source_chunk_id="expected-temperature",
+        source_title="IV4 Brochure",
+        source_filename="iv4-brochure.pdf",
+        chunk_type="table_record",
+        section_path="Specifications",
+        page_from=28,
+        page_to=28,
+        expected_terms=["environmental", "resistance", "operating", "ambient", "0", "50"],
+        expected_snippet=(
+            "Environmental resistance | Operating ambient temperature | "
+            "0 to +50°C 32 to +122°F (no freezing)"
+        ),
+        generation_method="unit",
+        source_metadata={"product_family": "IV4 Series"},
+    )
+    result = {
+        "chunk_id": "duplicate-temperature",
+        "source_document_id": "iv4-lighting-manual",
+        "content": (
+            "Column headers: IV4-L4C > IV4-L4M > IV4-L5C; Row headers: "
+            "Environmental resistance > Operating ambient temperature; "
+            "Cell value: 0 to +50°C (No freezing)"
+        ),
+        "metadata": {"chunk_type": "table_record"},
+    }
+
+    evaluation = score_search_results(case, [result])
+
+    assert evaluation["passed"] is True
+    assert evaluation["match_reason"] == "cross_document_semantic_evidence"
+
+
+def test_score_search_results_rejects_wrong_structured_iv4_temperature_from_duplicate_manual():
+    case = RetrievalEvalCase(
+        case_id="iv4-temperature-duplicate-wrong-value",
+        query="What operating ambient temperature range is allowed for the IV4 Series without freezing?",
+        source_document_id="iv4-brochure",
+        document_version_id="iv4-brochure-version",
+        source_chunk_id="expected-temperature",
+        source_title="IV4 Brochure",
+        source_filename="iv4-brochure.pdf",
+        chunk_type="table_record",
+        section_path="Specifications",
+        page_from=28,
+        page_to=28,
+        expected_terms=["environmental", "resistance", "operating", "ambient", "0", "50"],
+        expected_snippet=(
+            "Environmental resistance | Operating ambient temperature | "
+            "0 to +50°C 32 to +122°F (no freezing)"
+        ),
+        generation_method="unit",
+        source_metadata={"product_family": "IV4 Series"},
+    )
+    result = {
+        "chunk_id": "wrong-temperature",
+        "source_document_id": "iv4-lighting-manual",
+        "content": (
+            "Column headers: IV4-L4C > IV4-L4M > IV4-L5C; Row headers: "
+            "Environmental resistance > Operating ambient temperature; "
+            "Cell value: -10 to +45°C (No freezing)"
+        ),
+        "metadata": {"chunk_type": "table_record"},
+    }
+
+    evaluation = score_search_results(case, [result])
+
+    assert evaluation["passed"] is False
+
+
+def test_score_search_results_accepts_short_duplicate_fact_with_explicit_model():
+    case = RetrievalEvalCase(
+        case_id="duplicate-short-fact",
+        query="What is the X-axis reference distance for the LJ-S015 sensor?",
+        source_document_id="doc-easy-config",
+        document_version_id="ver-easy-config",
+        source_chunk_id="expected-chunk",
+        source_title="LJ-S8000 Easy Configuration Manual",
+        source_filename="easy-config.pdf",
+        chunk_type="table_record",
+        section_path="Document",
+        page_from=1,
+        page_to=1,
+        expected_terms=["lj-s015", "15mm"],
+        expected_snippet="LJ-S015: 15mm",
+        generation_method="unit",
+        source_metadata={"product_family": "LJ-S8000 Easy Configuration Manual"},
+    )
+
+    evaluation = score_search_results(
+        case,
+        [
+            {
+                "chunk_id": "duplicate-answer",
+                "source_document_id": "doc-brochure",
+                "section_path": ["Specifications"],
+                "content": "Column headers: LJ-S015; Row headers: X: Reference distance; Cell value: 15 mm0.59\"",
+                "metadata": {"chunk_type": "table_record", "product_family": "Laser Snapshot Sensor"},
+            }
+        ],
+    )
+
+    assert evaluation["passed"] is True
+    assert evaluation["match_reason"] == "cross_document_semantic_evidence"
+
+
+def test_score_search_results_accepts_complete_lj_x8000_cable_list_from_duplicate_manual():
+    case = RetrievalEvalCase(
+        case_id="lj-x8000-head-extension-cables",
+        query="Which head connection extension cable models are listed for the LJ-X8000 Series?",
+        source_document_id="installation-guide",
+        document_version_id="installation-version",
+        source_chunk_id="expected-cable-list",
+        source_title="LJ-X8000 Installation Guide",
+        source_filename="installation.pdf",
+        chunk_type="spec_record",
+        section_path="Dimensions",
+        page_from=39,
+        page_to=39,
+        expected_terms=["cb-b5e", "cb-b10e", "cb-b20e"],
+        expected_snippet="Head connection extension cable models: CB-B5E, CB-B10E, CB-B20E",
+        generation_method="unit",
+        source_metadata={"product_family": "X8000 Series"},
+    )
+    result = {
+        "chunk_id": "duplicate-cable-list",
+        "source_document_id": "users-manual",
+        "section_path": ["Accessories"],
+        "content": (
+            "Head extension cable CB-B5E 5 m CB-B10E 10 m "
+            "CB-B20E 20 m"
+        ),
+        "metadata": {"chunk_type": "section_window", "product_models": ["LJ-X8000"]},
+    }
+
+    evaluation = score_search_results(case, [result])
+
+    assert evaluation["passed"] is True
+    assert evaluation["match_reason"] == "applicable_equivalent_answer_evidence"
+
+
+def test_score_search_results_rejects_incomplete_lj_x8000_cable_list():
+    case = RetrievalEvalCase(
+        case_id="lj-x8000-head-extension-cables-incomplete",
+        query="Which head connection extension cable models are listed for the LJ-X8000 Series?",
+        source_document_id="installation-guide",
+        document_version_id="installation-version",
+        source_chunk_id="expected-cable-list",
+        source_title="LJ-X8000 Installation Guide",
+        source_filename="installation.pdf",
+        chunk_type="spec_record",
+        section_path="Dimensions",
+        page_from=39,
+        page_to=39,
+        expected_terms=["cb-b5e", "cb-b10e", "cb-b20e"],
+        expected_snippet="Head connection extension cable models: CB-B5E, CB-B10E, CB-B20E",
+        generation_method="unit",
+        source_metadata={"product_family": "X8000 Series"},
+    )
+    result = {
+        "chunk_id": "incomplete-cable-list",
+        "source_document_id": "users-manual",
+        "section_path": ["Accessories"],
+        "content": "Head connection extension cable CB-B5E 5 m CB-B10E 10 m",
+        "metadata": {"chunk_type": "section_window", "product_models": ["LJ-X8000"]},
+    }
+
+    assert score_search_results(case, [result])["passed"] is False
+
+
+def test_score_search_results_rejects_cross_document_context_without_answer_identifiers():
+    case = RetrievalEvalCase(
+        case_id="diagram-controller-models",
+        query=(
+            "Which XG-X controllers are shown in the system configuration diagram "
+            "when connected to an XT controller?"
+        ),
+        source_document_id="expected-diagram-doc",
+        document_version_id="expected-version",
+        source_chunk_id="expected-chunk",
+        source_title="XG-X specifications",
+        source_filename="xgx-specifications.pdf",
+        chunk_type="spec_record",
+        section_path="System configuration",
+        page_from=1,
+        page_to=1,
+        expected_terms=["system", "configuration", "diagram", "x2802/x2902"],
+        expected_snippet="System configuration diagram XG: X2802/X2902 (When connected to XT)",
+        generation_method="unit",
+        source_metadata={"product_family": "XG-X Series"},
+    )
+
+    evaluation = score_search_results(
+        case,
+        [
+            {
+                "chunk_id": "context-only",
+                "source_document_id": "different-xgx-manual",
+                "section_path": ["System configuration"],
+                "content": (
+                    "XG-X system configuration settings for capture using an XT camera. "
+                    "Select the connected camera model."
+                ),
+                "metadata": {"product_family": "XG-X Series", "chunk_type": "section_window"},
+            }
+        ],
+    )
+
+    assert evaluation["passed"] is False
+    assert evaluation["match_reason"] == "no_match"
+
+
+def test_score_search_results_does_not_count_atomic_ranking_context_as_answer_evidence():
+    case = RetrievalEvalCase(
+        case_id="atomic-context-false-pass",
+        query="What action enables changed settings on the VS Series device?",
+        source_document_id="expected-doc",
+        document_version_id="expected-version",
+        source_chunk_id="expected-chunk",
+        source_title="VS Robot Manual",
+        source_filename="vs-robot.pdf",
+        chunk_type="atomic_text",
+        section_path="Settings",
+        page_from=3,
+        page_to=3,
+        expected_terms=["restart", "device", "enable", "changed"],
+        expected_snippet="Restart the device to enable the changed settings.",
+        generation_method="unit",
+        source_metadata={"product_family": "VS Series"},
+    )
+
+    evaluation = score_search_results(
+        case,
+        [
+            {
+                "chunk_id": "unrelated-chunk",
+                "source_document_id": "unrelated-doc",
+                "section_path": ["Database"],
+                "content": "Refer to the manual for supported database versions.",
+                "metadata": {
+                    "chunk_type": "atomic_text",
+                    "context_window": "Restart the device to enable the changed settings.",
+                },
+            }
+        ],
+    )
+
+    assert evaluation["passed"] is False
+
+
+def test_score_search_results_rejects_loose_cross_document_procedure_overlap():
+    case = RetrievalEvalCase(
+        case_id="generic-transfer-false-pass",
+        query="Which menu path transfers data from the PC to the PLC?",
+        source_document_id="expected-doc",
+        document_version_id="expected-version",
+        source_chunk_id="expected-chunk",
+        source_title="PLC Manual",
+        source_filename="plc.pdf",
+        chunk_type="atomic_text",
+        section_path="PLC",
+        page_from=12,
+        page_to=12,
+        expected_terms=["select", "communications", "download", "transfer"],
+        expected_snippet='Select "Communications" > "Download" to transfer the data to the PLC.',
+        generation_method="unit",
+        source_metadata={},
+    )
+
+    evaluation = score_search_results(
+        case,
+        [
+            {
+                "chunk_id": "other-transfer",
+                "source_document_id": "other-doc",
+                "section_path": ["PC"],
+                "content": "Transfers settings data saved on the PC to the sensor.",
+                "metadata": {"chunk_type": "atomic_text"},
+            }
+        ],
+    )
+
+    assert evaluation["passed"] is False
+
+
 def test_score_search_results_passes_on_same_document_term_overlap():
     case = RetrievalEvalCase(
         case_id="c1",
@@ -6740,6 +7355,68 @@ def test_score_search_results_accepts_applicable_equivalent_table_evidence():
     assert evaluation["passed"] is True
     assert evaluation["candidate_recall"] is True
     assert evaluation["match_reason"] == "applicable_equivalent_answer_evidence"
+
+
+def test_score_search_results_accepts_exact_lr_tb5000_m12_equivalent_row():
+    case = RetrievalEvalCase(
+        case_id="c-lr-tb5000-m12",
+        query="Which LR-TB5000-series models are listed as M12 connector type models?",
+        source_document_id="doc-brochure",
+        document_version_id="ver-brochure",
+        source_chunk_id="chunk-brochure",
+        source_title="LR-T brochure",
+        source_filename="lr-t-brochure.pdf",
+        chunk_type="spec_record",
+        section_path="Models",
+        page_from=19,
+        page_to=19,
+        expected_terms=["m12", "lr-tb5000c", "tb5000cl"],
+        expected_snippet="M12 connector type models: LR-TB5000C/TB5000CL",
+        generation_method="reviewed_llm",
+        source_metadata={"product_family": "Laser Sensor"},
+    )
+    result = {
+        "chunk_id": "chunk-table",
+        "source_document_id": "doc-catalog",
+        "content": (
+            "Column headers: Model; Row headers: Cable (2 m6.56') M12 connector "
+            "(Cable sold separately); Cell value: LR-TB5000 LR-TB5000C/LR-TB5000CL"
+        ),
+        "metadata": {"chunk_type": "table_record"},
+    }
+
+    evaluation = score_search_results(case, [result])
+
+    assert evaluation["passed"] is True
+    assert evaluation["match_reason"] == "cross_document_semantic_evidence"
+
+
+def test_score_search_results_rejects_incomplete_lr_tb5000_m12_equivalent_row():
+    case = RetrievalEvalCase(
+        case_id="c-lr-tb5000-m12",
+        query="Which LR-TB5000-series models are listed as M12 connector type models?",
+        source_document_id="doc-brochure",
+        document_version_id="ver-brochure",
+        source_chunk_id="chunk-brochure",
+        source_title="LR-T brochure",
+        source_filename="lr-t-brochure.pdf",
+        chunk_type="spec_record",
+        section_path="Models",
+        page_from=19,
+        page_to=19,
+        expected_terms=["m12", "lr-tb5000c", "tb5000cl"],
+        expected_snippet="M12 connector type models: LR-TB5000C/TB5000CL",
+        generation_method="reviewed_llm",
+        source_metadata={"product_family": "Laser Sensor"},
+    )
+    result = {
+        "chunk_id": "chunk-wrong-table",
+        "source_document_id": "doc-catalog",
+        "content": "Row headers: M12 connector; Cell value: LR-TB5000C",
+        "metadata": {"chunk_type": "table_record"},
+    }
+
+    assert score_search_results(case, [result])["passed"] is False
 
 
 def test_score_search_results_requires_multi_step_expected_evidence():

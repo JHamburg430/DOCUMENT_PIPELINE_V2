@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-from manuals_rag_common.db import execute, json_dumps
+from manuals_rag_common.db import execute, fetch_one, json_dumps
 
 
 INGESTION_STEPS: tuple[tuple[str, str], ...] = (
@@ -26,6 +26,7 @@ def ensure_ingestion_step_table() -> None:
         """
         create table if not exists ingestion_run_steps (
             run_id uuid not null references ingestion_runs(id) on delete cascade,
+            tenant_id text not null,
             step_key text not null,
             sequence integer not null,
             label text not null,
@@ -43,28 +44,51 @@ def ensure_ingestion_step_table() -> None:
 
 def initialize_ingestion_steps(run_id: str, *, upload_details: dict[str, Any] | None = None) -> None:
     ensure_ingestion_step_table()
+    has_step_tenant = fetch_one(
+        """
+        select 1 from information_schema.columns
+        where table_schema = current_schema() and table_name = 'ingestion_run_steps'
+          and column_name = 'tenant_id'
+        """
+    )
     for sequence, (step_key, label) in enumerate(INGESTION_STEPS, start=1):
         completed = step_key == "upload"
-        execute(
-            """
-            insert into ingestion_run_steps (
-                run_id, step_key, sequence, label, status, started_at, completed_at,
-                duration_ms, detail_json, error
-            ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, null)
-            on conflict (run_id, step_key) do nothing
-            """,
-            (
-                run_id,
-                step_key,
-                sequence,
-                label,
-                "completed" if completed else "queued",
-                datetime.now(timezone.utc) if completed else None,
-                datetime.now(timezone.utc) if completed else None,
-                0.0 if completed else None,
-                json_dumps(upload_details or {}) if completed else "{}",
-            ),
+        values = (
+            run_id,
+            step_key,
+            sequence,
+            label,
+            "completed" if completed else "queued",
+            datetime.now(timezone.utc) if completed else None,
+            datetime.now(timezone.utc) if completed else None,
+            0.0 if completed else None,
+            json_dumps(upload_details or {}) if completed else "{}",
         )
+        if has_step_tenant:
+            execute(
+                """
+                insert into ingestion_run_steps (
+                    run_id, tenant_id, step_key, sequence, label, status, started_at, completed_at,
+                    duration_ms, detail_json, error
+                )
+                select %s, tenant_id, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, null
+                from ingestion_runs
+                where id = %s
+                on conflict (run_id, step_key) do nothing
+                """,
+                (*values, run_id),
+            )
+        else:
+            execute(
+                """
+                insert into ingestion_run_steps (
+                    run_id, step_key, sequence, label, status, started_at, completed_at,
+                    duration_ms, detail_json, error
+                ) values (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, null)
+                on conflict (run_id, step_key) do nothing
+                """,
+                values,
+            )
 
 
 def start_ingestion_step(run_id: str, step_key: str, *, details: dict[str, Any] | None = None) -> None:
@@ -76,6 +100,18 @@ def start_ingestion_step(run_id: str, step_key: str, *, details: dict[str, Any] 
         where run_id = %s and step_key = %s
         """,
         (json_dumps(details or {}), run_id, step_key),
+    )
+
+
+def update_ingestion_step(run_id: str, step_key: str, *, details: dict[str, Any]) -> None:
+    """Update live detail without resetting the step timer or status."""
+    execute(
+        """
+        update ingestion_run_steps
+        set detail_json = %s::jsonb
+        where run_id = %s and step_key = %s and status = 'running'
+        """,
+        (json_dumps(details), run_id, step_key),
     )
 
 
