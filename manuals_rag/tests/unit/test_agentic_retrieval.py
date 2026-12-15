@@ -5,6 +5,7 @@ from manuals_rag_answering.agentic_retrieval import (
     RetrievalPlan,
     build_langgraph_agentic_retriever,
     build_llamaindex_agentic_retriever,
+    compare_agentic_backends,
     plan_retrieval,
     plan_llamaindex_retrieval,
     refine_dependent_query,
@@ -49,6 +50,50 @@ def test_visual_dependency_router_is_conservative_for_spatial_manual_questions()
     assert query_requires_visual_evidence("Which wire goes to pin 3 on the connector face?") is True
     assert query_requires_visual_evidence("Where on the screen is the calibration icon?") is True
     assert query_requires_visual_evidence("What is the rated input voltage?") is False
+
+
+def test_comparison_preserves_final_and_per_hop_evidence(monkeypatch):
+    from contextlib import contextmanager
+
+    result = _result("chunk-a", "doc-a", "The required answer-bearing evidence.").model_dump()
+    state = {
+        "sufficient": True,
+        "stop_reason": "sufficient",
+        "retrieval_results": [result],
+        "hop_results": {"claim_1": [result]},
+        "retrieval_trace": {"completed_hops": ["claim_1"]},
+    }
+
+    class FakeRetriever:
+        def invoke(self, _state):
+            return state
+
+    @contextmanager
+    def usage_events():
+        yield []
+
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.build_langgraph_agentic_retriever",
+        lambda **_kwargs: FakeRetriever(),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.build_llamaindex_agentic_retriever",
+        lambda **_kwargs: FakeRetriever(),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.capture_ollama_usage",
+        usage_events,
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.summarize_ollama_usage",
+        lambda _events: {},
+    )
+
+    comparison = compare_agentic_backends("query", ["manuals"], {})
+
+    for backend in ("langgraph", "llamaindex"):
+        assert comparison[backend]["results"] == [result]
+        assert comparison[backend]["hop_results"] == {"claim_1": [result]}
 
 
 def test_visual_dependency_abstention_emits_no_citations():

@@ -1,4 +1,5 @@
 import importlib.util
+from argparse import Namespace
 from pathlib import Path
 import pytest
 
@@ -30,3 +31,34 @@ def test_matrix_cli_records_success_failure_and_termination(tmp_path, monkeypatc
         module.main()
     assert exit_file.read_text().strip() == str(expected)
     assert output.exists() is (expected == 0)
+
+
+def test_launch_record_captures_reproducible_provenance(tmp_path, monkeypatch):
+    module = _runner()
+    dataset = tmp_path / 'bank.jsonl'
+    output = tmp_path / 'immutable-run.json'
+    args = Namespace(
+        dataset=dataset,
+        output=output,
+        run_id='immutable-run',
+        source_revision=None,
+        offset=3,
+        limit=7,
+        corpus_id=['manuals-a', 'manuals-b'],
+        no_llm=False,
+        max_hops=5,
+    )
+    monkeypatch.setattr(module, '_source_revision', lambda: 'abc123')
+
+    record = module._launch_record(args, dataset_sha256='sha256', started_at_utc='2026-09-19T20:00:00+00:00')
+
+    assert record['contract_version'] == 2
+    assert record['run_id'] == 'immutable-run'
+    assert record['source_revision'] == 'abc123'
+    assert record['dataset_sha256'] == 'sha256'
+    assert record['offset'] == 3
+    assert record['limit'] == 7
+    assert record['corpus_ids'] == ['manuals-a', 'manuals-b']
+    assert record['backends'] == ['baseline', 'langgraph', 'llamaindex']
+    assert record['inference']['ollama_url']
+    assert record['inference']['answer_model']

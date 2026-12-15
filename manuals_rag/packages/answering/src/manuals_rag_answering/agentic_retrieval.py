@@ -3335,6 +3335,11 @@ def compare_agentic_backends(
                 {item["source_document_id"] for item in state.get("retrieval_results", [])}
             ),
             "results": list(state.get("retrieval_results", [])),
+            # Benchmark callers need the per-hop evidence, not only the reduced
+            # final context, to distinguish retrieval loss from context assembly
+            # and scoring failures. Keep this on the comparison helper rather
+            # than the production retrieval trace to avoid inflating API traces.
+            "hop_results": dict(state.get("hop_results", {})),
             "trace": trace,
         }
     outputs["equivalent_result_chunks"] = (

@@ -5,7 +5,9 @@ import argparse
 import hashlib
 import json
 import signal
+import subprocess
 from collections import Counter, defaultdict
+from datetime import datetime, timezone
 from pathlib import Path
 from statistics import mean
 from time import perf_counter
@@ -13,6 +15,7 @@ from typing import Any
 
 from manuals_rag_answering.agentic_retrieval import compare_agentic_backends, insufficient_agent_answer
 from manuals_rag_answering.generator import generate_answer
+from manuals_rag_common.config import settings
 from manuals_rag_common.ollama import capture_ollama_usage, summarize_ollama_usage
 from manuals_rag_evals.agent_eval_schema import build_expected_evidence_graph
 from manuals_rag_evals.agent_eval import score_agent_run
@@ -32,6 +35,49 @@ def _read_cases(path: Path, *, limit: int, offset: int) -> list[dict[str, Any]]:
             if isinstance(case, dict):
                 cases.append(case)
     return cases[max(0, offset) : max(0, offset) + max(1, limit)]
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _source_revision() -> str:
+    completed = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).resolve().parents[2],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return completed.stdout.strip()
+
+
+def _launch_record(args: argparse.Namespace, *, dataset_sha256: str, started_at_utc: str) -> dict[str, Any]:
+    run_id = str(args.run_id or (args.output.stem if args.output else started_at_utc))
+    return {
+        "contract_version": 2,
+        "run_id": run_id,
+        "started_at_utc": started_at_utc,
+        "source_revision": str(args.source_revision or _source_revision()),
+        "dataset": str(args.dataset),
+        "dataset_sha256": dataset_sha256,
+        "offset": args.offset,
+        "limit": args.limit,
+        "corpus_ids": list(args.corpus_id),
+        "backends": ["baseline", "langgraph", "llamaindex"],
+        "planner": "heuristic" if args.no_llm else "ollama",
+        "max_hops": args.max_hops,
+        "inference": {
+            "ollama_url": settings.ollama_url,
+            "planner_model": settings.ollama_fast_model,
+            "verifier_model": settings.ollama_retrieval_verifier_model,
+            "answer_model": settings.ollama_answer_model,
+            "embedding_url": settings.ollama_embed_url,
+            "embedding_model": settings.ollama_embed_model,
+            "rerank_model": settings.haystack_rerank_model,
+            "rerank_device": settings.haystack_rerank_device,
+        },
+    }
 
 
 def _summary(items: list[dict[str, Any]], backend: str) -> dict[str, Any]:
@@ -95,6 +141,10 @@ def _category_summary(items: list[dict[str, Any]], backend: str) -> dict[str, An
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
+    started_at_utc = _utc_now()
+    dataset_bytes = args.dataset.read_bytes()
+    dataset_sha256 = hashlib.sha256(dataset_bytes).hexdigest()
+    launch = _launch_record(args, dataset_sha256=dataset_sha256, started_at_utc=started_at_utc)
     raw_cases = _read_cases(args.dataset, limit=args.limit, offset=args.offset)
     items: list[dict[str, Any]] = []
     for raw_case in raw_cases:
@@ -193,9 +243,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 answer=answer,
                 elapsed_ms=output["elapsed_ms"],
             )
-            item[backend] = {
-                key: value for key, value in output.items() if key != "results"
-            } | {
+            item[backend] = dict(output) | {
                 "evaluation": evaluation,
                 "answer": answer,
                 "agent_evaluation": agent_evaluation,
@@ -205,7 +253,8 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             partial = args.output.with_suffix(".partial.json")
             partial.parent.mkdir(parents=True, exist_ok=True)
             temporary = partial.with_suffix(".tmp")
-            temporary.write_text(json.dumps({"complete": False, "completed_cases": len(items),
+            temporary.write_text(json.dumps({"complete": False, "launch": launch,
+                                            "completed_cases": len(items),
                                             "expected_cases": len(raw_cases), "items": items}, indent=2))
             temporary.replace(partial)
         if getattr(args, "progress_jsonl", False):
@@ -222,10 +271,12 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 flush=True,
             )
 
-    dataset_bytes = args.dataset.read_bytes()
     return {
+        "complete": True,
+        "launch": launch,
+        "completed_at_utc": _utc_now(),
         "dataset": str(args.dataset),
-        "dataset_sha256": hashlib.sha256(dataset_bytes).hexdigest(),
+        "dataset_sha256": dataset_sha256,
         "case_count": len(raw_cases),
         "category_counts": dict(Counter(item["agent_case_category"] for item in items)),
         "offset": args.offset,
@@ -249,6 +300,8 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--max-hops", type=int, default=4)
+    parser.add_argument("--run-id", help="Immutable identifier recorded in every artifact.")
+    parser.add_argument("--source-revision", help="Override the auto-detected Git revision.")
     parser.add_argument("--no-llm", action="store_true", help="Use the deterministic fallback planner/refiner.")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--progress-jsonl", action="store_true")
