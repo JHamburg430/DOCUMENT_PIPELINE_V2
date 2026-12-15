@@ -775,6 +775,23 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
                     )
                     runs = [dict(row) for row in cur.fetchall()]
             latest = runs[0] if runs else None
+            # A reconciliation pass can update an old orphaned queue row after
+            # the document has already been indexed by a later run.  Do not let
+            # that stale failure mask the current usable ingestion state in the
+            # overview; retain the orphaned row in history for inspection.
+            if latest and str(latest.get("failure_class") or "").upper() == "ORPHANED_QUEUED":
+                indexed_success = next(
+                    (
+                        row
+                        for row in runs[1:]
+                        if row.get("document_id") == latest.get("document_id")
+                        and str(row.get("status") or "").lower() == "completed"
+                        and str(row.get("ingest_status") or "").lower() == "indexed"
+                    ),
+                    None,
+                )
+                if indexed_success:
+                    latest = indexed_success
             # An old queued row can remain after a worker or compose project
             # was replaced.  It must not mask a newer terminal result.
             active = (
@@ -955,11 +972,14 @@ class ManualsRagUiHandler(SimpleHTTPRequestHandler):
             job_id = _active_question_matrix_job_id()
             if job_id:
                 active_job = _question_matrix_job_snapshot(job_id)
-            job = active_job or {}
+            # Keep the idle contract JSON-null, not an empty object. The
+            # overview treats an object as an active job and would otherwise
+            # render an idle matrix as "running".
+            job = active_job
             self._send_json_response(200, {
-                "active_job": job,
+                "active_job": active_job,
                 "current_run": {"id": job.get("id"), "status": job.get("status"), "updated_at": job.get("updated_at")} if job else None,
-                "loaded_questions": job.get("total_questions") or job.get("total") or None,
+                "loaded_questions": (job.get("total_questions") or job.get("total") or None) if job else None,
             })
         except Exception as error:
             self._send_json_error(500, f"Question matrix summary lookup failed: {error.__class__.__name__}")

@@ -54,6 +54,8 @@ from manuals_rag_common.ollama import (
     chat_json,
     ensure_model_loaded,
     extract_chat_content,
+    prompt_catalog,
+    record_prompt_call,
     recent_ollama_calls,
     summarize_ollama_usage,
 )
@@ -502,7 +504,7 @@ def _upsert_corpus(
     *,
     update_on_conflict: bool = True,
 ) -> None:
-    conflict_action = "do update set name = excluded.name, permissions_json = excluded.permissions_json" if update_on_conflict else "do nothing"
+    conflict_action = "do update set name = excluded.name, permissions_json = excluded.permissions_json, updated_at = now()" if update_on_conflict else "do nothing"
     execute(
         f"""
         insert into corpora (id, tenant_id, name, permissions_json)
@@ -511,6 +513,33 @@ def _upsert_corpus(
         """,
         (corpus_id, tenant_id, name, json_dumps(permissions or {})),
     )
+
+
+def _ensure_corpus_metadata() -> None:
+    """Add corpus timestamps to databases created before corpus metadata existed."""
+    execute("alter table corpora add column if not exists created_at timestamptz")
+    execute("alter table corpora add column if not exists updated_at timestamptz")
+    execute(
+        """
+        update corpora as c
+        set created_at = coalesce(
+                c.created_at,
+                (select min(sd.created_at) from source_documents as sd where sd.tenant_id = c.tenant_id and sd.corpus_id = c.id),
+                now()
+            ),
+            updated_at = coalesce(
+                c.updated_at,
+                (select max(sd.updated_at) from source_documents as sd where sd.tenant_id = c.tenant_id and sd.corpus_id = c.id),
+                c.created_at,
+                now()
+            )
+        where c.created_at is null or c.updated_at is null
+        """
+    )
+    execute("alter table corpora alter column created_at set default now()")
+    execute("alter table corpora alter column updated_at set default now()")
+    execute("alter table corpora alter column created_at set not null")
+    execute("alter table corpora alter column updated_at set not null")
 
 
 def _parse_s3_uri(uri: str) -> tuple[str, str]:
@@ -1249,6 +1278,7 @@ async def lifespan(_: FastAPI):
     configure_logging()
     _validate_production_configuration()
     ObjectStore().ensure_buckets()
+    _ensure_corpus_metadata()
     _ensure_run_tables()
     yield
 
@@ -1564,6 +1594,30 @@ def create_corpus(
     corpus_id = payload.get("id") or str(uuid4())
     _upsert_corpus(corpus_id, principal.tenant_id, payload["name"], payload.get("permissions", {}))
     return {"id": corpus_id}
+
+
+@app.get("/corpora")
+def list_corpora(
+    principal: Principal = Depends(require_role("admin", "operator", "end_user", "auditor")),
+) -> list[dict[str, Any]]:
+    """List tenant-visible corpora for UI selection, newest activity first."""
+    return fetch_all(
+        """
+        select
+            c.id,
+            c.name,
+            c.created_at,
+            greatest(c.updated_at, coalesce(max(sd.updated_at), c.updated_at)) as last_updated_at,
+            count(sd.id)::int as document_count
+        from corpora as c
+        left join source_documents as sd
+            on sd.tenant_id = c.tenant_id and sd.corpus_id = c.id
+        where c.tenant_id = %s
+        group by c.id, c.name, c.created_at, c.updated_at
+        order by last_updated_at desc, c.created_at desc, lower(c.name), c.id
+        """,
+        (principal.tenant_id,),
+    )
 
 
 @app.post("/corpora/{corpus_id}/permissions")
@@ -2722,6 +2776,29 @@ def debug_ollama_calls(
     return recent_ollama_calls(limit=max(1, min(limit, 200)))
 
 
+@app.get("/debug/prompts")
+def debug_prompts(
+    limit: int = 200,
+    include_unobserved: bool = True,
+    include_values: bool = False,
+    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+) -> dict[str, Any]:
+    """Return the deduplicated, variable-shaped prompt catalog for the UI."""
+    prompts = prompt_catalog(
+        limit=max(1, min(limit, 200)),
+        include_unobserved=include_unobserved,
+        include_values=include_values,
+    )
+    observed = sum(1 for prompt in prompts if int(prompt.get("observed_count") or 0) > 0)
+    return {
+        "prompts": prompts,
+        "observed_count": observed,
+        "total_count": len(prompts),
+        "values_included": include_values,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
 @app.post("/debug/model-prompt")
 def debug_model_prompt(
     payload: dict[str, Any],
@@ -2750,6 +2827,13 @@ def debug_model_prompt(
             think=think,
             timeout=180.0,
         )
+        record_prompt_call(
+            model=model,
+            purpose="model_prompt_test",
+            messages=messages,
+            json_mode=json_mode,
+            transport="inference-gateway.debug",
+        )
         request_payload = {
             "model": model,
             "messages": messages,
@@ -2769,6 +2853,13 @@ def debug_model_prompt(
             response = client.post("/api/chat", json=request_payload)
             response.raise_for_status()
             body = response.json()
+        record_prompt_call(
+            model=model,
+            purpose="model_prompt_test",
+            messages=messages,
+            json_mode=json_mode,
+            transport="ollama.debug",
+        )
     duration_ms = round((perf_counter() - started) * 1000, 2)
     raw_content = str((body.get("message") or {}).get("content") or "")
     cleaned_content = extract_chat_content(body)

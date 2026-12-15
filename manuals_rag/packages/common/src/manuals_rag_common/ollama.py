@@ -8,6 +8,7 @@ from collections import deque
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, UTC
+from pathlib import Path
 from threading import Lock
 from typing import Any
 
@@ -15,6 +16,8 @@ import httpx
 
 from manuals_rag_common.config import settings
 from manuals_rag_common import inference_gateway
+from manuals_rag_common.logging import request_id_var
+from manuals_rag_common.prompt_registry import build_prompt_record
 
 logger = logging.getLogger(__name__)
 DEFAULT_KEEP_ALIVE = "10m"
@@ -37,6 +40,7 @@ def _record_call(event: dict[str, Any]) -> None:
     event_file = os.getenv("OLLAMA_EVENT_FILE")
     if event_file:
         try:
+            Path(event_file).parent.mkdir(parents=True, exist_ok=True)
             with open(event_file, "a", encoding="utf-8") as stream:
                 stream.write(json.dumps(payload, default=str) + "\n")
         except OSError:
@@ -89,6 +93,75 @@ def recent_ollama_calls(*, limit: int = 50) -> list[dict[str, Any]]:
     bounded = max(1, min(limit, RECENT_CALL_LIMIT))
     with _recent_ollama_calls_lock:
         return list(_recent_ollama_calls)[-bounded:]
+
+
+def prompt_catalog(
+    *,
+    limit: int = RECENT_CALL_LIMIT,
+    include_unobserved: bool = True,
+    include_values: bool = False,
+) -> list[dict[str, Any]]:
+    """Return deduplicated prompt definitions observed by the inference boundary."""
+    from manuals_rag_common.prompt_registry import prompt_catalog as build_catalog
+
+    with _recent_ollama_calls_lock:
+        events = list(_recent_ollama_calls)[-max(1, min(limit, RECENT_CALL_LIMIT)):]
+    # Evaluation workers can run in a separate process from the API. When the
+    # deployment enables OLLAMA_EVENT_FILE, include their prompt events too.
+    event_file = os.getenv("OLLAMA_EVENT_FILE")
+    if event_file:
+        try:
+            with open(event_file, "rb") as stream:
+                stream.seek(0, os.SEEK_END)
+                offset = max(0, stream.tell() - 2_000_000)
+                stream.seek(offset)
+                if offset:
+                    stream.readline()
+                for line in stream:
+                    try:
+                        event = json.loads(line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if event.get("kind") in {"chat_request", "generate_request"}:
+                        events.append(event)
+        except OSError:
+            logger.debug("Unable to read Ollama prompt event file", exc_info=True)
+    return build_catalog(
+        events,
+        include_unobserved=include_unobserved,
+        include_values=include_values,
+    )
+
+
+def record_prompt_call(
+    *,
+    model: str,
+    purpose: str | None,
+    messages: list[dict[str, Any]] | None = None,
+    prompt: str | None = None,
+    json_mode: bool = False,
+    transport: str | None = None,
+    request_id: str | None = None,
+) -> dict[str, Any]:
+    """Record a canonical prompt and bounded runtime inputs for explicit analysis views."""
+    prompt_messages = messages or ([{"role": "user", "content": prompt or ""}] if prompt is not None else [])
+    record = build_prompt_record(
+        purpose=purpose,
+        model=model,
+        messages=prompt_messages,
+        json_mode=json_mode,
+        transport=transport,
+        observed_at=datetime.now(UTC).isoformat(),
+        request_id=request_id or request_id_var.get(),
+        prompt=prompt,
+    )
+    _record_call({
+        "kind": "generate_request" if prompt is not None and not messages else "chat_request",
+        "model": model,
+        "purpose": purpose,
+        "prompt_record": record,
+    })
+    return record
 
 
 def model_family(model: str) -> str:
@@ -331,6 +404,15 @@ def _post_chat(
             "num_predict": num_predict,
             "temperature": temperature,
             "seed": seed,
+            "prompt_record": build_prompt_record(
+                purpose=purpose,
+                model=model,
+                messages=request_payload["messages"],
+                json_mode=json_schema is not None,
+                transport="ollama",
+                observed_at=datetime.now(UTC).isoformat(),
+                request_id=request_id_var.get(),
+            ),
         }
     )
     response = client.post("/api/chat", json=request_payload)
@@ -390,6 +472,15 @@ def _post_chat_stream(
             "stream": True,
             "loaded_models_before": loaded_before,
             "num_predict": num_predict,
+            "prompt_record": build_prompt_record(
+                purpose=purpose,
+                model=model,
+                messages=request_payload["messages"],
+                json_mode=json_schema is not None,
+                transport="ollama-stream",
+                observed_at=datetime.now(UTC).isoformat(),
+                request_id=request_id_var.get(),
+            ),
         }
     )
     chunks: list[str] = []
@@ -407,10 +498,12 @@ def _post_chat_stream(
                     on_token(token)
             if event.get("done"):
                 final_body = event
+    final_message = final_body.get("message")
+    normalized_message = dict(final_message) if isinstance(final_message, dict) else {}
     body = {
         **final_body,
         "message": {
-            **dict(final_body.get("message") or {}),
+            **normalized_message,
             "content": "".join(chunks),
         },
     }
@@ -453,6 +546,14 @@ def chat_json(
     if inference_gateway.enabled():
         try:
             body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=think, timeout=timeout, keep_alive=keep_alive, temperature=temperature, seed=seed, num_predict=num_predict, num_ctx=num_ctx, num_batch=num_batch)
+            record_prompt_call(
+                model=model,
+                purpose=purpose,
+                messages=messages,
+                json_mode=json_schema is not None,
+                transport="inference-gateway",
+                request_id=request_id_var.get(),
+            )
             _record_call({"kind": "chat_response", "model": model, "purpose": purpose, "status": "ok", "routing": body.get("_inference_routing"), "via": "inference_gateway"})
             content = extract_chat_content(body)
             if not content.strip():
@@ -545,6 +646,14 @@ def chat_json_stream(
     if inference_gateway.enabled():
         try:
             body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
+            record_prompt_call(
+                model=model,
+                purpose=purpose,
+                messages=messages,
+                json_mode=json_schema is not None,
+                transport="inference-gateway",
+                request_id=request_id_var.get(),
+            )
             content = extract_chat_content(body)
             if on_token is not None and content:
                 on_token(content)
@@ -590,6 +699,13 @@ def chat_text(
     if inference_gateway.enabled():
         try:
             body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, think=think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
+            record_prompt_call(
+                model=model,
+                purpose=purpose,
+                messages=messages,
+                transport="inference-gateway",
+                request_id=request_id_var.get(),
+            )
             content = extract_chat_content(body)
             if not content.strip():
                 raise ValueError("inference gateway returned empty text output")

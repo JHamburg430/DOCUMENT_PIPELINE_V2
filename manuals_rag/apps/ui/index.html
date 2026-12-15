@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Manuals RAG Console</title>
-    <link rel="stylesheet" href="/styles.css?v=20260929-agent-repair-handoff" />
+    <link rel="stylesheet" href="/styles.css?v=20261106-prompt-values-wrap-2" />
   </head>
   <body>
     <main class="app-shell">
@@ -19,6 +19,7 @@
           <button class="tab" data-tab="agent-chat">Agent</button>
           <button class="tab" data-tab="search">Search</button>
           <button class="tab" data-tab="ingestion">Ingestion</button>
+          <button class="tab" data-tab="prompt-analysis">Prompt Analysis</button>
           <button class="tab" data-tab="history">Run History</button>
         </nav>
       </header>
@@ -54,6 +55,34 @@
         <div id="production-readiness-timeline" class="readiness-timeline" aria-live="polite">
           <div class="readiness-loading">Synchronizing readiness gates…</div>
         </div>
+      </section>
+
+      <section id="prompt-analysis" class="tab-panel">
+        <header class="panel evaluation-workspace-header prompt-analysis-header">
+          <div>
+            <span class="readiness-eyebrow">Inference observability</span>
+            <h2>Prompt Analysis</h2>
+            <p class="muted">Canonical prompt templates used by the application. Retrieved evidence and document text stay out of the catalog; enable latest-run values when you want bounded variable examples.</p>
+          </div>
+          <div class="prompt-analysis-actions">
+            <label class="inline-check prompt-values-toggle"><input id="prompt-analysis-values" type="checkbox" /><span>Populate latest-run values</span></label>
+            <span id="prompt-analysis-status" class="status-pill">Loading catalog…</span>
+            <button id="prompt-analysis-refresh" type="button">Refresh</button>
+          </div>
+        </header>
+        <section class="prompt-analysis-summary" aria-label="Prompt catalog summary">
+          <div><strong id="prompt-analysis-total">—</strong><span>prompt definitions</span></div>
+          <div><strong id="prompt-analysis-observed">—</strong><span>observed in this process</span></div>
+          <div><strong id="prompt-analysis-chains">—</strong><span>prompt chains</span></div>
+        </section>
+        <section class="panel prompt-flow-panel prompt-flow-primary">
+          <div class="section-heading"><div><h2>Prompt flow</h2><span class="muted">Primary view · parent-child relationships across routing, retrieval, evidence, and answer stages</span></div><span class="muted">Expand any node for its template and variables</span></div>
+          <div id="prompt-analysis-flow" class="prompt-flow" aria-live="polite"><div class="empty-state">Loading prompt flow…</div></div>
+        </section>
+        <section class="panel">
+          <div class="section-heading"><div><h2>All unique prompts</h2><span class="muted">One card per canonical prompt definition; repeated calls are counted, not repeated</span></div><label class="prompt-search-label">Find<input id="prompt-analysis-filter" placeholder="Search purpose, stage, or variable…" /></label></div>
+          <div id="prompt-analysis-list" class="prompt-analysis-list" aria-live="polite"><div class="empty-state">Loading prompt catalog…</div></div>
+        </section>
       </section>
 
       <section id="verification-ledger" class="tab-panel">
@@ -260,8 +289,10 @@
             <summary>Agent settings</summary>
             <div class="agent-chat-settings-grid">
               <label>
-                Corpus IDs
-                <input id="agent-chat-corpus" value="manuals_vendor_keyence" />
+                Corpus
+                <select id="agent-chat-corpus" class="corpus-selector" data-corpus-selector aria-label="Agent chat corpus">
+                  <option value="manuals_vendor_keyence">Loading corpora…</option>
+                </select>
               </label>
               <label>
                 Backend
@@ -326,8 +357,10 @@
               <textarea id="agent-query" rows="4">Which cable model connects the LJ-X8000 RS-232C port, then what is that cable's connector orientation?</textarea>
             </label>
             <label>
-              Corpus IDs
-              <input id="agent-corpus" value="manuals_vendor_keyence" />
+              Corpus
+              <select id="agent-corpus" class="corpus-selector" data-corpus-selector aria-label="Live agent corpus">
+                <option value="manuals_vendor_keyence">Loading corpora…</option>
+              </select>
             </label>
             <label>
               Backend
@@ -351,7 +384,7 @@
           </section>
         </details>
         <details id="agent-matrix-workspace" class="panel agent-matrix-panel evaluation-section evaluation-disclosure" open>
-          <summary><span>Agent Retrieval Batch Benchmark</span><span id="agent-matrix-status" class="status-pill">Loading</span></summary>
+          <summary><span>Agent Evaluation Matrix</span><span id="agent-matrix-status" class="status-pill">Loading</span></summary>
           <p class="muted">Frozen question-bank comparison of LangGraph and LlamaIndex retrieval, evidence coverage, grounded answers, and cost.</p>
           <div id="agent-matrix-summary" class="matrix-summary empty-state">No agent evaluation loaded.</div>
           <div id="agent-matrix-table" class="matrix-table-shell"></div>
@@ -362,7 +395,11 @@
               <label>Dataset <input id="agent-matrix-dataset" value="tests/fixtures/agentic_retrieval_eval_matrix_v1.jsonl" /></label>
               <label>Questions <input id="agent-matrix-limit" type="number" min="1" max="1000" value="48" /></label>
               <label>Max hops <input id="agent-matrix-hops" type="number" min="1" max="8" value="6" /></label>
-              <label>Corpus <input id="agent-matrix-corpus" value="manuals_vendor_keyence" /></label>
+              <label>Corpus
+                <select id="agent-matrix-corpus" class="corpus-selector" data-corpus-selector aria-label="Agent benchmark corpus">
+                  <option value="manuals_vendor_keyence">Loading corpora…</option>
+                </select>
+              </label>
               <label class="inline-check"><input id="agent-matrix-no-llm" type="checkbox" /><span>Deterministic planners</span></label>
               <button id="run-agent-matrix" type="button">Run Batch Benchmark</button>
               <button id="refresh-agent-matrix" type="button">Refresh</button>
@@ -394,8 +431,10 @@
               <textarea id="query" rows="5">What product is described in this datasheet?</textarea>
             </label>
             <label>
-              Corpus IDs
-              <input id="query-corpus" value="manuals_vendor_keyence" />
+              Corpus
+              <select id="query-corpus" class="corpus-selector" data-corpus-selector aria-label="Search corpus">
+                <option value="manuals_vendor_keyence">Loading corpora…</option>
+              </select>
             </label>
             <button id="run-query" type="button">Run Query</button>
           </div>
@@ -430,8 +469,10 @@
             <h3 id="ingestion-upload-heading">Add documents</h3>
             <div class="ingestion-upload-controls">
               <label>
-                Corpus ID
-                <input id="ingestion-corpus" value="manuals_vendor_keyence" />
+                Corpus
+                <select id="ingestion-corpus" class="corpus-selector" data-corpus-selector aria-label="Ingestion corpus">
+                  <option value="manuals_vendor_keyence">Loading corpora…</option>
+                </select>
               </label>
               <label class="ingestion-file-field">
                 PDF documents
@@ -484,6 +525,6 @@
         </section>
       </section>
     </main>
-    <script src="/app.js?v=20261015-live-output-1"></script>
+    <script src="/app.js?v=20261106-prompt-values-wrap-2"></script>
   </body>
 </html>

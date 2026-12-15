@@ -11,7 +11,7 @@ import httpx
 
 from manuals_rag_common.config import settings
 from manuals_rag_common import inference_gateway
-from manuals_rag_common.ollama import chat_json
+from manuals_rag_common.ollama import chat_json, record_prompt_call
 
 
 STOPWORDS = {
@@ -76,6 +76,12 @@ def _post_ollama_generate_with_optional_trace(
             timeout=float(timeout_seconds or settings.ollama_eval_question_timeout_seconds),
             keep_alive=request_payload.get("keep_alive", "10m"),
         )
+        record_prompt_call(
+            model=str(request_payload.get("model") or ""),
+            purpose=trace_event,
+            prompt=str(request_payload.get("prompt") or ""),
+            transport="inference-gateway.generate",
+        )
         text = str(body.get("response") or body.get("thinking") or "")
         if text:
             _trace_question_generation_event(
@@ -91,6 +97,12 @@ def _post_ollama_generate_with_optional_trace(
         response = client.post("/api/generate", json=request_payload)
         response.raise_for_status()
         payload: dict[str, Any] = response.json()
+        record_prompt_call(
+            model=str(request_payload.get("model") or ""),
+            purpose=trace_event,
+            prompt=str(request_payload.get("prompt") or ""),
+            transport="ollama.generate",
+        )
         return str(payload.get("response") or payload.get("thinking") or "")
 
     streaming_payload = {**request_payload, "stream": True}
@@ -120,6 +132,12 @@ def _post_ollama_generate_with_optional_trace(
             if event.get("done"):
                 break
     text = "".join(parts)
+    record_prompt_call(
+        model=str(request_payload.get("model") or ""),
+        purpose=trace_event,
+        prompt=str(request_payload.get("prompt") or ""),
+        transport="ollama.generate.stream",
+    )
     if text:
         _trace_question_generation_event(
             trace_event,

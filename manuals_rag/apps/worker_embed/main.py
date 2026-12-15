@@ -151,7 +151,17 @@ def process_job(job: dict[str, str]) -> None:
 
         current_step = "complete"
         start_ingestion_step(job["run_id"], current_step)
-        execute("update ingestion_runs set status = 'completed', updated_at = now() where id = %s", (job["run_id"],))
+        # Completion is authoritative.  Clear any stale failure classification
+        # left by an earlier worker attempt so a successful indexed run cannot
+        # remain displayed as an embed failure.
+        execute(
+            """
+            update ingestion_runs
+            set status = 'completed', failure_class = null, failure_reason = null, updated_at = now()
+            where id = %s
+            """,
+            (job["run_id"],),
+        )
         execute("update source_documents set ingest_status = 'indexed', updated_at = now() where id = %s", (job["document_id"],))
         complete_ingestion_step(
             job["run_id"],

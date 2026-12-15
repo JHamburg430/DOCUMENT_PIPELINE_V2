@@ -29,9 +29,9 @@ services:
       # RAG submits through the connected local PROVIS node. The node holds
       # the enrolled gateway identity; this service does not receive gateway
       # or application credentials.
-      INFERENCE_NODE_BROKER_URL: ${INFERENCE_NODE_BROKER_URL:-http://host.docker.internal:8767}
+      INFERENCE_NODE_BROKER_URL: http://provis-node.docker.internal:8767
       INFERENCE_GATEWAY_URL: ${INFERENCE_GATEWAY_URL:-}
-      INFERENCE_GATEWAY_FALLBACK_ENABLED: ${INFERENCE_GATEWAY_FALLBACK_ENABLED:-true}
+      INFERENCE_GATEWAY_FALLBACK_ENABLED: "false"
       INFERENCE_GATEWAY_TOKEN: ${INFERENCE_GATEWAY_TOKEN:-}
       INFERENCE_APPLICATION: ${INFERENCE_APPLICATION:-manuals_rag}
       INFERENCE_APPLICATION_TOKEN: ${INFERENCE_APPLICATION_TOKEN:-}
@@ -75,6 +75,7 @@ services:
     gpus: all
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
     depends_on:
       postgres:
         condition: service_healthy
@@ -108,9 +109,9 @@ services:
       OLLAMA_EMBED_MODEL: qwen3-embedding:0.6b
       OLLAMA_METADATA_MODEL: qwen3.5:9b
       OLLAMA_EVENT_FILE: /workspace/manuals_rag/test_reports/ollama_events.jsonl
-      INFERENCE_NODE_BROKER_URL: ${INFERENCE_NODE_BROKER_URL:-http://host.docker.internal:8767}
+      INFERENCE_NODE_BROKER_URL: http://provis-node.docker.internal:8767
       INFERENCE_GATEWAY_URL: ${INFERENCE_GATEWAY_URL:-}
-      INFERENCE_GATEWAY_FALLBACK_ENABLED: ${INFERENCE_GATEWAY_FALLBACK_ENABLED:-true}
+      INFERENCE_GATEWAY_FALLBACK_ENABLED: "false"
       INFERENCE_GATEWAY_TOKEN: ${INFERENCE_GATEWAY_TOKEN:-}
       INFERENCE_APPLICATION: ${INFERENCE_APPLICATION:-manuals_rag}
       INFERENCE_APPLICATION_TOKEN: ${INFERENCE_APPLICATION_TOKEN:-}
@@ -149,6 +150,7 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   worker-embed:
     build:
@@ -170,6 +172,7 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   worker-reindex:
     build:
@@ -187,6 +190,7 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   ui:
     build:

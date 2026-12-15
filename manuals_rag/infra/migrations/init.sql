@@ -4,7 +4,9 @@ create table if not exists corpora (
     id text primary key,
     tenant_id text not null,
     name text not null,
-    permissions_json jsonb not null default '{}'::jsonb
+    permissions_json jsonb not null default '{}'::jsonb,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
 );
 
 create table if not exists source_documents (

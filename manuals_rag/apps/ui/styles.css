@@ -376,6 +376,11 @@ summary {
   display: block;
 }
 
+#prompt-analysis.tab-panel.active {
+  display: block;
+  width: 100%;
+}
+
 #evaluation.tab-panel.active,
 #ingestion.tab-panel.active {
   width: 100%;
@@ -2457,3 +2462,70 @@ dd {
 .improvement-summary span, .improvement-clusters span, .improvement-next span { display: block; color: #5c6b73; font-size: .8rem; }
 .improvement-summary strong, .improvement-clusters strong { display: block; margin-top: .2rem; overflow-wrap: anywhere; }
 .improvement-next p { margin: .3rem 0 0; line-height: 1.35; }
+
+.prompt-analysis-header { align-items: center; }
+.prompt-analysis-actions { display: flex; align-items: center; gap: .65rem; flex-wrap: wrap; }
+.prompt-values-toggle { margin: 0; color: var(--accent-dark); white-space: nowrap; }
+.prompt-analysis-actions button { min-height: 36px; }
+.prompt-analysis-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0 0 16px; }
+.prompt-analysis-summary > div { display: grid; gap: 3px; padding: 14px 16px; border: 1px solid var(--line); background: var(--panel); }
+.prompt-analysis-summary strong { font-size: 1.45rem; color: var(--accent-dark); }
+.prompt-analysis-summary span { color: var(--muted); font-size: .78rem; }
+.prompt-flow-panel { overflow: hidden; }
+.prompt-flow-primary { min-height: 68vh; }
+.prompt-flow { min-height: 56vh; overflow-x: auto; padding: 12px 4px 18px; }
+.prompt-flow-tree, .prompt-flow-tree ul { list-style: none; margin: 0; padding: 0; }
+.prompt-flow-tree { display: flex; gap: 32px; min-width: max-content; }
+.prompt-flow-tree > li { width: min(680px, calc(100vw - 72px)); min-width: min(680px, calc(100vw - 72px)); max-width: min(680px, calc(100vw - 72px)); }
+.prompt-flow-node { position: relative; min-width: 0; max-width: 100%; margin: 10px 0; }
+.prompt-flow-node ul { box-sizing: border-box; max-width: 100%; margin-left: 30px; padding-left: 24px; border-left: 2px solid #b9cbd1; }
+.prompt-flow-node ul::before { content: ""; position: absolute; left: -2px; top: 34px; width: 24px; border-top: 2px solid #b9cbd1; }
+.prompt-flow-node-details { display: block; min-width: 0; max-width: 100%; }
+.prompt-flow-node-details > summary { list-style: none; }
+.prompt-flow-node-details > summary::-webkit-details-marker { display: none; }
+.prompt-flow-node-card { box-sizing: border-box; display: grid; grid-template-columns: 14px minmax(0, 1fr) auto; align-items: center; gap: 12px; width: 100%; min-width: 0; max-width: 100%; min-height: 76px; padding: 16px 18px; border: 1px solid #cbdde2; border-radius: 9px; background: #f7fbfc; color: var(--ink); box-shadow: 0 2px 5px rgba(31, 57, 65, .08); }
+.prompt-flow-node-details[open] > .prompt-flow-node-card { border-color: var(--accent); background: #eef8fa; }
+.prompt-flow-node-body { box-sizing: border-box; display: grid; gap: 14px; width: 100%; min-width: 0; max-width: 100%; margin: 10px 0 16px; padding: 16px; border: 1px solid #d7e3e7; border-radius: 9px; background: #fff; box-shadow: 0 3px 10px rgba(31, 57, 65, .06); }
+.prompt-flow-node-body .prompt-template { min-height: 110px; max-height: 260px; font-size: .84rem; }
+.prompt-flow-marker { width: 12px; height: 12px; border: 3px solid var(--muted); border-radius: 50%; }
+.prompt-flow-marker.observed { border-color: var(--pass); background: var(--pass); }
+.prompt-flow-node-card strong, .prompt-flow-node-card code { display: block; overflow-wrap: anywhere; }
+.prompt-flow-node-card strong { font-size: 1rem; }
+.prompt-flow-node-card code { margin-top: 5px; color: var(--muted); font-size: .76rem; }
+.prompt-flow-count { color: var(--muted); font-size: .82rem; font-weight: 700; }
+.prompt-search-label { width: min(320px, 100%); margin: 0; }
+.prompt-analysis-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 12px; }
+.prompt-card { display: grid; gap: 10px; min-width: 0; padding: 14px; border: 1px solid var(--line); border-top: 3px solid var(--accent); background: #fff; }
+.prompt-card-header { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+.prompt-category { color: var(--accent-dark); font-size: .66rem; font-weight: 800; letter-spacing: .07em; text-transform: uppercase; }
+.prompt-card h3 { margin: 3px 0; font-size: 1rem; }
+.prompt-card-header code { color: var(--muted); font-size: .68rem; overflow-wrap: anywhere; }
+.prompt-observed { flex: none; padding: 4px 6px; border-radius: 999px; background: #eef2f4; color: var(--muted); font-size: .68rem; white-space: nowrap; }
+.prompt-observed.observed { background: #e8f4ea; color: var(--pass); }
+.prompt-template { min-height: 102px; max-height: 220px; padding: 10px; background: #f7f9fb; color: #263642; font-size: .73rem; line-height: 1.45; }
+.prompt-card-meta { display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: .68rem; }
+.prompt-card-meta span { padding: 3px 6px; border: 1px solid #e1e6ea; border-radius: 4px; }
+.prompt-card-details { margin-top: 0; }
+.prompt-details-body { padding-top: 9px; }
+.prompt-variables { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.prompt-variables li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 6px 8px; align-items: baseline; min-width: 0; }
+.prompt-variable-name { color: #8a3d00; font-size: .72rem; overflow-wrap: anywhere; }
+.prompt-variable-label { min-width: 0; color: var(--muted); font-size: .75rem; overflow-wrap: anywhere; }
+.prompt-variable-options { grid-column: 1 / -1; margin: 0 0 0 2px; }
+.prompt-variable-options summary { font-size: .7rem; font-weight: 600; }
+.prompt-variable-options > div { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.prompt-variable-options code { display: inline-block; padding: 3px 7px; border: 1px solid #dbe4e7; border-radius: 4px; background: #f1f4f5; font-size: .67rem; }
+.prompt-runtime-badge { background: #e8f4ea; border-color: #c7e4cb !important; color: var(--pass); }
+.prompt-runtime-data { grid-column: 1 / -1; display: grid; gap: 5px; min-width: 0; margin: 0 0 0 2px; }
+.prompt-runtime-format { color: var(--muted); font-size: .66rem; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.prompt-runtime-value { box-sizing: border-box; width: 100%; min-width: 0; max-width: 100%; max-height: 320px; margin: 0; padding: 10px; overflow-x: hidden; overflow-y: auto; border: 1px solid #eadfba; border-radius: 4px; background: #fffdf5; font-size: .7rem; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; tab-size: 2; }
+.prompt-system { margin-top: 12px; }
+.prompt-system pre { max-height: 240px; margin-top: 8px; font-size: .72rem; }
+
+@media (max-width: 760px) {
+  .prompt-analysis-summary { grid-template-columns: 1fr; }
+  .prompt-analysis-header { align-items: flex-start; }
+  .prompt-analysis-actions { flex-wrap: wrap; }
+  .prompt-search-label { width: 100%; }
+  .section-heading:has(.prompt-search-label) { align-items: flex-start; flex-direction: column; }
+}

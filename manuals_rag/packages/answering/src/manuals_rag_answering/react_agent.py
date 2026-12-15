@@ -260,8 +260,13 @@ def _plan_action(
                     "manuals_rag. Use multiple manuals_rag calls when the request is compound, when the "
                     "first result is incomplete or ambiguous, or when a follow-up needs a different search "
                     "formulation. Use calculator only after manual evidence supplies the relevant numbers. "
+                    "When choosing calculator, query MUST be one raw arithmetic expression containing only "
+                    "numeric literals, parentheses, and +, -, *, /, //, %, or ** operators; do not include "
+                    "units, variable names, prose, equations, function calls, or code. Use the exact grounded "
+                    "numbers from the manual and leave unit interpretation for the final answer. "
                     "Never answer a manual fact from memory or conversation history alone. Choose exactly "
-                    f"one next action: {allowed}. Keep rationale concise. If finishing, leave query empty."
+                    f"one next action: {allowed}. Keep rationale concise and identify the grounded inputs when "
+                    "calculating. If finishing, leave query empty."
                 ),
             },
             {
@@ -396,7 +401,8 @@ def _finalize(
                     "content": (
                         "Produce the final answer using only the supplied grounded RAG answers and calculator "
                         "results. Calculator results may transform numbers supplied by RAG, but they are not "
-                        "independent evidence. Combine multiple calls when needed, but do not add unsupported "
+                        "independent evidence. Cite the retrieved source values used in any calculation and "
+                        "state the arithmetic when it materially affects the answer. Combine multiple calls when needed, but do not add unsupported "
                         "facts. citation_indices must "
                         "contain only indices explicitly available for the claims used. Session memory and "
                         "conversation history may resolve references but are not evidence. memory_updates may "

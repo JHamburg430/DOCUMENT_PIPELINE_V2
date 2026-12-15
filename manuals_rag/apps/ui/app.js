@@ -2,7 +2,7 @@ const API_BASE = "/api";
 const AUTH = "Bearer admin-token";
 const DEFAULT_CORPUS = "manuals_vendor_keyence";
 const STORAGE_KEY = "manuals-rag-last-eval-result";
-const ASSET_VERSION = "20261015-live-matrix-refresh";
+const ASSET_VERSION = "20261106-prompt-values-wrap-2";
 const EVALUATION_REALTIME_FIXTURE = "/fixtures/evaluation-realtime.json";
 const MATRIX_GENERATION_DEFAULTS_KEY = "manuals-rag-matrix-generation-defaults";
 const AGENT_EVAL_SELECTIONS_KEY = "manuals-rag-agent-evaluation-selections";
@@ -20,6 +20,7 @@ const INGESTION_DISCOVERY_POLL_MS = 5000;
 
 const state = {
   documents: [],
+  corpora: [],
   latestRun: null,
   activeRun: null,
   currentEval: null,
@@ -71,6 +72,10 @@ const state = {
   realtimeStreams: {},
   evalRuntime: null,
   productionReadiness: null,
+  promptAnalysis: {
+    prompts: [],
+    flow: [],
+  },
 };
 
 const MATRIX_STAGES = [
@@ -341,8 +346,10 @@ async function apiFetch(path, options = {}) {
   const response = await fetchWithRetry(`${API_BASE}${path}`, {
     ...fetchOptions,
     method,
+    cache: fetchOptions.cache || (shouldRetryRequest(method) ? "no-store" : undefined),
     headers: {
       Authorization: AUTH,
+      ...(shouldRetryRequest(method) ? { "Cache-Control": "no-cache" } : {}),
       ...(fetchOptions.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(options.headers || {}),
     },
@@ -357,6 +364,53 @@ async function apiFetch(path, options = {}) {
 async function apiJson(path, options = {}) {
   const response = await apiFetch(path, options);
   return response.json();
+}
+
+function formatCorpusTimestamp(value) {
+  if (!value) return "unknown";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function corpusOptionLabel(corpus) {
+  return `${corpus.name || corpus.id} · created ${formatCorpusTimestamp(corpus.created_at)} · updated ${formatCorpusTimestamp(corpus.last_updated_at || corpus.updated_at)}`;
+}
+
+async function loadCorpora() {
+  try {
+    const payload = await apiJson("/corpora");
+    const corpora = Array.isArray(payload) ? payload : payload.corpora;
+    state.corpora = (Array.isArray(corpora) ? corpora : [])
+      .filter((corpus) => corpus && String(corpus.id || "").trim())
+      .sort((left, right) => {
+        const leftTime = Date.parse(left.last_updated_at || left.updated_at || left.created_at || "") || 0;
+        const rightTime = Date.parse(right.last_updated_at || right.updated_at || right.created_at || "") || 0;
+        return rightTime - leftTime || String(left.name || left.id).localeCompare(String(right.name || right.id));
+      });
+    document.querySelectorAll("[data-corpus-selector]").forEach((select) => {
+      const previous = select.value || DEFAULT_CORPUS;
+      select.innerHTML = "";
+      state.corpora.forEach((corpus) => {
+        const option = document.createElement("option");
+        option.value = String(corpus.id);
+        option.textContent = corpusOptionLabel(corpus);
+        option.title = `${corpus.name || corpus.id} (${corpus.id})`;
+        select.appendChild(option);
+      });
+      if (!state.corpora.length) {
+        const option = document.createElement("option");
+        option.value = DEFAULT_CORPUS;
+        option.textContent = "No corpora available";
+        select.appendChild(option);
+      }
+      select.value = state.corpora.some((corpus) => String(corpus.id) === previous)
+        ? previous
+        : String(state.corpora[0]?.id || DEFAULT_CORPUS);
+    });
+  } catch (error) {
+    console.error("Unable to load corpora", error);
+  }
 }
 
 async function localJson(path) {
@@ -3515,7 +3569,7 @@ function hydrateAgentLiveJob(job) {
     }
   });
   $("agent-query").value = job.query || $("agent-query").value;
-  $("agent-corpus").value = (job.corpus_ids || []).join(", ") || $("agent-corpus").value;
+  $("agent-corpus").value = String((job.corpus_ids || [])[0] || $("agent-corpus").value);
   $("agent-max-hops").value = job.max_retrieval_hops || $("agent-max-hops").value;
   $("run-agent-test").disabled = ["queued", "running"].includes(job.status);
   renderAgentLab();
@@ -4588,6 +4642,122 @@ function setupEvaluationWorkspace() {
   workspace.appendChild(agentLab);
 }
 
+function promptAnalysisStatus(text, mode = "") {
+  const node = $("prompt-analysis-status");
+  if (!node) return;
+  node.textContent = text;
+  node.className = `status-pill ${mode}`.trim();
+}
+
+function formatPromptRuntimeValue(value) {
+  if (typeof value !== "string") {
+    return {
+      kind: "JSON",
+      text: JSON.stringify(value, null, 2),
+    };
+  }
+  const trimmed = value.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        return {
+          kind: "JSON",
+          text: JSON.stringify(parsed, null, 2),
+        };
+      }
+    } catch (_error) {
+      // Runtime text is often ordinary prose; only JSON-shaped values are parsed.
+    }
+  }
+  return {
+    kind: "Text",
+    text: value.replaceAll("\\n", "\n").replaceAll("\\t", "\t"),
+  };
+}
+
+function promptVariableHtml(variable) {
+  const options = Array.isArray(variable.options) && variable.options.length
+    ? `<details class="prompt-variable-options"><summary>Options (${variable.options.length})</summary><div>${variable.options.map((option) => `<code>${escapeHtml(option)}</code>`).join("")}</div></details>`
+    : "";
+  let runtime = "";
+  if (variable.runtime_value !== undefined && variable.runtime_value !== null && String(variable.runtime_value) !== "") {
+    const formatted = formatPromptRuntimeValue(variable.runtime_value);
+    runtime = `<div class="prompt-runtime-data"><span class="prompt-runtime-format">Latest run · ${formatted.kind}</span><pre class="prompt-runtime-value">${escapeHtml(formatted.text)}</pre></div>`;
+  }
+  return `<li><span class="prompt-variable-name">{{${escapeHtml(variable.name || "value")}}}</span><span class="prompt-variable-label">${escapeHtml(variable.label || "Runtime value")} · ${escapeHtml(variable.type || "structured")}</span>${options}${runtime}</li>`;
+}
+
+function promptDetailsHtml(prompt) {
+  const variables = Array.isArray(prompt.variables) ? prompt.variables : [];
+  const system = String(prompt.system_prompt || "").trim();
+  const runtimeValues = prompt.runtime_values || {};
+  const knownVariableNames = new Set(variables.map((variable) => variable.name));
+  const variablesWithRuntime = variables.map((variable) => ({ ...variable, runtime_value: runtimeValues[variable.name] }));
+  const unmappedRuntimeValues = Object.entries(runtimeValues)
+    .filter(([name]) => !knownVariableNames.has(name))
+    .map(([name, value]) => ({ name, label: "Captured runtime input", type: "structured", runtime_value: value }));
+  const displayedVariables = [...variablesWithRuntime, ...unmappedRuntimeValues];
+  const runtimeLabel = Object.keys(runtimeValues).length ? " · latest run populated" : "";
+  return `<pre class="prompt-template">${escapeHtml(String(prompt.template || "Runtime input: {{runtime_input}}").replaceAll("\\n", "\n"))}</pre>
+    <div class="prompt-card-meta"><span>${escapeHtml(prompt.chain || "other")} chain</span><span>${escapeHtml((Array.isArray(prompt.models) && prompt.models.length ? prompt.models : (prompt.model ? [prompt.model] : [])).join(", ") || "model resolved at runtime")}</span><span>${prompt.json_mode ? "JSON output" : "Text output"}</span>${runtimeLabel ? `<span class="prompt-runtime-badge">${runtimeLabel}</span>` : ""}</div>
+    <div class="prompt-details-body">${displayedVariables.length ? `<ul class="prompt-variables">${displayedVariables.map(promptVariableHtml).join("")}</ul>` : "<p class=\"muted\">No runtime variables.</p>"}${system ? `<details class="prompt-system"><summary>System instructions</summary><pre>${escapeHtml(system)}</pre></details>` : ""}</div>`;
+}
+
+function promptCardHtml(prompt) {
+  const observed = Number(prompt.observed_count || 0);
+  const variables = Array.isArray(prompt.variables) ? prompt.variables : [];
+  return `<article class="prompt-card" data-prompt-search="${escapeHtml([prompt.label, prompt.purpose, prompt.category, prompt.chain, ...variables.map((item) => item.name)].join(" ").toLowerCase())}">
+    <div class="prompt-card-header"><div><span class="prompt-category">${escapeHtml(prompt.category || "Inference")}</span><h3>${escapeHtml(prompt.label || prompt.purpose)}</h3><code>${escapeHtml(prompt.purpose || "unspecified")}</code></div><span class="prompt-observed ${observed ? "observed" : "unobserved"}">${observed ? `${observed} call${observed === 1 ? "" : "s"}` : "not observed yet"}</span></div>
+    <details class="prompt-card-details" open><summary>View template and variables (${variables.length})</summary>${promptDetailsHtml(prompt)}</details>
+  </article>`;
+}
+
+function promptFlowNodeHtml(node, depth = 0) {
+  const children = Array.isArray(node.children) ? node.children : [];
+  const observed = Number(node.observed_count || 0);
+  return `<li class="prompt-flow-node depth-${Math.min(depth, 5)}"><details class="prompt-flow-node-details" open><summary class="prompt-flow-node-card"><span class="prompt-flow-marker ${observed ? "observed" : ""}"></span><span><strong>${escapeHtml(node.label || node.purpose)}</strong><code>${escapeHtml(node.purpose || "")}</code></span><span class="prompt-flow-count">${observed ? `${observed}×` : "—"}</span></summary><div class="prompt-flow-node-body">${promptDetailsHtml(node)}</div>${children.length ? `<ul>${children.map((child) => promptFlowNodeHtml(child, depth + 1)).join("")}</ul>` : ""}</details></li>`;
+}
+
+function renderPromptAnalysis() {
+  const prompts = state.promptAnalysis.prompts || [];
+  const filter = String($("prompt-analysis-filter")?.value || "").trim().toLowerCase();
+  const visible = prompts.filter((prompt) => !filter || String(prompt.label || "").toLowerCase().includes(filter) || String(prompt.purpose || "").toLowerCase().includes(filter) || String(prompt.category || "").toLowerCase().includes(filter) || (prompt.variables || []).some((variable) => String(variable.name || "").toLowerCase().includes(filter)));
+  const list = $("prompt-analysis-list");
+  if (list) list.innerHTML = visible.length ? visible.map(promptCardHtml).join("") : `<div class="empty-state">No prompt definitions match this filter.</div>`;
+  const flow = $("prompt-analysis-flow");
+  if (flow) flow.innerHTML = (state.promptAnalysis.flow || []).length ? `<ul class="prompt-flow-tree">${state.promptAnalysis.flow.map((node) => promptFlowNodeHtml(node)).join("")}</ul>` : `<div class="empty-state">No prompt flow recorded yet.</div>`;
+  const chains = new Set(prompts.map((prompt) => prompt.chain).filter(Boolean));
+  const observed = prompts.filter((prompt) => Number(prompt.observed_count || 0) > 0).length;
+  if ($("prompt-analysis-total")) $("prompt-analysis-total").textContent = String(prompts.length);
+  if ($("prompt-analysis-observed")) $("prompt-analysis-observed").textContent = String(observed);
+  if ($("prompt-analysis-chains")) $("prompt-analysis-chains").textContent = String(chains.size);
+}
+
+async function loadPromptAnalysis() {
+  try {
+    const includeValues = Boolean($("prompt-analysis-values")?.checked);
+    const payload = await apiJson(`/debug/prompts?limit=200&include_unobserved=true&include_values=${includeValues ? "true" : "false"}`);
+    state.promptAnalysis.prompts = payload.prompts || [];
+    // The API sends the flat catalog; build the tree client-side so the
+    // display remains useful even when a new purpose is added at runtime.
+    const byPurpose = new Map(state.promptAnalysis.prompts.map((prompt) => [prompt.purpose, { ...prompt, children: [] }]));
+    const roots = [];
+    byPurpose.forEach((prompt) => {
+      const parent = byPurpose.get(prompt.parent);
+      if (parent) parent.children.push(prompt);
+      else roots.push(prompt);
+    });
+    state.promptAnalysis.flow = roots;
+    renderPromptAnalysis();
+    promptAnalysisStatus(`${payload.observed_count || 0} observed · ${payload.total_count || 0} unique${payload.values_included ? " · latest values loaded" : ""}`, payload.observed_count ? "pass" : "");
+  } catch (error) {
+    promptAnalysisStatus("Catalog unavailable", "fail");
+    const list = $("prompt-analysis-list");
+    if (list) list.innerHTML = `<div class="empty-state">Prompt catalog unavailable: ${escapeHtml(error.message)}</div>`;
+  }
+}
+
 function setupTabs() {
   const initialTab = "overview";
   document.querySelectorAll(".tab").forEach((item) => item.classList.toggle("active", item.dataset.tab === initialTab));
@@ -4609,6 +4779,7 @@ function setupTabs() {
       }
       if (tab.dataset.tab === "agent-chat") loadAgentChatJob().catch(console.error);
       if (tab.dataset.tab === "ingestion") maybePollIngestion();
+      if (tab.dataset.tab === "prompt-analysis") loadPromptAnalysis().catch(console.error);
       if (tab.dataset.tab === "history") loadHistory();
       if (tab.dataset.tab === "overview") startOverviewPolling();
     });
@@ -4769,6 +4940,9 @@ async function init() {
     Boolean(evaluationFixtureMode) && new URLSearchParams(window.location.search).get("focus") === "agent-matrix",
   );
   setupTabs();
+  $("prompt-analysis-refresh")?.addEventListener("click", () => loadPromptAnalysis().catch(console.error));
+  $("prompt-analysis-filter")?.addEventListener("input", renderPromptAnalysis);
+  $("prompt-analysis-values")?.addEventListener("change", () => loadPromptAnalysis().catch(console.error));
   setupMatrixControls();
   $("run-query").addEventListener("click", runQuery);
   $("agent-chat-form").addEventListener("submit", (event) => {
@@ -4824,7 +4998,10 @@ async function init() {
     renderIngestion();
   });
   setConnectionStatus("UI ready · synchronizing active views");
-  const initialLoads = evaluationFixtureMode ? [] : [loadProductionReadiness(), loadQuestionMatrix(), loadAgentMatrix(), loadResearchAgentMatrix(), loadAgentLiveJob(), loadAgentChatJob()];
+  const initialLoads = [
+    loadCorpora(),
+    ...(evaluationFixtureMode ? [] : [loadProductionReadiness(), loadQuestionMatrix(), loadAgentMatrix(), loadResearchAgentMatrix(), loadAgentLiveJob(), loadAgentChatJob(), loadPromptAnalysis()]),
+  ];
   Promise.allSettled(initialLoads).then((results) => {
     const failure = results.find((result) => result.status === "rejected");
     if (failure) {

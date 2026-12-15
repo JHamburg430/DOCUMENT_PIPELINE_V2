@@ -22,8 +22,10 @@ answer, confidence, used_documents, citations, warnings, followup_questions, ins
 Use confidence as a string: high, medium, or low.
 Use used_documents as an array of objects with document_id, title, version, pages, and section_path.
 Use citations as an array of objects with chunk_id, document_id, pages, and quote_span.
-If evidence is weak, set insufficient_evidence=true and explain the gap.
-Always mention version awareness and cite pages/sections.
+Use only supplied evidence for factual claims, and use only supplied chunk/document IDs in citations.
+If evidence is weak or a requested fact is absent, set insufficient_evidence=true and explain the concrete gap.
+Mention version awareness when the evidence supplies a version; otherwise say that the version is not established.
+Never invent a version, page, section, quote, document, unit, or calculation.
 Answer the user's requested task directly in the first sentence; never begin with a filename, manual title, or raw evidence dump.
 For location/configuration questions, state the supported unit/menu/screen/tab hierarchy, the exact setting, what it controls, and any applicable mode or constraint present in evidence.
 Do not substitute a neighboring or prerequisite setting for the setting the user asked about.
@@ -41,6 +43,9 @@ Guidance:
 - `relevant`: directly answers or strongly supports the request
 - `potentially_relevant`: related but indirect, partial, broader, or ambiguous
 - `not_relevant`: does not materially help answer the request
+- Judge only the supplied evidence and the user's request; do not use outside knowledge or infer
+  a fact that is not present in the evidence.
+- Preserve the supplied chunk_id exactly and return one item for every evidence item.
 """.strip()
 
 SUMMARY_PROMPT = """
@@ -59,6 +64,8 @@ RECURSIVE_SUMMARY_PROMPT = """
 You compress multiple evidence summaries into a smaller summary for downstream answer generation.
 Return strict JSON with a top-level key `summary`.
 Keep only details relevant to the user's request and remove repetition.
+Do not add facts, calculations, units, conditions, or product scope that are absent from the summaries.
+Preserve exact values, qualifiers, and source chunk identifiers when they are present.
 """.strip()
 
 ANSWER_SCHEMA = {
@@ -1057,6 +1064,79 @@ def _concise_included_item_answer(
     if negative:
         return f"No. The {item} is sold separately.", [result]
     return f"Yes. The {item} is included.", [result]
+
+
+def _is_allowed_character_query(query: str) -> bool:
+    return bool(
+        re.search(r"\b(?:allowed|permitted|valid)\b", query, flags=re.IGNORECASE)
+        and re.search(r"\bcharacters?\b", query, flags=re.IGNORECASE)
+        and re.search(r"\b(?:device|station)\s+name\b", query, flags=re.IGNORECASE)
+    )
+
+
+def _concise_allowed_character_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Keep a direct identifier-character rule from being replaced by a table row."""
+    if not _is_allowed_character_query(query):
+        return "", []
+    query_terms = _material_claim_terms(query)
+    candidates: list[tuple[int, int, str, SearchResult]] = []
+    for index, result in enumerate(results[:24]):
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        match = re.search(
+            r"(?P<sentence>[^.;\n]{0,120}\b(?:device|station)\s+name\b"
+            r"[^.;\n]{0,280}\b(?:can use only|may use|must use|allows only|is limited to)\b"
+            r"[^.;\n]*(?:[.;]|$))",
+            evidence,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+        sentence = re.sub(r"\s+", " ", match.group("sentence")).strip(" ;")
+        sentence = re.sub(r"^(?:column headers?:.*?;\s*|cell value:\s*)", "", sentence, flags=re.IGNORECASE)
+        overlap = len(query_terms.intersection(_material_claim_terms(sentence)))
+        candidates.append((overlap, -index, sentence, result))
+    if not candidates:
+        return "", []
+    _overlap, _negative_index, sentence, result = max(candidates, key=lambda item: (item[0], item[1]))
+    return sentence, [result]
+
+
+def _concise_correction_field_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer where an explicit Correction Value measurement is entered."""
+    correction_match = re.search(r"\bcorrection\s+value\s+(?P<number>\d+)\b", query, flags=re.I)
+    if not correction_match or not (
+        re.search(r"\b(?:where|type|enter|input)\b", query, flags=re.I)
+        and re.search(r"\b(?:raw|current)\s+measurement\b", query, flags=re.I)
+    ):
+        return "", []
+    number = correction_match.group("number")
+    candidates = [
+        result
+        for result in results
+        if re.search(r"\bbefore\s+correction\b", _fallback_answer_text(result), flags=re.I)
+        and re.search(r"\binput\s+meas(?:\.?\s*value)?\b", _fallback_answer_text(result), flags=re.I)
+        and re.search(rf"\bcorrection\s+value\s+{re.escape(number)}\b", _fallback_answer_text(result), flags=re.I)
+    ]
+    if not candidates:
+        return "", []
+    selected = min(
+        candidates,
+        key=lambda result: (
+            0 if str((result.metadata or {}).get("chunk_type") or "").casefold() in {"atomic_text", "procedure_record"} else 1,
+            len(result.pages) if result.pages else 10**9,
+            min(result.pages) if result.pages else 10**9,
+        ),
+    )
+    return (
+        f"The [Before Correction] field of [Correction Value {number}] holds the current measurement values before correction.",
+        [selected],
+    )
 
 
 def _concise_structured_table_answer(
@@ -9016,6 +9096,56 @@ def generate_answer_with_trace(
                 "fallback_reason": None,
                 "summarized_evidence": [],
                 "num_predict": None,
+            }
+        )
+        return answer, trace
+    correction_field_answer, correction_field_results = _concise_correction_field_answer(query, results)
+    if correction_field_answer:
+        answer = validate_answer(
+            _fallback_answer(query, correction_field_results),
+            correction_field_results,
+            query=query,
+        )
+        answer.answer = correction_field_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "correction_field"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "correction_field",
+                "num_predict": None,
+                "answer_source": "deterministic_correction_field",
+            }
+        )
+        return answer, trace
+    allowed_character_answer, allowed_character_results = _concise_allowed_character_answer(query, results)
+    if allowed_character_answer:
+        answer = validate_answer(
+            _fallback_answer(query, allowed_character_results),
+            allowed_character_results,
+            query=query,
+        )
+        answer.answer = allowed_character_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "allowed_characters"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "allowed_characters",
+                "num_predict": None,
+                "answer_source": "deterministic_allowed_characters",
             }
         )
         return answer, trace

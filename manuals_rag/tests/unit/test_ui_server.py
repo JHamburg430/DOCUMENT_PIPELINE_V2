@@ -83,6 +83,28 @@ def test_index_cache_buster_matches_app_asset_version():
     assert f"/styles.css?v={asset_version}" in index_html
 
 
+def test_prompt_runtime_values_are_pretty_printed_and_wrapped():
+    app_js = (UI_DIR / "app.js").read_text()
+    styles_css = (UI_DIR / "styles.css").read_text()
+
+    assert "function formatPromptRuntimeValue(value)" in app_js
+    assert "JSON.parse(trimmed)" in app_js
+    assert 'kind: "JSON"' in app_js
+    assert 'kind: "Text"' in app_js
+    assert 'class="prompt-runtime-format"' in app_js
+
+    runtime_block = re.search(
+        r"\.prompt-runtime-value \{(?P<body>[^}]*)\}", styles_css, re.S
+    ).group("body")
+    assert "white-space: pre-wrap" in runtime_block
+    assert "overflow-wrap: anywhere" in runtime_block
+    assert "word-break: break-word" in runtime_block
+    assert "overflow-x: hidden" in runtime_block
+    assert "box-sizing: border-box" in runtime_block
+    assert ".prompt-flow-node-body { box-sizing: border-box" in styles_css
+    assert ".prompt-flow-node-card { box-sizing: border-box" in styles_css
+
+
 def test_production_readiness_timeline_is_top_level_and_live():
     app_js = (UI_DIR / "app.js").read_text()
     index_html = (UI_DIR / "index.html").read_text()

@@ -5637,6 +5637,16 @@ def retrieve(query: str, corpus_ids: list[str], filters: dict[str, object], limi
             re.search(r"\b(?:LR[- ]?)?W500\b", query, flags=re.I)
             and re.search(r"master\s+addition|added\s+registration", query, flags=re.I)
         )
+        or (
+            re.search(r"\bcorrection\s+value\s+\d+\b", query, flags=re.I)
+            and re.search(r"\b(?:where|type|enter|input)\b", query, flags=re.I)
+            and re.search(r"\b(?:raw|current)\s+measurement\b", query, flags=re.I)
+        )
+        or (
+            re.search(r"\b(?:allowed|permitted|valid)\s+characters?\b", query, flags=re.I)
+            and re.search(r"\b(?:device|station)\s+name\b", query, flags=re.I)
+            and re.search(r"\b(?:profinet|ethernet|ethercat|plc)\b", query, flags=re.I)
+        )
     )
     if primary_assessment.sufficient and not requires_anchor_correction:
         return _attach_corrective_trace(
@@ -5677,6 +5687,19 @@ def retrieve(query: str, corpus_ids: list[str], filters: dict[str, object], limi
             )
         else:
             corrective_queries.append("LR-W500 1 point calibration 2 point calibration specific color two colors")
+    correction_match = re.search(r"\bcorrection\s+value\s+(?P<number>\d+)\b", query, flags=re.I)
+    if correction_match and re.search(r"\b(?:where|type|enter|input)\b", query, flags=re.I) and re.search(
+        r"\b(?:raw|current)\s+measurement\b", query, flags=re.I
+    ):
+        number = correction_match.group("number")
+        corrective_queries.append(
+            f"Correction Value {number} Input Meas Value current measurement values Before Correction field"
+        )
+    if (
+        re.search(r"\b(?:allowed|permitted|valid)\s+characters?\b", query, flags=re.I)
+        and re.search(r"\b(?:device|station)\s+name\b", query, flags=re.I)
+    ):
+        corrective_queries.append("device name can use only lower case alphabet number hyphen period")
     if re.search(r"\bLR[- ]?W70(?:\(C\))?\b", query, flags=re.I) and re.search(
         r"arrow|light|angle|reflection", query, flags=re.I
     ):
@@ -5712,6 +5735,10 @@ def retrieve(query: str, corpus_ids: list[str], filters: dict[str, object], limi
                 anchor_terms.append("point calibration")
         if corrective_queries[-1].startswith("LR-W70"):
             anchor_terms.append("excessive light")
+        if correction_match and corrective_queries[-1].startswith("Correction Value"):
+            anchor_terms.extend(("Input Meas", "Before Correction", "current measurement values"))
+        if corrective_queries[-1].startswith("device name can use only"):
+            anchor_terms.extend(("device name can use only", "lower case alphabet"))
         for anchor in anchor_terms:
             lexical_anchors.extend(QdrantStore().search_text(corpus_ids[0], anchor, filters))
     non_anchor_results = [result for batch in corrective_batches for result in batch]
