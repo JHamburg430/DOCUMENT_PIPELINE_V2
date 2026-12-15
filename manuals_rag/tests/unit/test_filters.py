@@ -76,6 +76,35 @@ def test_query_analysis_treats_stop_symptom_wording_as_troubleshooting():
     assert "table_record" in analysis.preferred_chunk_types
 
 
+def test_query_analysis_normalizes_field_service_alarm_shorthand_without_changing_model():
+    analysis = analyze_query("CV-X482 err 13302 fix")
+
+    assert {"troubleshooting", "structured_lookup"}.issubset(analysis.query_types)
+    assert "table_record" in analysis.preferred_chunk_types
+    assert "error" in analysis.normalized_terms
+    assert analysis.product_model == "CV-X482"
+
+
+def test_query_analysis_routes_calibration_limits_and_compatibility_shorthand():
+    calibration = analyze_query("LR-T calib steps")
+    limits = analyze_query("CV-X482 temp max")
+    compatibility = analyze_query("XG-H1XA win10 compat")
+
+    assert "how_to" in calibration.query_types
+    assert "procedure_record" in calibration.preferred_chunk_types
+    assert {"spec_lookup", "table_record"}.issubset(set(limits.query_types) | set(limits.preferred_chunk_types))
+    assert "compatibility" in compatibility.query_types
+    assert "compatibility" in compatibility.normalized_terms
+
+
+def test_query_analysis_preserves_unknown_or_mistyped_product_names():
+    analysis = analyze_query("LJ-X800O cfg ethernet")
+
+    assert analysis.product_model == "LJ-X800O"
+    assert analysis.product_identifiers == ["LJ-X800O"]
+    assert "configuration" in analysis.normalized_terms
+
+
 def test_build_filters_does_not_add_family_or_part_number_filters_from_query():
     family_filters = build_filters("Show the LJ-X series communication setup", {})
     assert family_filters == {"is_active": True}

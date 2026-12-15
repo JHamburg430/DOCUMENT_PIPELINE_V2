@@ -4,6 +4,46 @@ import re
 from dataclasses import dataclass, field
 
 
+FIELD_SERVICE_TERM_ALIASES = {
+    # Common technician shorthand. These aliases enrich intent analysis and
+    # lexical alignment only; the raw query and product identifiers remain
+    # unchanged so an unknown or mistyped model cannot be silently corrected.
+    "alm": "alarm",
+    "cal": "calibration",
+    "calib": "calibration",
+    "cfg": "configuration",
+    "compat": "compatibility",
+    "conn": "connector",
+    "disp": "display",
+    "err": "error",
+    "freq": "frequency",
+    "inst": "install",
+    "max": "maximum",
+    "min": "minimum",
+    "orient": "orientation",
+    "proc": "procedure",
+    "spec": "specification",
+    "temp": "temperature",
+    "volt": "voltage",
+}
+
+FIELD_SERVICE_SYMPTOM_TERMS = {
+    "blink",
+    "blinking",
+    "flicker",
+    "flickering",
+    "hang",
+    "hanging",
+    "intermittent",
+    "overheat",
+    "overtemp",
+    "pulsing",
+    "stalls",
+    "stopped",
+    "stopping",
+}
+
+
 @dataclass
 class QueryAnalysis:
     raw_query: str
@@ -27,13 +67,21 @@ def analyze_query(query: str) -> QueryAnalysis:
     types: list[str] = []
     preferred_chunk_types: list[str] = []
     preferred_metadata_filters: dict[str, list[str] | str] = {}
+    lexical_terms = re.findall(r"[a-z0-9][a-z0-9\-/.]*", lowered)
+    alias_terms = {
+        canonical
+        for term in lexical_terms
+        for alias, canonical in FIELD_SERVICE_TERM_ALIASES.items()
+        if term == alias
+    }
     normalized_terms = sorted(
         {
             term
-            for term in re.findall(r"[a-z0-9][a-z0-9\-/.]*", lowered)
+            for term in [*lexical_terms, *alias_terms]
             if len(term) >= 2 or any(char.isdigit() for char in term) or term in {"x", "y", "z"}
         }
     )
+    intent_text = f"{lowered} {' '.join(alias_terms)}"
     menu_labels = [label.strip() for label in re.findall(r"\[[^\]]+\]", query)]
     if any(word in lowered for word in ["warning", "danger", "safety", "hazard", "caution"]):
         types.append("safety")
@@ -53,13 +101,13 @@ def analyze_query(query: str) -> QueryAnalysis:
             lowered,
         )
     )
-    if procedural_how or any(word in lowered for word in ["steps", "configure", "setup", "install"]) or location_configuration:
+    if procedural_how or any(word in intent_text for word in ["steps", "configure", "setup", "install", "calibrate", "calibration", "procedure"]) or location_configuration:
         types.append("how_to")
         preferred_chunk_types.append("procedure_record")
-    if any(word in lowered for word in ["configure", "configuration", "setting", "parameter", "menu"]) or location_configuration:
+    if any(word in intent_text for word in ["configure", "configuration", "setting", "parameter", "menu"]) or location_configuration:
         types.append("configuration")
         preferred_chunk_types.extend(["procedure_record", "section_window", "table_record"])
-    if any(word in lowered for word in ["command", "timing", "flow", "handshake", "flag", "procedure"]):
+    if any(word in intent_text for word in ["command", "timing", "flow", "handshake", "flag", "procedure"]):
         types.append("operational_flow")
         preferred_chunk_types.extend(["section_window", "procedure_record"])
     structured_lookup_field = re.search(
@@ -104,19 +152,19 @@ def analyze_query(query: str) -> QueryAnalysis:
         types.append("structured_lookup")
         preferred_chunk_types.extend(["table_record", "section_window"])
     requested_doc_kind = None
-    if "datasheet" in lowered:
+    if "datasheet" in intent_text:
         requested_doc_kind = "datasheet"
-    elif "brochure" in lowered:
+    elif "brochure" in intent_text:
         requested_doc_kind = "brochure"
-    elif "safety" in lowered:
+    elif "safety" in intent_text:
         requested_doc_kind = "safety_bulletin"
-    elif "troubleshoot" in lowered or "error" in lowered or "fault" in lowered:
+    elif "troubleshoot" in intent_text or "error" in intent_text or "fault" in intent_text:
         requested_doc_kind = "troubleshooting_guide"
-    elif "install" in lowered:
+    elif "install" in intent_text:
         requested_doc_kind = "installation_guide"
-    elif "setup" in lowered:
+    elif "setup" in intent_text:
         requested_doc_kind = "setup_guide"
-    if "manual" in lowered and requested_doc_kind is None:
+    if "manual" in intent_text and requested_doc_kind is None:
         requested_doc_kind = "manual"
     spec_terms = {
         "voltage",
@@ -138,21 +186,34 @@ def analyze_query(query: str) -> QueryAnalysis:
         "weight",
         "capacity",
         "connector",
+        "frequency",
+        "limit",
+        "maximum",
+        "minimum",
+        "threshold",
+        "tolerance",
     }
     explicit_spec_lookup = (
-        "specification" in lowered
-        or re.search(r"\bspecs?\b", lowered) is not None
-        or re.search(r"\bhow\s+(?:long|heavy|wide|tall|fast)\b", lowered) is not None
+        "specification" in intent_text
+        or re.search(r"\bspecs?\b", intent_text) is not None
+        or re.search(r"\bhow\s+(?:long|heavy|wide|tall|fast)\b", intent_text) is not None
     )
     if requested_doc_kind in {None, "manual"} and (
         explicit_spec_lookup
-        or any(word in lowered for word in spec_terms)
+        or any(word in intent_text for word in spec_terms)
         or (re.search(r"\bspecified\s+for\b", lowered) and re.search(r"\b[A-Z]{1,5}\d{0,4}(?:-[A-Z0-9]{1,8})+\b", query))
     ):
         types.append("spec_lookup")
         preferred_chunk_types.extend(["datasheet_record", "spec_record", "table_record"])
-    if any(word in lowered for word in ["error", "alarm", "troubleshoot", "fault"]):
+    symptom_signal = any(term in lexical_terms for term in FIELD_SERVICE_SYMPTOM_TERMS)
+    if any(word in intent_text for word in ["error", "alarm", "troubleshoot", "fault"]) or symptom_signal:
         types.append("troubleshooting")
+    if (
+        (any(word in intent_text for word in ["error", "alarm", "troubleshoot", "fault"]) or symptom_signal)
+        and any(word in intent_text for word in ["cause", "fix", "remedy", "correct", "resolve", "stop", "what", "how"])
+    ):
+        types.append("structured_lookup")
+        preferred_chunk_types.extend(["table_record", "section_window"])
     if (
         re.search(
             r"\bwhat\s+(?:causes?|caused|(?:is|are)\s+the\s+(?:likely\s+)?(?:cause|reason))\b",
@@ -164,6 +225,7 @@ def analyze_query(query: str) -> QueryAnalysis:
         or re.search(r"\bhow can i resolve\b", lowered)
         or re.search(r"\bhow do i\s+(?:fix|resolve|correct)\b", lowered)
         or re.search(r"\bhow do i stop\b.+\bfrom\b", lowered)
+        or symptom_signal
     ):
         types.append("troubleshooting")
         types.append("structured_lookup")
@@ -173,7 +235,7 @@ def analyze_query(query: str) -> QueryAnalysis:
     ):
         types.append("comparison")
         preferred_chunk_types.extend(["spec_record", "datasheet_record", "table_record"])
-    if any(word in lowered for word in ["compatib", "support", "supported", "works with"]):
+    if any(word in intent_text for word in ["compatib", "support", "supported", "works with"]):
         types.append("compatibility")
         preferred_chunk_types.extend(["spec_record", "table_record", "section_window"])
     if any(word in lowered for word in ["part number", "part no", "sku"]):
