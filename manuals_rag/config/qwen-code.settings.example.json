@@ -1,0 +1,19 @@
+{
+  "mcpServers": {
+    "manuals-rag": {
+      "command": "python3",
+      "args": ["scripts/qwen_code_mcp_server.py"],
+      "cwd": "/absolute/path/to/manuals_rag",
+      "env": {
+        "MANUALS_RAG_API_URL": "http://127.0.0.1:8600",
+        "MANUALS_RAG_AUTH_TOKEN": "admin-token",
+        "MANUALS_RAG_MCP_TIMEOUT_SECONDS": "120"
+      },
+      "includeTools": [
+        "manuals_rag_search",
+        "manuals_rag_query",
+        "manuals_rag_explain_retrieval"
+      ]
+    }
+  }
+}
