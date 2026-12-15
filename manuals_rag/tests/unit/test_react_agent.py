@@ -55,8 +55,67 @@ def test_react_agent_uses_rag_first_and_can_call_it_multiple_times(monkeypatch):
     assert result["agent_trace"]["rag_call_count"] == 2
     assert [citation["chunk_id"] for citation in result["citations"]] == ["chunk-1", "chunk-2"]
     assert result["memory_updates"] == ["User is working with model CA-U5."]
-    assert events[1]["event"] == "tool_call_started"
-    assert events[1]["tool"] == "manuals_rag"
+    assert next(event for event in events if event["event"] == "tool_call_started")["tool"] == "manuals_rag"
+
+
+def test_react_agent_gives_model_a_blank_checklist_and_persists_updates(monkeypatch):
+    outputs = iter([
+        ({
+            "action": "manuals_rag", "query": "find the setup procedure", "rationale": "missing setup detail",
+            "checklist_updates": [{
+                "operation": "add", "id": "setup-procedure", "title": "Find the setup procedure",
+                "status": "in_progress", "search_query": "find the setup procedure",
+            }],
+        }, ""),
+        ({
+            "action": "finish", "query": "", "rationale": "supported",
+            "checklist_updates": [{
+                "operation": "update", "id": "setup-procedure", "title": "Find the setup procedure",
+                "status": "completed", "search_query": "find the setup procedure",
+            }],
+        }, ""),
+        ({
+            "answer": "Use the setup procedure.", "confidence": "high", "citation_indices": [1],
+            "insufficient_evidence": False, "followup_questions": [], "memory_updates": [],
+        }, ""),
+    ])
+    prompts = []
+    monkeypatch.setattr(react_agent, "chat_json", lambda **kwargs: (prompts.append(kwargs["messages"]) or next(outputs)))
+
+    def rag_tool(_query, _backend, _relay):
+        return _rag_answer("Setup procedure found.", "chunk-1")
+
+    events = []
+    result = react_agent.run_react_agent(
+        query="How do I set it up?", backend="langgraph_agent", rag_tool=rag_tool,
+        max_tool_calls=2, event_callback=events.append,
+    )
+
+    checklist_events = [event for event in events if event["event"] == "checklist_updated"]
+    assert checklist_events[0]["items"] == []
+    assert checklist_events[-1]["items"][0]["status"] == "completed"
+    assert "Working lookup checklist" in prompts[1][1]["content"]
+    assert "setup-procedure" in prompts[1][1]["content"]
+    assert result["answer"] == "Use the setup procedure."
+
+
+def test_checklist_ignores_duplicate_or_empty_lookup_updates():
+    checklist = []
+    assert react_agent._apply_checklist_updates(checklist, [{
+        "operation": "add", "id": "setup", "title": "Find setup",
+        "status": "pending", "search_query": "setup procedure",
+    }])
+    assert not react_agent._apply_checklist_updates(checklist, [
+        {
+            "operation": "add", "id": "setup-copy", "title": "Find setup",
+            "status": "pending", "search_query": "different wording",
+        },
+        {
+            "operation": "add", "id": "empty", "title": "Another task",
+            "status": "pending", "search_query": "",
+        },
+    ])
+    assert [item["id"] for item in checklist] == ["setup"]
 
 
 def test_react_agent_forces_rag_as_first_tool(monkeypatch):

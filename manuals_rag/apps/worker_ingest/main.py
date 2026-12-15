@@ -557,7 +557,11 @@ def process_job(job: dict[str, str]) -> None:
             "update source_documents set ingest_status = 'failed', updated_at = now() where id = %s",
             (document["id"],),
         )
-        raise
+        # Keep the worker alive so one malformed or image-only document does
+        # not strand every later ingestion job in the queue. The run is
+        # already durably marked failed above and the connector will report
+        # the item without advancing its delta checkpoint.
+        return
 
 
 def main() -> None:

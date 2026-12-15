@@ -418,6 +418,13 @@ def test_agent_chat_page_exposes_grounded_conversation_controls():
     assert "sendAgentChatMessage" in app_js
     assert "hydrateAgentChatJob" in app_js
     assert "renderAgentChatTrace" in app_js
+    assert "function agentChecklist(run)" in app_js
+    assert "function renderAgentChecklist(run)" in app_js
+    assert 'aria-label="Agent checklist"' in app_js
+    assert '"in_progress"' in app_js
+    assert '"completed"' in app_js
+    assert '"pending"' in app_js
+    assert ".agent-checklist" in styles_css
     assert ".agent-chat-shell" in styles_css
     assert ".agent-chat-composer" in styles_css
     assert "#agent-chat.tab-panel.active" in styles_css

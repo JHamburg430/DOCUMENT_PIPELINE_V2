@@ -3,14 +3,20 @@ from __future__ import annotations
 import ast
 import json
 import operator
+from time import monotonic
 from typing import Any, Callable
 
 from manuals_rag_common.config import settings
 from manuals_rag_common.ollama import chat_json
+from manuals_rag_answering.evidence_gate import gate_agent_answer
 
 
 EventCallback = Callable[[dict[str, Any]], None]
 RagTool = Callable[[str, str, EventCallback], dict[str, Any]]
+
+
+class AgentWaitBudgetExceeded(TimeoutError):
+    """The user-selected outer wait budget expired."""
 
 
 ACTION_SCHEMA = {
@@ -19,6 +25,21 @@ ACTION_SCHEMA = {
         "action": {"type": "string", "enum": ["manuals_rag", "calculator", "finish"]},
         "query": {"type": "string"},
         "rationale": {"type": "string"},
+        "checklist_updates": {
+            "type": "array",
+            "maxItems": 4,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "operation": {"type": "string", "enum": ["add", "update"]},
+                    "id": {"type": "string"},
+                    "title": {"type": "string"},
+                    "status": {"type": "string", "enum": ["pending", "in_progress", "completed"]},
+                    "search_query": {"type": "string"},
+                },
+                "required": ["operation", "id", "title", "status", "search_query"],
+            },
+        },
     },
     "required": ["action", "query", "rationale"],
 }
@@ -129,6 +150,53 @@ def _observation_text(observations: list[dict[str, Any]]) -> str:
     return "\n\n".join(rows)
 
 
+def _checklist_text(checklist: list[dict[str, str]]) -> str:
+    if not checklist:
+        return "(blank — add only a concrete missing lookup or verification task)"
+    return "\n".join(
+        f"- {item['id']} [{item['status']}] {item['title']}"
+        + (f" | search: {item['search_query']}" if item.get("search_query") else "")
+        for item in checklist
+    )
+
+
+def _apply_checklist_updates(checklist: list[dict[str, str]], updates: Any) -> bool:
+    """Apply bounded model scratchpad updates with stable item IDs."""
+    if not isinstance(updates, list):
+        return False
+    changed = False
+    for raw in updates[:4]:
+        if not isinstance(raw, dict):
+            continue
+        operation = str(raw.get("operation") or "").strip().lower()
+        item_id = " ".join(str(raw.get("id") or "").split())[:80]
+        title = " ".join(str(raw.get("title") or "").split())[:180]
+        status = str(raw.get("status") or "pending").strip().lower()
+        search_query = " ".join(str(raw.get("search_query") or "").split())[:300]
+        if not item_id or not title or status not in {"pending", "in_progress", "completed"}:
+            continue
+        existing = next((item for item in checklist if item["id"] == item_id), None)
+        title_key = title.casefold()
+        query_key = search_query.casefold()
+        duplicate = any(
+            item is not existing
+            and (str(item.get("title") or "").casefold() == title_key
+                 or (query_key and str(item.get("search_query") or "").casefold() == query_key))
+            for item in checklist
+        )
+        if duplicate:
+            continue
+        if operation == "add" and existing is None and search_query and len(checklist) < 12:
+            checklist.append({"id": item_id, "title": title, "status": status, "search_query": search_query})
+            changed = True
+        elif operation == "update" and existing is not None:
+            replacement = {"id": item_id, "title": title, "status": status, "search_query": search_query}
+            if replacement != existing:
+                existing.update(replacement)
+                changed = True
+    return changed
+
+
 def _deterministic_reformulation(
     *,
     original_query: str,
@@ -226,8 +294,10 @@ def _plan_action(
     history: list[dict[str, str]],
     memory: list[str],
     observations: list[dict[str, Any]],
+    checklist: list[dict[str, str]],
     first_step: bool,
-) -> dict[str, str]:
+    timeout: float = 60.0,
+) -> dict[str, Any]:
     allowed = "manuals_rag" if first_step else "manuals_rag, calculator, or finish"
     payload, _raw = chat_json(
         model=settings.ollama_answer_model,
@@ -241,7 +311,17 @@ def _plan_action(
                     "manuals_rag. Use multiple manuals_rag calls when the request is compound, when the "
                     "first result is incomplete or ambiguous, or when a follow-up needs a different search "
                     "formulation. Use calculator only after manual evidence supplies the relevant numbers. "
-                    "Never answer a manual fact from memory or conversation history alone. Choose exactly "
+                    "Every retrieval query must preserve the original product, model, symptom, and operation "
+                    "anchors. Do not branch into adjacent products, generic background topics, or unrelated "
+                    "research. Session memory may resolve an explicit pronoun or omitted product, but it must "
+                    "not introduce a new topic. Stop once the requested claims are supported; do not keep "
+                    "searching merely to improve wording. Never answer a manual fact from memory or "
+                    "conversation history alone. Use the checklist as a scratchpad: it starts blank. Add a task "
+                    "only when the request or new evidence identifies a specific missing lookup or verification "
+                    "step; if nothing is missing, return no updates. Mark tasks in_progress when pursuing them "
+                    "and completed only when evidence supports them. Do not add generic phase/status tasks, "
+                    "duplicates, or tasks for facts already supported. The next search query should directly "
+                    "pursue the highest-priority pending task. Choose exactly "
                     f"one next action: {allowed}. Keep rationale concise. If finishing, leave query empty."
                 ),
             },
@@ -250,13 +330,14 @@ def _plan_action(
                 "content": (
                     f"Current request:\n{query}\n\nRecent conversation:\n{_compact_history(history)}\n\n"
                     f"Session memory (context only, not evidence):\n{_compact_memory(memory)}\n\n"
+                    f"Working lookup checklist:\n{_checklist_text(checklist)}\n\n"
                     f"Tool observations:\n{_observation_text(observations)}"
                 ),
             },
         ],
         json_schema=ACTION_SCHEMA,
         think=False,
-        timeout=60.0,
+        timeout=max(1.0, timeout),
         num_predict=350,
         purpose="react_agent.plan_action",
     )
@@ -267,6 +348,7 @@ def _plan_action(
         "action": action,
         "query": str(payload.get("query") or query).strip(),
         "rationale": str(payload.get("rationale") or "").strip(),
+        "checklist_updates": payload.get("checklist_updates") or [],
     }
 
 
@@ -288,6 +370,7 @@ def _finalize(
     history: list[dict[str, str]],
     memory: list[str],
     observations: list[dict[str, Any]],
+    timeout: float = 90.0,
 ) -> dict[str, Any]:
     rag_results = [item["result"] for item in observations if item["tool"] == "manuals_rag" and item.get("result")]
     citations = _dedupe_records(
@@ -371,7 +454,7 @@ def _finalize(
             ],
             json_schema=FINAL_SCHEMA,
             think=False,
-            timeout=90.0,
+            timeout=max(1.0, timeout),
             num_predict=max(600, settings.ollama_answer_num_predict),
             purpose="react_agent.finalize",
         )
@@ -380,7 +463,7 @@ def _finalize(
             for index in payload.get("citation_indices", [])
             if isinstance(index, int) and 1 <= index <= len(citations)
         ]
-        if not selected:
+        if not selected and not settings.agent_evidence_gate_enabled:
             selected = citations
         return {
             "answer": str(payload.get("answer") or "").strip(),
@@ -419,6 +502,7 @@ def run_react_agent(
     history: list[dict[str, str]] | None = None,
     memory: list[str] | None = None,
     max_tool_calls: int = 4,
+    max_wait_seconds: int = 300,
     event_callback: EventCallback | None = None,
 ) -> dict[str, Any]:
     """Run a bounded ReAct loop whose first and primary tool is the existing RAG agent."""
@@ -426,26 +510,60 @@ def run_react_agent(
     history = list(history or [])[-12:]
     memory = list(memory or [])[-20:]
     max_tool_calls = max(1, min(6, int(max_tool_calls)))
+    deadline = monotonic() + max(15, min(900, int(max_wait_seconds)))
     observations: list[dict[str, Any]] = []
     tool_trace: list[dict[str, Any]] = []
+    checklist: list[dict[str, str]] = []
     seen_rag_queries: set[str] = set()
     emit({"event": "react_started", "backend": backend, "max_tool_calls": max_tool_calls})
+    emit({"event": "checklist_updated", "items": []})
+
+    def remaining() -> float:
+        return deadline - monotonic()
+
+    def ensure_time() -> float:
+        budget = remaining()
+        if budget <= 0:
+            raise AgentWaitBudgetExceeded("The selected wait budget expired before an answer was ready.")
+        return budget
+
+    def timeout_result() -> dict[str, Any]:
+        last = next((item.get("result") for item in reversed(observations) if item.get("result")), None) or {}
+        return {
+            "answer": str(last.get("answer") or "I ran out of the selected wait time before I could verify a complete answer."),
+            "confidence": "low",
+            "used_documents": list(last.get("used_documents") or []),
+            "citations": list(last.get("citations") or []),
+            "warnings": ["The selected wait budget expired before verification completed."],
+            "followup_questions": [], "insufficient_evidence": True, "memory_updates": [],
+            "timed_out": True, "retrieval_trace": last.get("retrieval_trace", {}),
+        }
 
     for step in range(1, max_tool_calls + 1):
         try:
+            planner_timeout = min(60.0, ensure_time())
             action = _plan_action(
                 query=query,
                 history=history,
                 memory=memory,
                 observations=observations,
+                checklist=checklist,
                 first_step=step == 1,
+                timeout=planner_timeout,
             )
         except Exception:
+            if remaining() <= 0:
+                final = timeout_result()
+                emit({"event": "run_timed_out", "reason": "planner_timeout", "step": step, "result": final})
+                return final
             action = {
                 "action": "manuals_rag" if step == 1 else "finish",
                 "query": query,
                 "rationale": "Planner fallback",
+                "checklist_updates": [],
             }
+        if _apply_checklist_updates(checklist, action.get("checklist_updates")):
+            emit({"event": "checklist_updated", "items": [dict(item) for item in checklist], "step": step})
         if action["action"] == "finish" and observations:
             needs_followup, followup_strategy = _requires_followup(query, observations, history)
             if needs_followup and step < max_tool_calls:
@@ -477,6 +595,16 @@ def run_react_agent(
                 break
         if action["action"] == "calculator":
             emit({"event": "tool_call_started", "tool": "calculator", "step": step, "input": action["query"]})
+            emit(
+                {
+                    "event": "react_plan_step",
+                    "step": step,
+                    "action": action["action"],
+                    "query": action["query"],
+                    "rationale": action["rationale"],
+                    "status": "selected",
+                }
+            )
             try:
                 value = _safe_calculate(action["query"])
                 observation = {"tool": "calculator", "input": action["query"], "status": "ok", "summary": str(value)}
@@ -521,13 +649,28 @@ def run_react_agent(
                 normalized = " ".join(rag_query.lower().split())
         seen_rag_queries.add(normalized)
         emit({"event": "tool_call_started", "tool": "manuals_rag", "step": step, "input": rag_query})
+        emit(
+            {
+                "event": "react_plan_step",
+                "step": step,
+                "action": action["action"],
+                "query": action["query"],
+                "rationale": action["rationale"],
+                "status": "selected",
+            }
+        )
 
         def relay(event: dict[str, Any]) -> None:
             emit({"event": "rag_tool_event", "tool": "manuals_rag", "step": step, "source": event})
 
         try:
+            ensure_time()
             result = rag_tool(rag_query, backend, relay)
         except Exception as error:
+            if remaining() <= 0:
+                final = timeout_result()
+                emit({"event": "run_timed_out", "reason": "tool_timeout", "step": step, "result": final})
+                return final
             observation = {
                 "tool": "manuals_rag",
                 "input": rag_query,
@@ -565,7 +708,23 @@ def run_react_agent(
             }
         )
 
-    final = _finalize(query=query, history=history, memory=memory, observations=observations)
+    emit(
+        {
+            "event": "answer_formulation_started",
+            "evidence_count": len([item for item in observations if item.get("result")]),
+            "search_count": len(tool_trace),
+        }
+    )
+    try:
+        final = _finalize(query=query, history=history, memory=memory, observations=observations, timeout=min(90.0, ensure_time()))
+        if settings.agent_evidence_gate_enabled:
+            final = gate_agent_answer(query, final, observations, timeout=min(45.0, ensure_time()))
+        if remaining() <= 0:
+            final = timeout_result()
+            emit({"event": "run_timed_out", "reason": "finalization_timeout", "result": final})
+    except AgentWaitBudgetExceeded:
+        final = timeout_result()
+        emit({"event": "run_timed_out", "reason": "finalization_timeout", "result": final})
     final["agent_trace"] = {
         "mode": "react",
         "backend": backend,
@@ -574,5 +733,13 @@ def run_react_agent(
         "rag_call_count": sum(1 for item in tool_trace if item["action"] == "manuals_rag"),
         "available_tools": ["manuals_rag", "calculator", "session_memory"],
     }
+    emit(
+        {
+            "event": "answer_formulation_completed",
+            "citation_count": len(final.get("citations") or []),
+            "insufficient_evidence": bool(final.get("insufficient_evidence")),
+            "timed_out": bool(final.get("timed_out")),
+        }
+    )
     emit({"event": "react_completed", "result": final, "trace": final["agent_trace"]})
     return final

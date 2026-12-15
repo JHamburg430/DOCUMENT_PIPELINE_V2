@@ -237,6 +237,10 @@
                 Maximum tool calls
                 <input id="agent-chat-max-tools" type="number" min="1" max="6" value="4" />
               </label>
+              <label>
+                Maximum wait (seconds)
+                <input id="agent-chat-max-wait" type="number" min="15" max="900" step="15" value="300" />
+              </label>
               <label class="inline-check agent-chat-memory-toggle">
                 <input id="agent-chat-memory-enabled" type="checkbox" checked />
                 <span>Use session memory</span>
@@ -342,10 +346,6 @@
             <button id="refresh-research-agent-matrix" type="button">Refresh</button>
           </div>
         </details>
-      </section>
-
-      <section id="search" class="tab-panel">
-        <section class="split">
         <details id="onsite-agent-eval" class="panel agent-matrix-panel evaluation-section evaluation-disclosure" open>
           <summary><span>Keyence Onsite Agent Evaluation</span><span id="onsite-agent-eval-status" class="status-pill">Not run</span></summary>
           <p class="muted">Source-anchored installation, setup, troubleshooting, and integration questions run through the same ReAct Agent endpoint as the Agent page. Both retrieval backends are scored for a grounded answer and a citation to the expected manual. This suite is separate from the existing matrices.</p>
@@ -358,6 +358,10 @@
           <div id="onsite-agent-eval-table" class="matrix-table-shell"></div>
           <div id="onsite-agent-eval-detail"></div>
         </details>
+      </section>
+
+      <section id="search" class="tab-panel">
+        <section class="split">
           <div class="panel">
             <h2>Search</h2>
             <label>

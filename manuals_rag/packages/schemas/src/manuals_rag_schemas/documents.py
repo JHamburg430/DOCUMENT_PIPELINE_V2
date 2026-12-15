@@ -101,6 +101,7 @@ class ReactAgentRequest(BaseModel):
     max_retrieval_hops: int = Field(default=6, ge=1, le=8)
     max_retrieval_seconds: float | None = Field(default=None, ge=5, le=300)
     max_tool_calls: int = Field(default=4, ge=1, le=6)
+    max_wait_seconds: int = Field(default=300, ge=15, le=900)
     session_id: str | None = Field(default=None, max_length=120)
     conversation_history: list[ConversationMessage] = Field(default_factory=list, max_length=12)
     session_memory: list[str] = Field(default_factory=list, max_length=20)

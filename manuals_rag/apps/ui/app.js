@@ -2,7 +2,7 @@ const API_BASE = "/api";
 const AUTH = "Bearer admin-token";
 const DEFAULT_CORPUS = "manuals_vendor_keyence";
 const STORAGE_KEY = "manuals-rag-last-eval-result";
-const ASSET_VERSION = "20260929-react-agent-sessions";
+const ASSET_VERSION = "20260930-react-agent-checklist";
 const EVALUATION_REALTIME_FIXTURE = "/fixtures/evaluation-realtime.json";
 const MATRIX_GENERATION_DEFAULTS_KEY = "manuals-rag-matrix-generation-defaults";
 const MATRIX_GENERATION_DEFAULT_NUM_CTX = "4096";
@@ -2903,7 +2903,12 @@ function agentEventLabel(event) {
     answer_completed: "Answer generated",
     run_completed: "Run complete",
     run_failed: "Run failed",
+    run_timed_out: "Wait budget reached",
     react_started: "ReAct loop started",
+    react_plan_step: "Plan step selected",
+    checklist_updated: "Lookup checklist updated",
+    answer_formulation_started: "Answer formulation started",
+    answer_formulation_completed: "Answer formulation complete",
     tool_call_started: "Tool call started",
     tool_call_completed: "Tool call completed",
     react_finish_selected: "Agent selected final answer",
@@ -2938,7 +2943,7 @@ function renderAgentRun(run) {
   const plan = run.plan || {};
   const hops = Object.values(run.hops || {});
   const trace = run.trace || {};
-  const statusClass = run.status === "completed" ? "pass" : run.status === "failed" ? "fail" : "running";
+  const statusClass = run.status === "completed" ? "pass" : ["failed", "timed_out"].includes(run.status) ? "fail" : "running";
   return `
     <article class="panel agent-run-card" data-agent-backend="${escapeHtml(run.backend)}">
       <div class="section-heading agent-run-heading">
@@ -3017,10 +3022,30 @@ function renderAgentLab() {
 
 function applyAgentEvent(run, event, shouldRender = true) {
   event.receivedAt ??= performance.now();
+  run.eventKeys ??= new Set();
+  const source = event.source || {};
+  const dedupeEvents = new Set([
+    "tool_call_started", "tool_call_completed", "react_plan_step",
+    "hop_started", "hop_completed", "recovery_scheduled",
+    "answer_formulation_started", "answer_formulation_completed",
+  ]);
+  if (dedupeEvents.has(event.event)) {
+    const key = [
+      event.event,
+      event.tool || "",
+      event.step || event.hop_id || "",
+      event.action || "",
+      event.input || event.query || source.query || "",
+      event.status || "",
+    ].join("|");
+    if (run.eventKeys.has(key)) return;
+    run.eventKeys.add(key);
+  }
   run.events.push(event);
   run.toolCalls ??= [];
   if (event.event === "tool_call_started") {
     run.toolCalls.push({ ...event, status: "running" });
+    run.phase = event.tool === "manuals_rag" ? "searching" : "evidence";
   }
   if (event.event === "tool_call_completed") {
     const call = [...run.toolCalls].reverse().find((item) => item.step === event.step && item.tool === event.tool);
@@ -3029,12 +3054,21 @@ function applyAgentEvent(run, event, shouldRender = true) {
   if (event.event === "rag_tool_event" && event.source) {
     applyAgentEvent(run, { ...event.source, receivedAt: event.receivedAt, toolStep: event.step }, false);
   }
+  if (event.event === "react_started") run.phase = "planning";
+  if (event.event === "checklist_updated") run.checklist = (event.items || []).map((item) => ({ ...item }));
+  if (event.event === "react_plan_step") {
+    run.planSteps ??= [];
+    run.planSteps.push(event);
+    run.phase = event.action === "manuals_rag" ? "searching" : "evidence";
+  }
   if (event.policy) run.policy = event.policy;
   if (event.event === "plan_completed") run.plan = event.plan;
   if (event.event === "hop_started") {
+    run.phase = "searching";
     run.hops[event.hop_id] = { ...event, status: "running", results: [] };
   }
   if (event.event === "hop_completed") {
+    run.phase = "evidence";
     run.hops[event.hop_id] = {
       ...(run.hops[event.hop_id] || {}),
       ...(event.ledger_entry || {}),
@@ -3049,14 +3083,25 @@ function applyAgentEvent(run, event, shouldRender = true) {
   }
   if (event.event === "retrieval_completed") run.trace = event.trace || {};
   if (event.event === "answer_completed") run.answer = event.answer;
+  if (event.event === "answer_formulation_started") run.phase = "synthesis";
+  if (event.event === "answer_formulation_completed") run.phase = "complete";
   if (event.event === "run_completed") {
     run.answer = event.result || run.answer;
     run.status = "completed";
+    run.phase = "complete";
     run.completedAt = event.receivedAt;
   }
   if (event.event === "run_failed") {
     run.status = "failed";
+    run.phase = "complete";
     run.error = event.error;
+    run.completedAt = event.receivedAt;
+  }
+  if (event.event === "run_timed_out") {
+    run.status = "timed_out";
+    run.phase = "complete";
+    run.error = event.reason || "The selected wait budget expired before verification completed.";
+    run.answer = event.result || run.answer;
     run.completedAt = event.receivedAt;
   }
   if (shouldRender) renderAgentLab();
@@ -3082,6 +3127,9 @@ function agentRunFromJob(job) {
     answer: null,
     error: snapshot.error || job?.error || null,
     toolCalls: [],
+    planSteps: [],
+    checklist: [],
+    phase: snapshot.status === "running" ? "planning" : "complete",
   };
   (snapshot.events || []).forEach((rawEvent) => {
     const event = { ...rawEvent };
@@ -3093,44 +3141,84 @@ function agentRunFromJob(job) {
   return run;
 }
 
+function agentChecklist(run) {
+  return run.checklist || [];
+}
+
+function renderAgentChecklist(run) {
+  const items = agentChecklist(run);
+  return `<section class="agent-checklist" aria-label="Agent checklist">
+    <div class="agent-section-heading"><h4>Lookup checklist</h4><span class="model-meta">${items.filter((item) => item.status === "completed").length}/${items.length} complete</span></div>
+    ${items.length ? `<ol>${items.map((item) => `<li class="${item.status}"><span class="agent-checklist-marker" aria-hidden="true">${item.status === "completed" ? "✓" : item.status === "in_progress" ? "…" : "·"}</span><div><strong>${escapeHtml(item.title || "Untitled task")}</strong>${item.search_query ? `<small>Search: ${escapeHtml(item.search_query)}</small>` : ""}</div><span class="agent-checklist-status">${escapeHtml(item.status.replace("_", " "))}</span></li>`).join("")}</ol>` : '<p class="muted">No additional lookup tasks identified yet.</p>'}
+  </section>`;
+}
+
 function renderAgentChatTrace(run) {
   if (!$('agent-chat-show-trace').checked) return "";
   const plan = run.plan || {};
   const hops = Object.values(run.hops || {});
   const toolCalls = run.toolCalls || [];
+  const planSteps = run.planSteps || [];
+  const phase = run.phase || (run.status === "running" ? "planning" : "complete");
+  const phases = [["planning", "Plan"], ["searching", "Search"], ["evidence", "Evidence"], ["synthesis", "Answer"]];
+  const phaseIndex = Math.max(0, phases.findIndex(([id]) => id === phase));
+  const searches = toolCalls.filter((call, index, all) => call.tool === "manuals_rag" && all.findIndex((candidate) => candidate.tool === call.tool && candidate.step === call.step && candidate.input === call.input) === index);
+  const evidenceKeys = new Set(hops.flatMap((hop) => (hop.results || []).map((result) => result.chunk_id || `${result.title || ""}|${result.content || ""}`)));
+  const evidenceCount = evidenceKeys.size;
+  const hopChains = Object.values(hops.reduce((chains, hop) => {
+    const rootId = String(hop.hop_id || "hop").split("_recovery")[0];
+    (chains[rootId] ||= []).push(hop);
+    return chains;
+  }, {}));
   return `
     <details class="agent-chat-trace" ${run.status === "running" ? "open" : ""}>
-      <summary>${run.status === "running" ? "Live retrieval trace" : "Retrieval trace"} · ${escapeHtml(agentBackendLabel(run.backend))}</summary>
+      <summary>${run.status === "running" ? "Live agent activity" : "Agent activity"} · ${escapeHtml(agentBackendLabel(run.backend))}</summary>
+      <div class="agent-phase-rail" aria-label="Agent progress">
+        ${phases.map(([id, label], index) => `<div class="agent-phase ${phase === id ? "current" : index < phaseIndex || phase === "complete" ? "complete" : "pending"}"><span class="agent-phase-dot">${index < phaseIndex || phase === "complete" ? "✓" : index + 1}</span><strong>${label}</strong></div>`).join("")}
+      </div>
+      ${renderAgentChecklist(run)}
+      <div class="agent-activity-summary"><span><strong>${planSteps.length}</strong> plan step${planSteps.length === 1 ? "" : "s"}</span><span><strong>${searches.length}</strong> search${searches.length === 1 ? "" : "es"}</span><span><strong>${evidenceCount}</strong> evidence item${evidenceCount === 1 ? "" : "s"}</span></div>
+      <section class="agent-chat-plan agent-chat-plan-steps"><h4>Planning</h4>${planSteps.length ? `<ol>${planSteps.map((step) => `<li><span class="agent-step-number">${escapeHtml(step.step)}</span><div><strong>${escapeHtml(step.action === "manuals_rag" ? "Search manuals" : step.action === "calculator" ? "Calculate" : "Finish")}</strong><small>${escapeHtml(step.query || step.rationale || "")}</small></div></li>`).join("")}</ol>` : '<p class="muted">Waiting for the planner…</p>'}</section>
       ${plan.hops?.length ? `
         <div class="agent-chat-plan">
           <strong>${escapeHtml(plan.mode || "retrieval plan")}</strong>
           <ol>${plan.hops.map((hop) => `<li>${escapeHtml(hop.objective || hop.query || hop.hop_id)} <span class="model-meta">${escapeHtml(hop.strategy || "")}</span></li>`).join("")}</ol>
         </div>
       ` : '<p class="muted">Waiting for the retrieval plan…</p>'}
-      <div class="agent-chat-tool-list">
-        ${toolCalls.map((call) => `
+      <section class="agent-search-section"><div class="agent-section-heading"><h4>Search lanes</h4><span class="model-meta">${searches.length} bounded retrieval call${searches.length === 1 ? "" : "s"}</span></div><div class="agent-chat-tool-list agent-search-lanes">
+        ${searches.map((call) => `
           <div class="agent-chat-tool ${call.status === "failed" ? "fail" : call.status === "completed" ? "pass" : ""}">
-            <strong>${escapeHtml(call.tool === "manuals_rag" ? "Manuals RAG" : "Calculator")}</strong>
-            <span>Call ${escapeHtml(call.step || "")}</span>
+            <strong><span class="agent-lane-dot"></span> Search ${escapeHtml(call.step || "")}</strong>
+            <span>${escapeHtml(call.status === "running" ? "Running" : call.status === "completed" ? "Collected" : call.status === "failed" ? "Failed" : "Queued")}</span>
             <small>${escapeHtml(call.input || call.observation || call.status || "")}</small>
           </div>
         `).join("") || '<div class="agent-chat-tool"><span>Preparing first Manuals RAG call…</span></div>'}
-      </div>
-      <div class="agent-chat-hop-strip">
-        ${hops.map((hop) => `
-          <div class="agent-chat-hop ${hop.sufficient === true ? "pass" : hop.sufficient === false ? "fail" : ""}">
-            <strong>${escapeHtml(hop.hop_id || "hop")}</strong>
-            <span>${escapeHtml(hop.strategy || hop.status || "pending")}</span>
-            <small>${escapeHtml(hop.executed_query || hop.query || hop.objective || "")}</small>
+      </div></section>
+      <section class="agent-evidence-section"><div class="agent-section-heading"><h4>Evidence collection</h4><span class="model-meta">${evidenceCount} unique item${evidenceCount === 1 ? "" : "s"} collected</span></div><div class="agent-chat-hop-strip">
+        ${hopChains.map((chain) => {
+          const primary = chain[0];
+          const strategies = chain.map((hop) => hop.strategy || hop.status || "pending").filter((value, index, all) => all.indexOf(value) === index);
+          const chainResults = new Set(chain.flatMap((hop) => (hop.results || []).map((result) => result.chunk_id || `${result.title || ""}|${result.content || ""}`)));
+          const latest = chain.at(-1);
+          return `
+          <div class="agent-chat-hop ${latest.sufficient === true ? "pass" : latest.sufficient === false ? "fail" : ""}">
+            <strong>${escapeHtml(primary.hop_id || "hop")}</strong>
+            <span>${escapeHtml(strategies.join(" → "))}</span>
+            <small>${escapeHtml(latest.executed_query || latest.query || latest.objective || "")} · ${chain.length} pass${chain.length === 1 ? "" : "es"} · ${chainResults.size} unique evidence</small>
           </div>
-        `).join("") || '<div class="agent-chat-hop"><span>Preparing retrieval…</span></div>'}
-      </div>
+          `;
+        }).join("") || '<div class="agent-chat-hop"><span>Preparing retrieval…</span></div>'}
+      </div></section>
+      <section class="agent-answer-stage ${phase === "synthesis" ? "current" : ""}"><div class="agent-section-heading"><h4>Answer formulation</h4><span class="model-meta">${phase === "synthesis" ? "Working from collected evidence…" : run.answer ? "Complete" : "Waiting"}</span></div></section>
       ${run.trace?.stop_reason ? `<p class="model-meta">${escapeHtml(run.trace.stop_reason)} · ${escapeHtml(run.trace.completed_hops?.length || 0)} hop(s) · ${Number(run.trace.duration_ms || 0).toFixed(0)} ms</p>` : ""}
     </details>
   `;
 }
 
 function agentUserError(message) {
+  if (/wait_budget|planner_timeout|tool_timeout|finalization_timeout/i.test(String(message || ""))) {
+    return "The selected wait time elapsed before the agent could finish verifying an answer.";
+  }
   if (/\b503\b|Service Unavailable/i.test(String(message || ""))) {
     return "Agent queries are currently unavailable. No answer was generated. Please try again after the service is available.";
   }
@@ -3253,8 +3341,8 @@ function hydrateAgentChatJob(job) {
   const active = ["queued", "running"].includes(job.status);
   $("agent-chat-send").disabled = active;
   const status = $("agent-chat-status");
-  status.textContent = active ? "Working" : run.status === "failed" ? "Failed" : "Ready";
-  status.className = `status-pill ${active ? "running" : run.status === "failed" ? "fail" : "pass"}`;
+  status.textContent = active ? "Working" : run.status === "failed" ? "Failed" : run.status === "timed_out" ? "Timed out" : "Ready";
+  status.className = `status-pill ${active ? "running" : ["failed", "timed_out"].includes(run.status) ? "fail" : "pass"}`;
   renderAgentChat();
 }
 
@@ -3344,6 +3432,7 @@ async function sendAgentChatMessage() {
       backends: [$("agent-chat-backend").value],
       max_retrieval_hops: Math.max(1, Math.min(8, Number($("agent-chat-max-hops").value || 6))),
       max_tool_calls: Math.max(1, Math.min(6, Number($("agent-chat-max-tools").value || 4))),
+      max_wait_seconds: Math.max(15, Math.min(900, Number($("agent-chat-max-wait").value || 300))),
       session_id: state.agentChat.sessionId,
       memory_enabled: $("agent-chat-memory-enabled").checked,
     });

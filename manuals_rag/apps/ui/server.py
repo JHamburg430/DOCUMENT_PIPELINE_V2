@@ -1824,6 +1824,7 @@ def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
         corpus_ids = [DEFAULT_CORPUS_ID]
     max_hops = _as_positive_int(payload.get("max_retrieval_hops"), 6, maximum=8)
     max_tool_calls = _as_positive_int(payload.get("max_tool_calls"), 4, maximum=6)
+    max_wait_seconds = _as_positive_int(payload.get("max_wait_seconds"), 300, minimum=15, maximum=900)
     memory_enabled = bool(payload.get("memory_enabled", True))
     session = _agent_chat_session(str(payload.get("session_id") or "")) if surface == "chat" else None
     with AGENT_LIVE_LOCK:
@@ -1842,6 +1843,7 @@ def _start_agent_live_job(payload: dict, *, surface: str = "lab") -> dict:
             "backends": backends,
             "max_retrieval_hops": max_hops,
             "max_tool_calls": max_tool_calls,
+            "max_wait_seconds": max_wait_seconds,
             "session_id": session["id"] if session else None,
             "memory_enabled": memory_enabled,
             "session_memory_count": len(session.get("memory") or []) if session else 0,
@@ -1919,6 +1921,9 @@ def _run_agent_live_backend(job_id: str, backend: str, request_payload: dict) ->
                     run["events"].append(event)
                     if event.get("event") == "run_completed":
                         run["status"] = "completed"
+                    elif event.get("event") == "run_timed_out":
+                        run["status"] = "timed_out"
+                        run["error"] = event.get("reason") or "The selected wait budget expired."
                     elif event.get("event") == "run_failed":
                         run["status"] = "failed"
                         run["error"] = event.get("error")
@@ -1985,6 +1990,7 @@ def _run_agent_live_job(job_id: str) -> None:
             "filters": {},
             "response_mode": "answer_with_citations",
             "max_retrieval_hops": job["max_retrieval_hops"],
+            "max_wait_seconds": job.get("max_wait_seconds", 300),
         }
         if job.get("surface") == "chat":
             session = _agent_chat_session(job.get("session_id"))
@@ -2018,7 +2024,7 @@ def _run_agent_live_job(job_id: str) -> None:
     with AGENT_LIVE_LOCK:
         job = AGENT_LIVE_JOBS[job_id]
         job["status"] = "completed" if all(
-            run.get("status") == "completed" for run in job["runs"].values()
+            run.get("status") in {"completed", "timed_out"} for run in job["runs"].values()
         ) else "failed"
         job["completed_at_epoch"] = completed_epoch
         job["completed_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(completed_epoch))

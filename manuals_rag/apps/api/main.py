@@ -38,7 +38,7 @@ from manuals_rag_answering.agentic_retrieval import (
     visual_evidence_unavailable_answer,
 )
 from manuals_rag_answering.generator import generate_answer, validate_answer
-from manuals_rag_answering.react_agent import run_react_agent
+from manuals_rag_answering.react_agent import AgentWaitBudgetExceeded, run_react_agent
 from manuals_rag_common.config import settings
 from manuals_rag_common.db import execute, fetch_all, fetch_one, json_dumps
 from manuals_rag_common.ids import sha256_bytes
@@ -1491,8 +1491,12 @@ def _stream_react_agent_events(request: ReactAgentRequest):
 
     def run() -> None:
         orchestrator = request.retrieval_orchestrator
+        started_at = perf_counter()
 
         def rag_tool(query: str, backend: str, relay) -> dict[str, Any]:
+            remaining = request.max_wait_seconds - (perf_counter() - started_at)
+            if remaining <= 5:
+                raise AgentWaitBudgetExceeded("The selected wait budget expired before retrieval started.")
             if query_requires_visual_evidence(query):
                 answer = visual_evidence_unavailable_answer(query).model_dump()
                 answer["retrieval_orchestrator"] = backend
@@ -1513,7 +1517,7 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                     "corpus_ids": request.corpus_ids,
                     "filters": request.filters,
                     "max_hops": request.max_retrieval_hops,
-                    "max_seconds": _agentic_max_seconds(request),
+                    "max_seconds": min(_agentic_max_seconds(request), max(5.0, remaining)),
                 }
             )
             retrieval_results = [
@@ -1527,6 +1531,17 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                 if result.get("sufficient", retrieval_trace.get("sufficient"))
                 else insufficient_agent_answer(query, retrieval_trace)
             ).model_dump()
+            if settings.agent_evidence_gate_enabled:
+                cited_ids = {
+                    str(citation.get("chunk_id") or "")
+                    for citation in answer.get("citations") or []
+                }
+                # Internal only: finalization needs the actual indexed passage,
+                # not just a prior answer's prose and an opaque citation ID.
+                answer["evidence_results"] = [
+                    item.model_dump() for item in retrieval_results
+                    if item.chunk_id in cited_ids
+                ]
             answer["retrieval_orchestrator"] = backend
             answer["retrieval_trace"] = retrieval_trace
             return answer
@@ -1540,6 +1555,7 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                     "retrieval_orchestrator": orchestrator,
                     "query": request.query,
                     "max_tool_calls": request.max_tool_calls,
+                    "max_wait_seconds": request.max_wait_seconds,
                 }
             )
             with QUERY_DURATION.labels("full").time(), capture_ollama_usage() as usage_events:
@@ -1550,12 +1566,14 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                     history=[item.model_dump() for item in request.conversation_history],
                     memory=request.session_memory,
                     max_tool_calls=request.max_tool_calls,
+                    max_wait_seconds=request.max_wait_seconds,
                     event_callback=emit,
                 )
             result["session_id"] = request.session_id
             result["cost"] = {**summarize_ollama_usage(usage_events), "measured": True}
             emit({"event": "answer_completed", "answer": result})
-            emit({"event": "run_completed", "result": result})
+            if not result.get("timed_out"):
+                emit({"event": "run_completed", "result": result})
         except Exception as error:
             _record_agentic_failure(orchestrator)
             emit({"event": "run_failed", "error": f"{error.__class__.__name__}: {error}"})

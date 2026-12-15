@@ -741,6 +741,159 @@ summary {
   border-top: 1px solid var(--line);
 }
 
+.agent-phase-rail {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+  margin: 14px 0;
+}
+
+.agent-phase {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.agent-phase.current { color: var(--accent); }
+.agent-phase.complete { color: var(--pass); }
+
+.agent-phase-dot {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border: 1px solid var(--line);
+  border-radius: 50%;
+  font-size: 0.7rem;
+  font-weight: 700;
+}
+
+.agent-phase.current .agent-phase-dot {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 14%, transparent);
+}
+
+.agent-checklist {
+  margin: 12px 0 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.agent-checklist ol {
+  display: grid;
+  gap: 6px;
+  margin: 8px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-checklist li {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 7px;
+  border-left: 3px solid transparent;
+}
+
+.agent-checklist li.in_progress {
+  border-left-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 8%, transparent);
+}
+
+.agent-checklist li.completed { color: var(--pass); }
+.agent-checklist li.pending { color: var(--muted); }
+.agent-checklist li div { display: grid; gap: 2px; min-width: 0; }
+.agent-checklist small { color: var(--muted); overflow-wrap: anywhere; }
+.agent-checklist-marker {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+  font-weight: 700;
+}
+.agent-checklist-status {
+  font-size: 0.7rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.agent-activity-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 8px 0 14px;
+}
+
+.agent-activity-summary span {
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  background: var(--bg);
+  font-size: 0.75rem;
+}
+
+.agent-chat-plan-steps h4,
+.agent-section-heading h4,
+.agent-answer-stage h4 { margin: 0; }
+
+.agent-chat-plan-steps ol {
+  display: grid;
+  gap: 7px;
+  margin: 9px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-chat-plan-steps li {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  padding: 7px 9px;
+  border-left: 3px solid var(--accent);
+  background: var(--bg);
+}
+
+.agent-chat-plan-steps li div { display: grid; gap: 2px; min-width: 0; }
+.agent-chat-plan-steps small { color: var(--muted); overflow-wrap: anywhere; }
+.agent-step-number { color: var(--muted); font-variant-numeric: tabular-nums; }
+
+.agent-section-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  margin: 12px 0 7px;
+}
+
+.agent-search-lanes { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
+.agent-lane-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 4px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+.agent-chat-tool.pass .agent-lane-dot { background: var(--pass); }
+.agent-chat-tool.fail .agent-lane-dot { background: var(--fail); }
+
+.agent-answer-stage {
+  margin-top: 12px;
+  padding-top: 4px;
+  border-top: 1px solid var(--line);
+}
+
+.agent-answer-stage.current .agent-section-heading { color: var(--accent); }
+
 .agent-chat-plan {
   margin-top: 12px;
 }
@@ -1532,6 +1685,8 @@ summary {
     grid-template-columns: 1fr;
     gap: 4px;
   }
+
+  .agent-phase-rail { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 
   .agent-query-field {
     grid-column: auto;
