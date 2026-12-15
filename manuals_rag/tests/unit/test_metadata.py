@@ -15,6 +15,7 @@ from manuals_rag_parsers.metadata import (
     _bisect_metadata_segments,
     _call_scoped_model,
     _deterministic_version_evidence,
+    _document_identity_statement_evidence,
     _expand_routing_identifiers,
     _expected_version_kinds,
     _family_identifiers_for_routing,
@@ -386,6 +387,36 @@ def test_explicit_software_version_fallback_is_grounded_but_not_applicability():
     assert evidence[0]["page_from"] == 66
 
 
+def test_explicit_software_version_fallback_accepts_table_cell_separator():
+    segments = [MetadataSourceSegment(
+        "NJ101-9000 | Sysmac Studio | Ver.1.15", 949, 949, ("Compatibility",)
+    )]
+    evidence = _deterministic_version_evidence(segments, {"software_version"})
+    assert [(item["subject"], item["value"], item["relation"]) for item in evidence] == [
+        ("Sysmac Studio", "1.15", "mentioned")
+    ]
+
+
+def test_software_version_fallback_rejects_nonsoftware_version_phrases():
+    segments = [
+        MetadataSourceSegment("Internet Protocol Version 4 (TCP/IPv4)", 68, 68),
+        MetadataSourceSegment("When used over 3 m, remove the filter.", 483, 483),
+    ]
+    assert _deterministic_version_evidence(segments, {"software_version"}) == []
+
+
+def test_software_version_object_row_is_recovered_as_neutral_evidence():
+    segments = [MetadataSourceSegment(
+        "0x100A | Software Version | Indicates the software version of this device. | STR | V1.00",
+        397,
+        397,
+    )]
+    evidence = _deterministic_version_evidence(segments, {"software_version"})
+    assert [(item["subject"], item["value"], item["relation"]) for item in evidence] == [
+        ("Software Version", "1.00", "mentioned")
+    ]
+
+
 def test_scoped_grounding_rejects_ungrounded_relationship_and_dimension_as_firmware():
     extraction = ScopedMetadataExtraction.model_validate({"entities": [
         {
@@ -464,6 +495,113 @@ def test_noisy_filename_title_is_replaced_by_grounded_opening_page_title(monkeyp
     assert len(title_evidence) == 1
     assert title_evidence[0]["page_from"] == 1
     assert title_evidence[0]["source"] == "opening_page_title"
+
+
+def test_datasheet_title_combines_standalone_model_and_kind_and_rejects_download_cta(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(
+            document_kind="datasheet",
+            title="Download CAD file or product manual for larger image/text and more detail.",
+        ),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("Data Sheet", 1, 1),
+            MetadataSourceSegment("Specifications", 1, 1),
+            MetadataSourceSegment("VJ-H500CX", 1, 1, ("VJ-H500CX",)),
+            MetadataSourceSegment(
+                "Download CAD file or product manual for larger image/text and more detail.",
+                2,
+                2,
+            ),
+        ],
+    )
+
+    assert metadata.title == "VJ-H500CX | Data Sheet"
+    assert metadata.product_model == "VJ-H500CX"
+
+
+def test_series_heading_combines_with_following_easy_configuration_manual(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="D48GB"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("LJ: X8000 Series - 3D", 1, 1),
+            MetadataSourceSegment("Easy Configuration Manual", 1, 1),
+            MetadataSourceSegment("EtherNet/IP Edition", 1, 1),
+            MetadataSourceSegment("D48GB", 1, 1),
+        ],
+    )
+
+    assert metadata.title == "LJ: X8000 Series - 3D | Easy Configuration Manual"
+    assert metadata.product_family == "LJ:X8000"
+    assert metadata.routing_product_models == ["LJ:X8000"]
+
+
+def test_product_heading_beats_compatible_model_bullet_as_catalog_title(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(
+            document_kind="parts_catalog",
+            title="■ SZ-V series integrated model",
+        ),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment(
+                "Robust Bracket to Safeguard SZ: V Laser Scanner from Impacts",
+                1,
+                1,
+            ),
+            MetadataSourceSegment("■ SZ-V series integrated model", 1, 1),
+        ],
+    )
+
+    assert metadata.title == "Robust Bracket to Safeguard SZ: V Laser Scanner from Impacts"
+
+
+def test_named_manual_cover_promotes_preceding_series_identity(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="Lua Script Manual"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("XG Series", 1, 1),
+            MetadataSourceSegment("Lua Script Manual", 1, 1),
+        ],
+    )
+
+    assert metadata.title == "XG Series | Lua Script Manual"
+    assert metadata.product_family == "XG"
+    assert metadata.routing_product_models == ["XG"]
 
 
 def test_title_selection_does_not_use_a_later_section_heading(monkeypatch):
@@ -574,6 +712,146 @@ def test_scoped_metadata_retries_json_errors_before_splitting(monkeypatch):
     assert calls == 3
 
 
+def test_scoped_metadata_accepts_candidate_kind_alias(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "entities": [
+                    {
+                        "value": "CV-X482",
+                        "candidate_kind": "product_model",
+                        "relation": "primary_product",
+                        "source_quote": "CV-X482 Vision System User Manual",
+                        "confidence": 0.93,
+                    }
+                ]
+            },
+            "{}",
+        ),
+    )
+
+    extraction = _call_scoped_model(
+        "manual.pdf",
+        [{"role": "user", "content": "text"}],
+        purpose="metadata_extraction.scoped_entities",
+    )
+
+    assert extraction.entities[0].kind == "product_model"
+
+
+def test_scoped_verifier_response_can_omit_advisory_confidence(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "entities": [
+                    {
+                        "value": "KV-X500",
+                        "kind": "product_model",
+                        "relation": "applies_to",
+                        "source_quote": "Model | KV-X500",
+                    }
+                ]
+            },
+            "{}",
+        ),
+    )
+
+    extraction = _call_scoped_model(
+        "manual.pdf",
+        [{"role": "user", "content": "text"}],
+        purpose="metadata_extraction.claim_verification",
+    )
+
+    assert extraction.entities[0].value == "KV-X500"
+    assert extraction.entities[0].confidence == 0.0
+
+
+def test_version_applicability_infers_explicit_missing_kind(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "entities": [
+                    {
+                        "version": "5.0",
+                        "relation": "applies_to",
+                        "subject": "CV-X controller",
+                        "source_quote": "The behavior varies with CV-X controller firmware version 5.0.",
+                        "confidence": 0.91,
+                    }
+                ]
+            },
+            "{}",
+        ),
+    )
+
+    extraction = _call_scoped_model(
+        "manual.pdf",
+        [{"role": "user", "content": "text"}],
+        purpose="metadata_extraction.version_applicability",
+    )
+
+    assert extraction.entities[0].value == "5.0"
+    assert extraction.entities[0].kind == "firmware_version"
+
+
+def test_version_applicability_does_not_guess_ambiguous_missing_kind(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "entities": [
+                    {
+                        "version": "5.0",
+                        "relation": "applies_to",
+                        "subject": "CV-X controller",
+                        "source_quote": "Version 5.0 is required.",
+                        "confidence": 0.91,
+                    }
+                ]
+            },
+            "{}",
+        ),
+    )
+
+    with pytest.raises(MetadataExtractionIncomplete):
+        _call_scoped_model(
+            "manual.pdf",
+            [{"role": "user", "content": "text"}],
+            purpose="metadata_extraction.version_applicability",
+        )
+
+
+def test_version_applicability_recovers_value_from_explicit_firmware_quote(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "entities": [
+                    {
+                        "kind": "firmware_version",
+                        "relation": "applies_to",
+                        "subject": "CV-X controller",
+                        "source_quote": "If the firmware version is earlier than 5.0, this setting is unavailable.",
+                        "confidence": 0.91,
+                    }
+                ]
+            },
+            "{}",
+        ),
+    )
+
+    extraction = _call_scoped_model(
+        "manual.pdf",
+        [{"role": "user", "content": "text"}],
+        purpose="metadata_extraction.version_applicability",
+    )
+
+    assert extraction.entities[0].value == "5.0"
+
+
 def test_version_bearing_batch_gets_focused_completeness_pass(monkeypatch):
     monkeypatch.setattr(
         "manuals_rag_parsers.metadata._extract_metadata_with_model",
@@ -628,6 +906,68 @@ def test_version_bearing_batch_gets_focused_completeness_pass(monkeypatch):
         item["kind"] == "software_version" and item["relation"] == "external_reference"
         for item in metadata.metadata_evidence
     )
+
+
+def test_firmware_version_signal_rejects_error_numbers_near_firmware_text():
+    assert _expected_version_kinds(
+        [
+            MetadataSourceSegment(
+                "12014 The firmware SD card is not inserted. Error 12012: output buffer full.",
+                1279,
+                1279,
+            )
+        ]
+    ) == set()
+
+
+def test_firmware_version_signal_does_not_consume_table_row_model_number():
+    assert _expected_version_kinds(
+        [
+            MetadataSourceSegment(
+                "Column headers: Firmware version; Row headers: KV-3000; Cell value: -",
+                874,
+                874,
+            )
+        ]
+    ) == set()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "The behavior change in LJ-V firmware Ver. 3.14 is now supported.",
+        "If the firmware version is earlier than 5.0, this setting is unavailable.",
+        "OS firmware level Series C, FRN 10 or later",
+    ],
+)
+def test_firmware_version_signal_requires_explicit_version_cue(text):
+    assert _expected_version_kinds([MetadataSourceSegment(text, 1, 1)]) == {"firmware_version"}
+
+
+@pytest.mark.parametrize(
+    ("text", "subject", "version"),
+    [
+        (
+            "The behavior change in LJ-V firmware Ver. 3.14 is now supported.",
+            "LJ-V",
+            "3.14",
+        ),
+        (
+            "OS firmware level Series C, FRN 10 or later",
+            "OS firmware",
+            "10",
+        ),
+    ],
+)
+def test_deterministic_firmware_recovery_requires_explicit_subject_pattern(text, subject, version):
+    evidence = _deterministic_version_evidence(
+        [MetadataSourceSegment(text, 1, 1)],
+        {"firmware_version"},
+    )
+
+    assert evidence[0]["subject"] == subject
+    assert evidence[0]["value"] == version
+    assert evidence[0]["relation"] == "mentioned"
 
 
 def test_unresolved_critical_version_batch_fails_instead_of_silently_degrading(monkeypatch):
@@ -1103,6 +1443,217 @@ def test_literal_deterministic_version_claim_survives_model_omission(monkeypatch
     assert calls == 1
     assert verified[0]["verification_status"] == "confirmed"
     assert verified[0]["confidence"] >= 0.8
+
+
+def test_literal_deterministic_table_version_claim_survives_model_omission(monkeypatch):
+    claims = reconcile_metadata_claims(
+        [
+            {
+                "value": "1.15",
+                "kind": "software_version",
+                "relation": "mentioned",
+                "subject": "Sysmac Studio",
+                "source_quote": "NJ101-9000 | Sysmac Studio | Ver.1.15",
+                "page_from": 949,
+                "grounded": True,
+                "source": "deterministic_explicit_version",
+            }
+        ]
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    verified = verify_metadata_claims(
+        "manual.pdf",
+        claims,
+        [MetadataSourceSegment("NJ101-9000 | Sysmac Studio | Ver.1.15", 949, 949)],
+    )
+
+    assert verified[0]["verification_status"] == "confirmed"
+
+
+def test_explicit_document_scope_and_copyright_identity_are_deterministic():
+    evidence = _document_identity_statement_evidence(
+        [
+            MetadataSourceSegment(
+                "All references in this document, unless otherwise stated, pertain to the CV-X482.",
+                6,
+                6,
+            ),
+            MetadataSourceSegment(
+                "Copyright (c) 2022 KEYENCE CORPORATION. All rights reserved.",
+                1306,
+                1306,
+            ),
+        ]
+    )
+
+    assert [(item["kind"], item["relation"], item["value"]) for item in evidence] == [
+        ("product_model", "primary_product", "CV-X482"),
+        ("company", "primary_manufacturer", "KEYENCE CORPORATION"),
+    ]
+
+
+def test_deterministic_document_identity_survives_model_omission(monkeypatch):
+    segments = [
+        MetadataSourceSegment("All references in this document pertain to the CV-X482.", 6, 6)
+    ]
+    claims = reconcile_metadata_claims(_document_identity_statement_evidence(segments))
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    verified = verify_metadata_claims("manual.pdf", claims, segments)
+
+    assert verified[0]["verification_status"] == "confirmed"
+
+
+def test_split_cover_blocks_form_title_and_primary_family_without_document_code(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="User's Manual"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("Vision Sensor", 1, 1),
+            MetadataSourceSegment("IV4 Series", 1, 1),
+            MetadataSourceSegment("User's Manual", 1, 1),
+            MetadataSourceSegment("K80GB", 1, 1),
+            MetadataSourceSegment("IV4 Series", 2, 2),
+            MetadataSourceSegment("IV4 Series", 3, 3),
+            MetadataSourceSegment("IV4 Series", 4, 4),
+            MetadataSourceSegment(
+                "Copyright (c) 2024 KEYENCE CORPORATION. All rights reserved.", 548, 548
+            ),
+        ],
+    )
+
+    assert metadata.title == "IV4 Series | User's Manual"
+    assert metadata.manufacturer == "KEYENCE CORPORATION"
+    assert metadata.product_family == "IV4"
+    assert metadata.routing_product_models == ["IV4"]
+    assert "K80GB" not in metadata.routing_product_models
+
+
+def test_copyright_footer_code_cannot_override_cover_family_or_manufacturer(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="User's Manual"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_scoped_metadata",
+        lambda filename, batch: [
+            {
+                "value": "K80GB",
+                "kind": "product_model",
+                "relation": "primary_product",
+                "source_quote": "Copyright (c) 2024 KEYENCE CORPORATION. All rights reserved. K80GB",
+                "page_from": 548,
+                "grounded": True,
+                "verification_status": "confirmed",
+                "confidence": 0.95,
+            },
+            {
+                "value": "KEYENCE",
+                "kind": "company",
+                "relation": "primary_manufacturer",
+                "source_quote": "KEYENCE warrants the Products to be free of defects.",
+                "page_from": 2,
+                "grounded": True,
+                "verification_status": "confirmed",
+                "confidence": 0.95,
+            },
+        ],
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.verify_metadata_claims",
+        lambda filename, claims, segments: [
+            {**claim, "verification_status": "confirmed", "confidence": 0.95}
+            for claim in claims
+        ],
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("Vision Sensor", 1, 1),
+            MetadataSourceSegment("IV4 Series", 1, 1),
+            MetadataSourceSegment("User's Manual", 1, 1),
+            MetadataSourceSegment("IV4 Series", 2, 2),
+            MetadataSourceSegment("IV4 Series", 3, 3),
+            MetadataSourceSegment("IV4 Series", 4, 4),
+            MetadataSourceSegment("KEYENCE warrants the Products to be free of defects.", 2, 2),
+            MetadataSourceSegment(
+                "Copyright (c) 2024 KEYENCE CORPORATION. All rights reserved. K80GB",
+                548,
+                548,
+            ),
+        ],
+    )
+
+    assert metadata.manufacturer == "KEYENCE CORPORATION"
+    assert metadata.product_family == "IV4"
+    assert metadata.product_model is None
+    assert metadata.routing_product_models == ["IV4"]
+    assert "K80GB" not in metadata.routing_product_models
+
+
+def test_models_repeated_across_opening_pages_route_without_model_verifier(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="brochure", title="NEW KV-X Series"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("NEW KV-X Series", 1, 1),
+            MetadataSourceSegment("KV-X500", 1, 1),
+            MetadataSourceSegment("KV-X500", 2, 2),
+            MetadataSourceSegment("KV-X500", 3, 3),
+            MetadataSourceSegment("KV-X500", 4, 4),
+        ],
+    )
+
+    assert "KV-X500" in metadata.routing_product_models
+    assert metadata.product_family == "KV-X"
+    assert metadata.product_model == "KV-X500"
+
+
+def test_multi_model_cover_routes_every_model_without_arbitrary_scalar(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="Instruction Manual"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "opaque_upload.pdf",
+        [
+            MetadataSourceSegment("Vision Sensor", 1, 1),
+            MetadataSourceSegment("IV4-400CA / IV4-500CA / IV4-600CA", 1, 1),
+            MetadataSourceSegment("Instruction Manual", 1, 1),
+        ],
+    )
+
+    assert metadata.product_model is None
+    assert metadata.routing_product_models == ["IV4-400CA", "IV4-500CA", "IV4-600CA"]
 
 
 def test_filename_prefix_collision_cannot_override_grounded_opening_title_identity(monkeypatch):
