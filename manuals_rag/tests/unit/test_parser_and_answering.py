@@ -4086,6 +4086,386 @@ def test_generate_answer_returns_menu_mapping_without_model(monkeypatch):
     assert trace["final_answer"]["answer_source"] == "deterministic_menu_mapping"
 
 
+def test_generate_answer_prefers_exact_serialized_menu_cell_over_adjacent_mapping(monkeypatch):
+    exact = SearchResult(
+        chunk_id="exact-menu-cell",
+        score=1.0,
+        title="XG-X manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[978],
+        section_path=["Standard Lighting Mode"],
+        content=(
+            "Column headers: Camera - Trigger - Light Configuration Settings (Page 7-205); "
+            "Row headers: Camera - Configuration (Page 7-205); Cell value: "
+            "Camera - Trigger - Light Configuration Settings (Page 7-205); Row: 0; Column: 0"
+        ),
+        metadata={"chunk_type": "table_record", "product_family": "XG-X Series"},
+    )
+    adjacent = SearchResult(
+        chunk_id="adjacent-menu-list",
+        score=0.9,
+        title="XG-X manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[978],
+        section_path=["Standard Lighting Mode"],
+        content=(
+            "Camera - Trigger - Light Configuration Settings (Page 7-205): "
+            "Line Camera Setting Navigation (Page 7-198); Simulation Image Capture (Page 7-213)"
+        ),
+        metadata={"chunk_type": "table_record", "product_family": "XG-X Series"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "For XG-X line-scan camera setup, what camera configuration area is used for trigger and light settings?",
+        [exact, adjacent],
+    )
+
+    assert "Camera - Trigger - Light Configuration Settings" in answer.answer
+    assert "Line Camera Setting Navigation" not in answer.answer
+    assert [citation["chunk_id"] for citation in answer.citations] == [exact.chunk_id]
+    assert trace["final_answer"]["answer_source"] == "deterministic_menu_mapping"
+
+
+def test_generate_answer_returns_configuration_area_label_without_model(monkeypatch):
+    result = SearchResult(
+        chunk_id="configuration-area",
+        score=0.9,
+        title="XG-X manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[978],
+        section_path=["Standard Lighting Mode"],
+        content=(
+            "Camera - Trigger - Light Configuration Settings (Page 7-205): "
+            "Simulation Image Capture (Page 7-213); Camera Settings (Page 7-206)"
+        ),
+        metadata={"chunk_type": "table_record", "product_family": "XG-X Series"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "For XG-X line-scan camera setup, what camera configuration area is used for trigger and light settings?",
+        [result],
+    )
+
+    assert answer.answer == "Camera - Trigger - Light Configuration Settings."
+    assert trace["final_answer"]["answer_source"] == "deterministic_menu_mapping"
+
+
+def test_generate_answer_bounds_configured_together_clause_without_model(monkeypatch):
+    result = SearchResult(
+        chunk_id="configured-together",
+        score=0.9,
+        title="CV-X manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[853],
+        section_path=["Multi-Capture"],
+        content=(
+            "Trigger Mode and Capture Interval can be configured together. "
+            "After configuration, save the program and restart the controller."
+        ),
+        metadata={"chunk_type": "atomic_text", "product_family": "CV-X Series"},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "For CV-X multi-capture, what settings can be configured together?",
+        [result],
+    )
+
+    assert answer.answer == "Trigger Mode and Capture Interval can be configured together."
+    assert "save" not in answer.answer.lower()
+    assert trace["final_answer"]["answer_source"] == "deterministic_configured_together"
+
+
+def test_generate_answer_serializes_one_confirmed_record_per_comparison_branch(monkeypatch):
+    left = SearchResult(
+        chunk_id="left-cell",
+        score=0.9,
+        title="LJ-S8000 manual",
+        document_version_id="v1",
+        source_document_id="left-doc",
+        pages=[10],
+        section_path=["Measured data"],
+        content="Column headers: Format; Row headers: ERRC; Cell value: UINT; Row: 2; Column: 3",
+        metadata={"chunk_type": "table_record", "product_model": "LJ-S8000", "agent_hops": ["side_1"]},
+    )
+    right = SearchResult(
+        chunk_id="right-cell",
+        score=0.9,
+        title="LJ-X8000 manual",
+        document_version_id="v1",
+        source_document_id="right-doc",
+        pages=[20],
+        section_path=["Measured data"],
+        content="Column headers: Format; Row headers: T1 Angle 1 MS/AB; Cell value: INT; Row: 4; Column: 3",
+        metadata={"chunk_type": "table_record", "product_model": "LJ-X8000", "agent_hops": ["side_2"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "For LJ-S8000 and LJ-X8000, compare the measured-data format for the ERRC error code with the T1 Angle 1 MS/AB value.",
+        [left, right],
+    )
+
+    assert "LJ-S8000 — Format: UINT" in answer.answer
+    assert "LJ-X8000 — Format: INT" in answer.answer
+    assert "ERRC" not in answer.answer
+    assert "T1 Angle" not in answer.answer
+    assert {citation["chunk_id"] for citation in answer.citations} == {"left-cell", "right-cell"}
+    assert trace["final_answer"]["answer_source"] == "deterministic_grounded_comparison"
+
+
+def test_generate_answer_selects_corrective_action_from_troubleshooting_comparison(monkeypatch):
+    left = SearchResult(
+        chunk_id="xg-sd-card",
+        score=0.9,
+        title="XG-X manual",
+        document_version_id="v1",
+        source_document_id="left-doc",
+        pages=[10],
+        section_path=["Troubleshooting"],
+        content=(
+            "Status: The SD card cannot be accessed because its format is unsupported.; "
+            "Corrective action: Replace the SD card with a supported card."
+        ),
+        metadata={"chunk_type": "table_record", "product_family": "XG-X", "agent_hops": ["side_1"]},
+    )
+    right = SearchResult(
+        chunk_id="cv-edge",
+        score=0.9,
+        title="CV-X482 manual",
+        document_version_id="v1",
+        source_document_id="right-doc",
+        pages=[20],
+        section_path=["Troubleshooting"],
+        content=(
+            "Status: The edge detection point ends halfway in the region.; "
+            "Corrective action: Increase the Max. Segments."
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "CV-X482", "agent_hops": ["side_2"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Compare the XG-X corrective action for an unsupported SD card access failure with the "
+        "CV-X482 corrective action when an edge detection point stops halfway through the region.",
+        [left, right],
+    )
+
+    assert "XG-X: Corrective action: Replace the SD card with a supported card." in answer.answer
+    assert "CV-X482: Corrective action: Increase the Max. Segments." in answer.answer
+    assert "edge detection point ends halfway" not in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_grounded_comparison"
+
+
+def test_generate_answer_omits_troubleshooting_message_from_cause_comparison(monkeypatch):
+    left = SearchResult(
+        chunk_id="vs-cause",
+        score=0.9,
+        title="VS manual",
+        document_version_id="v1",
+        source_document_id="vs-doc",
+        pages=[10],
+        section_path=["Errors"],
+        content=(
+            "Column headers: Cause; Row headers: Pattern Data; "
+            "Cell value: The format of the pattern data file is invalid.; Row: 4; Column: 3"
+        ),
+        metadata={"chunk_type": "table_record", "product_family": "VS Series", "agent_hops": ["side_1"]},
+    )
+    right = SearchResult(
+        chunk_id="iv-cause",
+        score=0.9,
+        title="IV-HG500CA manual",
+        document_version_id="v1",
+        source_document_id="iv-doc",
+        pages=[20],
+        section_path=["Errors"],
+        content=(
+            "Column headers: Cause; Row headers: Sensor internal memory reading has failed. "
+            "Turn on or initialize sensor.; Cell value: A memory read error occurred when the "
+            "sensor started.; Row: 2; Column: 1"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV-HG500CA", "agent_hops": ["side_2"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Compare the documented cause for a VS Series pattern data file being invalid with the "
+        "IV-HG500CA cause for a memory read error at sensor startup.",
+        [left, right],
+    )
+
+    assert "VS Series — Cause: The format of the pattern data file is invalid." in answer.answer
+    assert "IV-HG500CA — Cause: A memory read error occurred at sensor startup." in answer.answer
+    assert "Turn on or initialize sensor" not in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_grounded_comparison"
+
+
+def test_generate_answer_selects_matching_cause_from_headerless_error_rows(monkeypatch):
+    left = SearchResult(
+        chunk_id="vs-parent",
+        score=0.9,
+        title="VS manual",
+        document_version_id="v1",
+        source_document_id="vs-doc",
+        pages=[10],
+        section_path=["Errors"],
+        content=(
+            "21801 | The pattern data does not exist. | The set pattern data file does not exist.\n"
+            "21802 | The file format of the pattern data is invalid. | "
+            "The format of the pattern data file is invalid."
+        ),
+        metadata={"chunk_type": "section_window", "product_family": "VS Series", "agent_hops": ["side_1"]},
+    )
+    right = SearchResult(
+        chunk_id="iv-cause",
+        score=0.9,
+        title="IV4 manual",
+        document_version_id="v1",
+        source_document_id="iv-doc",
+        pages=[20],
+        section_path=["Errors"],
+        content=(
+            "Column headers: Cause; Row headers: Program switch; Cell value: An error occurred in "
+            "switching the advanced program at the time of startup or during operation.; Row: 5; Column: 1"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV4-G120", "agent_hops": ["side_2"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "Compare the VS Series cause for invalid pattern data with the IV4-G120 cause for an "
+        "advanced-program switching error at startup.",
+        [left, right],
+    )
+
+    assert "VS Series: Cause: The format of the pattern data file is invalid." in answer.answer
+    assert "does not exist" not in answer.answer
+    assert "IV4-G120 — Cause: An error occurred in switching the advanced program at the time of startup." in answer.answer
+    assert "during operation" not in answer.answer
+    assert trace["final_answer"]["answer_source"] == "deterministic_grounded_comparison"
+
+
+def test_generate_answer_keeps_distinct_records_when_one_result_has_both_hop_tags(monkeypatch):
+    broad = SearchResult(
+        chunk_id="iv4-cause",
+        score=0.95,
+        title="IV4 manual",
+        document_version_id="v1",
+        source_document_id="iv4-doc",
+        pages=[10],
+        section_path=["Errors"],
+        content=(
+            "Column headers: Cause; Row headers: ON; Cell value: A startup memory read error "
+            "occurred due to noise.; Row: 5; Column: 2"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV4-G600CA", "agent_hops": ["side_1", "side_2"]},
+    )
+    specific = SearchResult(
+        chunk_id="ivhg-cause",
+        score=0.9,
+        title="IV-HG manual",
+        document_version_id="v1",
+        source_document_id="ivhg-doc",
+        pages=[20],
+        section_path=["Errors"],
+        content=(
+            "Column headers: Cause; Row headers: Red > ON; Cell value: A memory read error "
+            "occurred when the sensor started.; Row: 4; Column: 2"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV-HG500CA", "agent_hops": ["side_1"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, _trace = generate_answer_with_trace(
+        "Compare the listed causes for startup memory read errors on IV-HG500CA and IV4-G600CA.",
+        [broad, specific],
+    )
+
+    assert {citation["chunk_id"] for citation in answer.citations} == {"iv4-cause", "ivhg-cause"}
+    assert "IV-HG500CA" in answer.answer
+    assert "IV4-G600CA" in answer.answer
+    assert "IV-HG Series" not in answer.answer
+    assert "startup" in answer.answer.lower()
+    assert "when the sensor started" not in answer.answer.lower()
+
+
+def test_generate_answer_handles_two_part_what_query_as_parallel_comparison(monkeypatch):
+    enclosure = SearchResult(
+        chunk_id="enclosure",
+        score=0.9,
+        title="IV4-G120 manual",
+        document_version_id="v1",
+        source_document_id="g120-doc",
+        pages=[10],
+        section_path=["Specifications"],
+        content=(
+            "Column headers: IV4-CU1; Row headers: Environmental resistance > Enclosure rating; "
+            "Cell value: IP67 *1; Row: 13; Column: 2"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV4-G120", "agent_hops": ["facet_1"]},
+    )
+    shock = SearchResult(
+        chunk_id="shock",
+        score=0.9,
+        title="IV4-G600CA manual",
+        document_version_id="v1",
+        source_document_id="g600-doc",
+        pages=[20],
+        section_path=["Specifications"],
+        content=(
+            "Column headers: IV4-CU1; Row headers: Environmental resistance > Shock resistance; "
+            "Cell value: 500 m/s 2, 6 different directions, 3 times for each; Row: 12; Column: 2"
+        ),
+        metadata={"chunk_type": "table_record", "product_model": "IV4-G600CA", "agent_hops": ["facet_2"]},
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.generator.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("model must not run")),
+    )
+
+    answer, trace = generate_answer_with_trace(
+        "For the IV4 controller, what enclosure rating is listed for IV4-CU1 in the IV4-G120 "
+        "manual, and what shock-resistance value is listed for IV4-CU1 in the IV4-G600CA documentation?",
+        [shock, enclosure],
+    )
+
+    assert "IP67" in answer.answer
+    assert "500 m/s 2" in answer.answer
+    assert {citation["chunk_id"] for citation in answer.citations} == {"enclosure", "shock"}
+    assert trace["final_answer"]["answer_source"] == "deterministic_grounded_comparison"
+
+
 def test_validate_answer_fallback_uses_matching_troubleshooting_row_from_parent_context():
     answer = AnswerResponse(
         answer=(

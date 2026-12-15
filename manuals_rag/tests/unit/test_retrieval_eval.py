@@ -14,6 +14,8 @@ from manuals_rag_evals.retrieval_eval import (
     score_answer_response,
     score_document_selection,
     score_search_results,
+    verify_question_answer_with_model,
+    verify_question_with_model,
     validate_eval_case,
     _parse_generated_queries,
     _parse_query_review,
@@ -1253,8 +1255,13 @@ def test_answer_response_scoring_can_use_llm_required_information_judge(monkeypa
     def fake_chat_json(**kwargs):
         return (
             {
-                "contains_required_information": True,
+                "verdict": "pass",
+                "question_answered": True,
+                "answer_supported": True,
+                "answer_complete": True,
+                "correct_abstention": False,
                 "missing_information": [],
+                "unsupported_claims": [],
                 "reason": "The answer states the required ON/OFF state.",
             },
             "{}",
@@ -1306,8 +1313,13 @@ def test_single_step_llm_judge_uses_complete_retrieved_source_chunk(monkeypatch)
         seen_payload.update(json.loads(kwargs["messages"][1]["content"]))
         return (
             {
-                "contains_required_information": True,
+                "verdict": "pass",
+                "question_answered": True,
+                "answer_supported": True,
+                "answer_complete": True,
+                "correct_abstention": False,
                 "missing_information": [],
+                "unsupported_claims": [],
                 "reason": "The requested remedy is complete.",
             },
             "{}",
@@ -1336,11 +1348,11 @@ def test_single_step_llm_judge_uses_complete_retrieved_source_chunk(monkeypatch)
         use_llm_required_info_judge=True,
     )
 
-    assert "Remedy: Update the firmware" in seen_payload["expected_evidence"]
+    assert "Remedy: Update the firmware" in seen_payload["source_evidence"]
     assert scored["passed"] is True
 
 
-def test_answer_response_scoring_accepts_explicit_llm_judge_boolean_alias(monkeypatch):
+def test_answer_response_scoring_rejects_llm_judge_boolean_alias(monkeypatch):
     case = RetrievalEvalCase(
         case_id="case-fan-replacement",
         query="How should a failed fan unit be corrected?",
@@ -1376,12 +1388,12 @@ def test_answer_response_scoring_accepts_explicit_llm_judge_boolean_alias(monkey
         use_llm_required_info_judge=True,
     )
 
-    assert scored["passed"] is True
-    assert scored["llm_required_information"]["passed"] is True
-    assert scored["llm_required_information"]["verdict_field"] == "is_correct"
+    assert scored["passed"] is False
+    assert scored["llm_required_information"]["checked"] is False
+    assert "llm_answer_verifier_unchecked" in scored["failure_reasons"]
 
 
-def test_malformed_llm_judge_response_does_not_override_term_score(monkeypatch):
+def test_malformed_llm_judge_response_fails_closed(monkeypatch):
     case = RetrievalEvalCase(
         case_id="case-fan-replacement",
         query="How should a failed fan unit be corrected?",
@@ -1417,13 +1429,186 @@ def test_malformed_llm_judge_response_does_not_override_term_score(monkeypatch):
         use_llm_required_info_judge=True,
     )
 
-    assert scored["passed"] is True
-    assert scored["term_check"]["passed"] is True
+    assert scored["passed"] is False
+    assert scored["term_check"]["passed"] is False
     assert scored["llm_required_information"]["checked"] is False
-    assert "omitted a boolean verdict" in scored["llm_required_information"]["error"]
+    assert "invalid fields" in scored["llm_required_information"]["error"]
+    assert "llm_answer_verifier_unchecked" in scored["failure_reasons"]
 
 
-def test_unexplained_negative_llm_judge_is_unchecked_for_supported_term_score(monkeypatch):
+def test_answer_verifier_retries_non_object_response(monkeypatch):
+    valid = {
+        "verdict": "pass",
+        "question_answered": True,
+        "answer_supported": True,
+        "answer_complete": True,
+        "correct_abstention": False,
+        "missing_information": [],
+        "unsupported_claims": [],
+        "reason": "The answer is complete and source-supported.",
+    }
+    responses = iter([([], "[]"), (valid, json.dumps(valid))])
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.chat_json",
+        lambda **_kwargs: next(responses),
+    )
+
+    result = verify_question_answer_with_model(
+        question="What voltage is required?",
+        answer="24 VDC.",
+        evidence="Power supply voltage: 24 VDC.",
+    )
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+
+
+def test_answer_verifier_accepts_singleton_object_array(monkeypatch):
+    valid = {
+        "verdict": "pass",
+        "question_answered": True,
+        "answer_supported": True,
+        "answer_complete": True,
+        "correct_abstention": False,
+        "missing_information": [],
+        "unsupported_claims": [],
+        "reason": "The answer is complete and source-supported.",
+    }
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.chat_json",
+        lambda **_kwargs: ([valid], json.dumps([valid])),
+    )
+
+    result = verify_question_answer_with_model(
+        question="What voltage is required?",
+        answer="24 VDC.",
+        evidence="Power supply voltage: 24 VDC.",
+    )
+
+    assert result["checked"] is True
+    assert result["passed"] is True
+
+
+def test_answer_verifier_retries_truncated_json(monkeypatch):
+    valid = {
+        "verdict": "fail",
+        "question_answered": True,
+        "answer_supported": False,
+        "answer_complete": True,
+        "correct_abstention": False,
+        "missing_information": [],
+        "unsupported_claims": ["The stated voltage is not in the source."],
+        "reason": "The answer gives the wrong voltage.",
+    }
+    calls = 0
+
+    def fake_chat_json(**_kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise json.JSONDecodeError("unterminated", "{", 1)
+        return valid, json.dumps(valid)
+
+    monkeypatch.setattr("manuals_rag_evals.retrieval_eval.chat_json", fake_chat_json)
+
+    result = verify_question_answer_with_model(
+        question="What voltage is required?",
+        answer="48 VDC.",
+        evidence="Power supply voltage: 24 VDC.",
+    )
+
+    assert calls == 2
+    assert result["checked"] is True
+    assert result["passed"] is False
+
+
+def test_answer_verifier_normalizes_private_checkmark_and_explains_literal_dash(monkeypatch):
+    captured = {}
+    valid = {
+        "verdict": "pass",
+        "question_answered": True,
+        "answer_supported": True,
+        "answer_complete": True,
+        "correct_abstention": False,
+        "missing_information": [],
+        "unsupported_claims": [],
+        "reason": "The literal table cell is reproduced exactly.",
+    }
+
+    def fake_chat_json(**kwargs):
+        captured.update(kwargs)
+        return valid, json.dumps(valid)
+
+    monkeypatch.setattr("manuals_rag_evals.retrieval_eval.chat_json", fake_chat_json)
+
+    verify_question_answer_with_model(
+        question="What are the Referenceable and Scaling Target values?",
+        answer="They are ✓ and -.",
+        evidence=(
+            "Column headers: Value; Row headers: Referenceable; Cell value: \uf0fc; Row: 1; Column: 2\n"
+            "Column headers: Value; Row headers: Scaling Target; Cell value: -; Row: 2; Column: 2"
+        ),
+    )
+
+    packet = json.loads(captured["messages"][1]["content"])
+    assert "\uf0fc" not in packet["source_evidence"]
+    assert "✓" in packet["source_evidence"]
+    assert "literal cell value is [-]" in packet["source_evidence"]
+    assert captured["temperature"] == 0.0
+    assert captured["seed"] == 430
+
+
+def test_question_verifier_requires_unique_oracle_binding(monkeypatch):
+    payload = {
+        "scope_supported": True,
+        "unambiguous": True,
+        "answer_present": True,
+        "evidence_binding_unique": False,
+        "defects": ["The question omits the row qualifier needed to select the intended record."],
+        "reason": "Several source rows match the broad wording.",
+    }
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.chat_json",
+        lambda **_kwargs: (payload, json.dumps(payload)),
+    )
+
+    result = verify_question_with_model(
+        question="What cause applies?",
+        evidence="Row A cause: noise. Row B cause: power loss.",
+        expected_outcome="answerable",
+    )
+
+    assert result["checked"] is True
+    assert result["evidence_binding_unique"] is False
+    assert result["passed"] is False
+
+
+def test_question_verifier_accepts_anchored_oracle_binding(monkeypatch):
+    payload = {
+        "scope_supported": True,
+        "unambiguous": True,
+        "answer_present": True,
+        "evidence_binding_unique": True,
+        "defects": [],
+        "reason": "The named row uniquely selects the supplied fact.",
+    }
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.chat_json",
+        lambda **_kwargs: (payload, json.dumps(payload)),
+    )
+
+    result = verify_question_with_model(
+        question="What cause applies to Row B?",
+        evidence="Row A cause: noise. Row B cause: power loss.",
+        expected_outcome="answerable",
+    )
+
+    assert result["checked"] is True
+    assert result["evidence_binding_unique"] is True
+    assert result["passed"] is True
+
+
+def test_unexplained_negative_llm_judge_fails_closed(monkeypatch):
     case = RetrievalEvalCase(
         case_id="case-width-mode",
         query="Which width extraction mode compares against the master image?",
@@ -1461,10 +1646,11 @@ def test_unexplained_negative_llm_judge_is_unchecked_for_supported_term_score(mo
         use_llm_required_info_judge=True,
     )
 
-    assert scored["passed"] is True
-    assert scored["term_check"]["passed"] is True
+    assert scored["passed"] is False
+    assert scored["term_check"]["passed"] is False
     assert scored["llm_required_information"]["checked"] is False
-    assert "without identifying missing information" in scored["llm_required_information"]["error"]
+    assert "invalid fields" in scored["llm_required_information"]["error"]
+    assert "llm_answer_verifier_unchecked" in scored["failure_reasons"]
 
 
 def test_why_answer_requires_causal_terms_from_expected_snippet():
@@ -1531,8 +1717,13 @@ def test_llm_judge_uses_aligned_retrieved_evidence_when_generated_snippet_is_tru
         seen_payload.update(json.loads(kwargs["messages"][1]["content"]))
         return (
             {
-                "contains_required_information": True,
+                "verdict": "pass",
+                "question_answered": True,
+                "answer_supported": True,
+                "answer_complete": True,
+                "correct_abstention": False,
                 "missing_information": [],
+                "unsupported_claims": [],
                 "reason": "The ratio is present.",
             },
             "{}",
@@ -1572,11 +1763,11 @@ def test_llm_judge_uses_aligned_retrieved_evidence_when_generated_snippet_is_tru
     )
 
     assert scored["passed"] is True
-    assert "registered outlines" in str(seen_payload["expected_evidence"])
-    assert "87.445" not in str(seen_payload["expected_evidence"])
+    assert "registered outlines" in str(seen_payload["source_evidence"])
+    assert "87.445" not in str(seen_payload["source_evidence"])
 
 
-def test_grounded_calculation_formula_overrides_unexplained_negative_judge(monkeypatch):
+def test_grounded_calculation_formula_does_not_override_unchecked_judge(monkeypatch):
     case = RetrievalEvalCase(
         case_id="match-degree-formula",
         query="How is the match degree percentage calculated for the CV-X482?",
@@ -1634,9 +1825,9 @@ def test_grounded_calculation_formula_overrides_unexplained_negative_judge(monke
         use_llm_required_info_judge=True,
     )
 
-    assert scored["passed"] is True
+    assert scored["passed"] is False
     assert scored["calculation_answer_support"]["passed"] is True
-    assert scored["term_check"]["llm_negative_overridden_by_calculation_support"] is True
+    assert "llm_answer_verifier_unchecked" in scored["failure_reasons"]
 
 
 def test_structural_table_labels_do_not_mask_missing_answer_content(monkeypatch):
@@ -1679,10 +1870,10 @@ def test_structural_table_labels_do_not_mask_missing_answer_content(monkeypatch)
 
     assert scored["passed"] is False
     assert scored["term_check"]["expected_terms"] == ["excessive"]
-    assert scored["failure_reasons"] == ["expected_terms_missing"]
+    assert scored["failure_reasons"] == ["expected_terms_missing", "llm_answer_verifier_unchecked"]
 
 
-def test_exact_expected_cell_overrides_false_llm_judge_and_prompt_uses_resolved_chunk(monkeypatch):
+def test_exact_expected_cell_does_not_override_strict_llm_judge_and_prompt_uses_resolved_chunk(monkeypatch):
     case = RetrievalEvalCase(
         case_id="case-fan-replacement",
         query="How should the fan error be corrected?",
@@ -1716,8 +1907,13 @@ def test_exact_expected_cell_overrides_false_llm_judge_and_prompt_uses_resolved_
         seen_payload.update(json.loads(kwargs["messages"][1]["content"]))
         return (
             {
-                "contains_required_information": False,
+                "verdict": "fail",
+                "question_answered": False,
+                "answer_supported": False,
+                "answer_complete": False,
+                "correct_abstention": False,
                 "missing_information": ["The corrective action is missing."],
+                "unsupported_claims": [],
                 "reason": "The answer does not provide the required corrective action.",
             },
             "{}",
@@ -1756,11 +1952,11 @@ def test_exact_expected_cell_overrides_false_llm_judge_and_prompt_uses_resolved_
         use_llm_required_info_judge=True,
     )
 
-    assert "Cell value: Replace the fan unit with CA-F100" in seen_payload["expected_evidence"]
-    assert scored["passed"] is True
+    assert "Cell value: Replace the fan unit with CA-F100" in seen_payload["source_evidence"]
+    assert scored["passed"] is False
     assert scored["exact_evidence_answer_support"]["passed"] is True
     assert scored["evidence_citation_support"]["passed"] is True
-    assert scored["term_check"]["llm_negative_overridden_by_exact_expected_evidence"] is True
+    assert "llm_answer_verifier_rejected" in scored["failure_reasons"]
 
 
 def test_exact_expected_cell_overrides_lossy_term_check_without_llm_judge():

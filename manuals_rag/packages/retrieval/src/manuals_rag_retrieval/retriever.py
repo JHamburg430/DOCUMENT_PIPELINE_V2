@@ -53,9 +53,12 @@ LEXICAL_TABLE_STOPWORDS = {
     "corrected",
     "correction",
     "could",
+    "does",
+    "entry",
     "error",
     "following",
     "please",
+    "represent",
     "series",
     "settings",
     "should",
@@ -152,6 +155,8 @@ class EvidenceSufficiency:
 LEXICAL_TABLE_FIELD_TERMS = {
     "average",
     "description",
+    "details",
+    "entry",
     "message",
     "model",
     "specified",
@@ -2084,9 +2089,19 @@ def _requested_mode_phrases(query: str) -> set[str]:
         phrase_text = re.sub(
             r"^(?:in|on|for|the)\s+", "", match.group(0), flags=re.IGNORECASE
         )
-        phrase = _compact_identifier(phrase_text)
-        if len(phrase) >= 5:
-            phrases.add(phrase)
+        variants = {phrase_text, re.sub(r"\s+(?:mode|type)\s*$", "", phrase_text)}
+        # A scoped query commonly prefixes the actual mode with a controller
+        # family ("CV-X multi-capture mode").  Preserve the original phrase
+        # for exact headings and also emit the mode-only variants so a table
+        # declaration such as "Capture Type | Multi-Capture" can align.
+        variants.update(
+            re.sub(r"^[a-z]{1,5}-[a-z0-9-]+\s+", "", variant)
+            for variant in list(variants)
+        )
+        for variant in variants:
+            phrase = _compact_identifier(variant)
+            if len(phrase) >= 5:
+                phrases.add(phrase)
     for match in re.finditer(
         r"\b(?:capture|trigger|lighting|processing)\s+(?:mode|type)\s*[:=]?\s*\[?([a-z0-9][a-z0-9_\-./ ]{2,50})\]?",
         lowered,
@@ -2100,7 +2115,7 @@ def _requested_mode_phrases(query: str) -> set[str]:
 def _declared_mode_phrases(text: str) -> set[str]:
     phrases: set[str] = set()
     for match in re.finditer(
-        r"\b(?:capture|trigger|lighting|processing)\s+(?:mode|type)\s*[:=]?\s*\(?\[?([A-Za-z0-9][A-Za-z0-9_\-./ ]{2,50}?)\]?\)?(?=[\n.;|)]|$)",
+        r"\b(?:capture|trigger|lighting|processing)\s+(?:mode|type)\s*[:=|]?\s*\(?\[?([A-Za-z0-9][A-Za-z0-9_\-./ ]{2,50}?)\]?\)?(?=[\n.;|)]|$)",
         text,
         flags=re.IGNORECASE,
     ):
@@ -4337,6 +4352,39 @@ def _attach_agent_strategy(results: list[SearchResult], strategy: str) -> list[S
     ]
 
 
+def _startup_temporal_query_variants(query: str) -> list[str]:
+    """Expand compact ``startup <fault>`` wording into manual-style prose.
+
+    Troubleshooting tables commonly serialize the same temporal relation as
+    ``when the sensor/device started``.  Preserve the original query for
+    ranking and add only bounded, meaning-equivalent search variants.
+    """
+    variants: list[str] = []
+    compact = re.sub(
+        r"\bstartup\s+(?P<fault>[a-z0-9][a-z0-9 -]*?)\s+(?P<scope>on|for)\s+",
+        lambda match: (
+            f"{match.group('fault').strip()} when the sensor started "
+            f"{match.group('scope')} "
+        ),
+        query,
+        count=1,
+        flags=re.I,
+    )
+    if compact != query:
+        variants.append(compact)
+
+    explicit = re.sub(
+        r"\bat\s+(?:sensor|device)\s+startup\b",
+        "when the sensor started",
+        query,
+        count=1,
+        flags=re.I,
+    )
+    if explicit != query and explicit not in variants:
+        variants.append(explicit)
+    return variants
+
+
 def retrieve_with_strategy(
     query: str,
     corpus_ids: list[str],
@@ -4382,9 +4430,39 @@ def retrieve_with_strategy(
         # so retain ordinary semantic and lexical candidates in the same fusion.
         dense = run_dense_search(store, query, corpus_ids, resolved_filters, limit=50)
         sparse = run_sparse_search(store, query, corpus_ids, resolved_filters, limit=50)
+        temporal_results: list[SearchResult] = []
+        for temporal_query in _startup_temporal_query_variants(query):
+            temporal_analysis = analyze_query(temporal_query)
+            temporal_results.extend(
+                run_table_search(store, temporal_query, corpus_ids, resolved_filters, limit=50)
+            )
+            temporal_results.extend(
+                run_table_lexical_search(
+                    temporal_query,
+                    corpus_ids,
+                    request_filters,
+                    temporal_analysis,
+                    limit=50,
+                )
+            )
+            temporal_results.extend(
+                run_contextual_lexical_search(
+                    temporal_query,
+                    corpus_ids,
+                    request_filters,
+                    temporal_analysis,
+                    limit=max(20, _contextual_lexical_limit(temporal_query)),
+                )
+            )
+            temporal_results.extend(
+                run_dense_search(store, temporal_query, corpus_ids, resolved_filters, limit=50)
+            )
+            temporal_results.extend(
+                run_sparse_search(store, temporal_query, corpus_ids, resolved_filters, limit=50)
+            )
         candidates = fuse_results(
             store,
-            [table, table_lexical, contextual, dense, sparse],
+            [table, table_lexical, contextual, dense, sparse, temporal_results],
             limit=50,
         )
     else:

@@ -1,9 +1,20 @@
 from manuals_rag_evals.agent_eval import (
     AGENT_EVALUATION_LAYERS,
+    _answer_contains_expected_term,
     _equivalent_chunk_ids,
     _result_preserves_expected_evidence,
     score_agent_run,
 )
+
+
+def test_grounded_answer_term_matching_accepts_narrow_operational_synonyms():
+    answer = "trigger input is only permitted while stopped and prohibited otherwise"
+
+    assert _answer_contains_expected_term(answer, "receiving")
+    assert _answer_contains_expected_term(answer, "allowed")
+    assert _answer_contains_expected_term(answer, "trigger")
+    assert _answer_contains_expected_term(answer, "prohibited")
+    assert not _answer_contains_expected_term(answer, "enabled")
 
 
 def test_structured_equivalence_accepts_cross_page_duplicate_cell():
@@ -102,6 +113,102 @@ def test_cross_document_equivalence_does_not_inherit_first_document_pages():
     assert _equivalent_chunk_ids(case, results)["expected-cause"] == {"equivalent-cause"}
 
 
+def test_graph_terms_and_facet_accept_same_document_aggregate_equivalent():
+    case = {
+        "source_document_id": "cvx-doc",
+        "expected_source_chunk_ids": ["expected-cell"],
+        "expected_evidence_graph": {
+            "mode": "single",
+            "category": "single_hop_control",
+            "nodes": [
+                {
+                    "node_id": "claim",
+                    "claim": "Find multi-capture trigger mode",
+                    "answer_facet": "multi-capture",
+                    "expected_chunk_ids": ["expected-cell"],
+                    "expected_terms": ["external", "trigger"],
+                }
+            ],
+            "answer_requires": ["claim"],
+        },
+    }
+    results = [
+        {
+            "chunk_id": "aggregate-table",
+            "source_document_id": "cvx-doc",
+            "content": (
+                "Capture Type | Multi-Capture Trigger Mode | "
+                "External trigger (using trigger 1 and trigger 2)"
+            ),
+            "metadata": {"chunk_type": "section_window"},
+        }
+    ]
+
+    assert _equivalent_chunk_ids(case, results)["expected-cell"] == {"aggregate-table"}
+
+
+def test_graph_facet_prevents_adjacent_mode_from_becoming_equivalent():
+    case = {
+        "source_document_id": "cvx-doc",
+        "expected_source_chunk_ids": ["expected-cell"],
+        "expected_evidence_graph": {
+            "mode": "single",
+            "category": "single_hop_control",
+            "nodes": [
+                {
+                    "node_id": "claim",
+                    "claim": "Find multi-capture trigger mode",
+                    "answer_facet": "multi-capture",
+                    "expected_chunk_ids": ["expected-cell"],
+                    "expected_terms": ["external", "trigger"],
+                }
+            ],
+            "answer_requires": ["claim"],
+        },
+    }
+    results = [
+        {
+            "chunk_id": "adjacent-3d",
+            "source_document_id": "cvx-doc",
+            "content": "Capture Type | 3D Capture Trigger Mode | External trigger 1 and trigger 2",
+            "metadata": {"chunk_type": "section_window"},
+        }
+    ]
+
+    assert _equivalent_chunk_ids(case, results)["expected-cell"] == set()
+
+
+def test_generic_fact_node_accepts_same_document_high_signal_equivalent():
+    case = {
+        "source_document_id": "xgx-doc",
+        "expected_source_chunk_ids": ["expected-fact"],
+        "expected_evidence_graph": {
+            "mode": "single",
+            "category": "single_hop_control",
+            "nodes": [
+                {
+                    "node_id": "claim",
+                    "claim": "Find configuration fact",
+                    "answer_facet": "fact",
+                    "expected_chunk_ids": ["expected-fact"],
+                    "expected_terms": ["camera", "trigger", "light", "configuration"],
+                }
+            ],
+            "answer_requires": ["claim"],
+        },
+    }
+    results = [
+        {
+            "chunk_id": "equivalent-fact",
+            "source_document_id": "xgx-doc",
+            "content": "Camera - Trigger - Light Configuration Settings",
+            "metadata": {"chunk_type": "section_window"},
+        }
+    ]
+
+    assert _equivalent_chunk_ids(case, results)["expected-fact"] == {"equivalent-fact"}
+
+
 def _case():
     return {
         "case_id": "dependent",
@@ -167,6 +274,47 @@ def test_agent_evaluation_separates_candidate_recall_from_final_context_retentio
 
     assert evaluation["cells"]["candidate_recall"]["status"] == "pass"
     assert evaluation["cells"]["document_retention"]["status"] == "fail"
+
+
+def test_insufficient_outcome_accepts_single_hop_plan_topology():
+    case = {
+        "case_id": "source-insufficient",
+        "query": "What direction does this heading require?",
+        "expected_evidence_graph": {
+            "mode": "dependent",
+            "category": "insufficient_source_evidence",
+            "expected_outcome": "insufficient",
+            "nodes": [
+                {"node_id": "heading", "claim": "Find heading", "required": False},
+                {
+                    "node_id": "missing_rule",
+                    "claim": "Find missing rule",
+                    "required": False,
+                    "depends_on": ["heading"],
+                },
+            ],
+            "answer_requires": [],
+        },
+    }
+    evaluation = score_agent_run(
+        case,
+        trace={
+            "sufficient": False,
+            "plan": {"mode": "single", "hops": [{"hop_id": "lookup", "depends_on": []}]},
+            "evidence_ledger": {
+                "lookup": {"required": True, "sufficient": False, "strategy": "sparse"}
+            },
+            "cost": {},
+        },
+        results=[],
+        answer={
+            "answer": "The available source is insufficient to establish the direction.",
+            "citations": [],
+            "insufficient_evidence": True,
+        },
+    )
+
+    assert evaluation["cells"]["hop_dependencies"]["status"] == "pass"
 
 
 def _quantity_case():

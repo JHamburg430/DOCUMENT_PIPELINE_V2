@@ -36,6 +36,26 @@ def test_stage_capture_persists_ranked_bounded_evidence():
     assert snapshots[0]["results"][0]["evidence_truncated"] is True
 
 
+def test_startup_temporal_query_variants_preserve_fault_and_product_scope():
+    variants = retriever._startup_temporal_query_variants(
+        "What are the listed causes for startup memory read errors on IV-HG500CA?"
+    )
+
+    assert variants == [
+        "What are the listed causes for memory read errors when the sensor started on IV-HG500CA?"
+    ]
+
+
+def test_startup_temporal_query_variants_expand_explicit_sensor_startup():
+    variants = retriever._startup_temporal_query_variants(
+        "What is the cause for a memory read error at sensor startup on IV-HG500CA?"
+    )
+
+    assert variants == [
+        "What is the cause for a memory read error when the sensor started on IV-HG500CA?"
+    ]
+
+
 def test_measurement_promotion_keeps_locally_bound_mode_value_after_rerank():
     generic = SearchResult(
         chunk_id="utility-cap-time",
@@ -716,6 +736,21 @@ def test_query_analysis_marks_listed_value_table_path_questions_as_structured_lo
 
     assert "structured_lookup" in analysis.query_types
     assert "configuration" in analysis.query_types
+
+
+@pytest.mark.parametrize(
+    "query",
+    [
+        "For LJ-X8000, what is the Form of measured data for the T1 Angle 1 MS/AB value?",
+        "For SV2, what is the Details entry for symptom monitoring supported data types?",
+        "For LJ-S8000 data tables, what is the Details entry for the Index UINT entry?",
+        "For LJ-X8000, what does PMSR DC2LAR represent?",
+    ],
+)
+def test_query_analysis_marks_structured_table_subquestions_as_structured_lookup(query):
+    analysis = analyze_query(query)
+
+    assert "structured_lookup" in analysis.query_types
     assert "table_record" in analysis.preferred_chunk_types
 
 
@@ -2169,7 +2204,16 @@ def test_requested_mode_phrases_excludes_hyphenated_product_and_camera_terms():
         "In Standard Lighting Mode, use the XG-X line-scan camera."
     )
 
-    assert phrases == {"standardlightingmode"}
+    assert phrases == {"standardlighting", "standardlightingmode"}
+
+
+def test_requested_mode_phrases_emit_mode_only_variant_after_product_scope():
+    phrases = retriever._requested_mode_phrases(
+        "For CV-X multi-capture mode, what trigger mode uses external triggers 1 and 2?"
+    )
+
+    assert "multicapture" in phrases
+    assert "multicapturemode" in phrases
 
 
 def test_assemble_context_uses_nearest_table_row_group_for_table_cells(monkeypatch):
@@ -3533,6 +3577,7 @@ def test_retrieve_uses_metadata_document_selection_before_chunk_search(monkeypat
             return QdrantStore.fuse_rrf(result_sets, limit=limit, k=k)
 
     monkeypatch.setattr(retriever, "QdrantStore", FakeStore)
+    monkeypatch.setattr(retriever, "run_contextual_lexical_search", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(retriever, "run_special_search", lambda *args, **kwargs: [])
     monkeypatch.setattr(retriever, "enrich_candidates_for_rerank", lambda results, *_args, **_kwargs: results)
     monkeypatch.setattr(retriever, "rerank_results", lambda results, *_args, **_kwargs: results)

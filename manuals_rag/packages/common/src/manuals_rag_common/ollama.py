@@ -121,6 +121,8 @@ def _chat_options(
     num_predict: int | None = None,
     num_ctx: int | None = None,
     num_batch: int | None = None,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     family = model_family(model)
     if family == "qwen":
@@ -134,6 +136,10 @@ def _chat_options(
             options["num_ctx"] = num_ctx
         if num_batch is not None:
             options["num_batch"] = num_batch
+        if temperature is not None:
+            options["temperature"] = temperature
+        if seed is not None:
+            options["seed"] = seed
         return options
     if json_mode:
         options = {"temperature": 0.0}
@@ -145,6 +151,10 @@ def _chat_options(
         options["num_ctx"] = num_ctx
     if num_batch is not None:
         options["num_batch"] = num_batch
+    if temperature is not None:
+        options["temperature"] = temperature
+    if seed is not None:
+        options["seed"] = seed
     return options
 
 
@@ -159,6 +169,8 @@ def build_chat_payload(
     num_predict: int | None = None,
     num_ctx: int | None = None,
     num_batch: int | None = None,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model,
@@ -170,6 +182,8 @@ def build_chat_payload(
             num_predict=num_predict,
             num_ctx=num_ctx,
             num_batch=num_batch,
+            temperature=temperature,
+            seed=seed,
         ),
     }
     if keep_alive is not None:
@@ -281,6 +295,8 @@ def _post_chat(
     num_predict: int | None = None,
     num_ctx: int | None = None,
     num_batch: int | None = None,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> dict[str, Any]:
     loaded_before = sorted(_loaded_models(client))
     request_payload = build_chat_payload(
@@ -292,6 +308,8 @@ def _post_chat(
         num_predict=num_predict,
         num_ctx=num_ctx,
         num_batch=num_batch,
+        temperature=temperature,
+        seed=seed,
     )
     _record_call(
         {
@@ -417,6 +435,8 @@ def chat_json(
     num_predict: int | None = None,
     num_ctx: int | None = None,
     num_batch: int | None = None,
+    temperature: float | None = None,
+    seed: int | None = None,
 ) -> tuple[dict[str, Any] | list[Any], str]:
     with httpx.Client(base_url=settings.ollama_url, timeout=load_timeout) as client:
         ensure_model_loaded(
@@ -442,6 +462,8 @@ def chat_json(
                 num_predict=num_predict,
                 num_ctx=num_ctx,
                 num_batch=num_batch,
+                temperature=temperature,
+                seed=seed,
             )
         except Exception as exc:
             if isinstance(exc, httpx.TimeoutException):
@@ -473,6 +495,8 @@ def chat_json(
                 num_predict=num_predict,
                 num_ctx=num_ctx,
                 num_batch=num_batch,
+                temperature=temperature,
+                seed=seed,
             )
     content = extract_chat_content(body)
     if not content.strip():

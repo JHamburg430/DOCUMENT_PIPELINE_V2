@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 import time
@@ -11,6 +12,338 @@ import httpx
 
 from manuals_rag_common.config import settings
 from manuals_rag_common.ollama import chat_json
+
+
+ANSWER_VERIFIER_SCHEMA_VERSION = "manuals-rag-answer-verifier-v1"
+QUESTION_VERIFIER_SCHEMA_VERSION = "manuals-rag-question-verifier-v1"
+
+
+def _clarify_serialized_table_evidence(evidence: str) -> str:
+    """Append literal table-cell interpretations without changing source facts."""
+
+    # Some manuals encode a check mark with a private-use Wingdings glyph.  The
+    # answering path normalizes that glyph for readable output, so give the
+    # verifier the same semantic representation instead of treating the
+    # typography change as a factual mismatch.
+    evidence = evidence.replace("\uf0fc", "✓")
+    interpretations = []
+    for match in re.finditer(
+        r"Column headers:\s*(?P<columns>.*?);\s*Row headers:\s*(?P<rows>.*?);\s*"
+        r"Cell value:\s*(?P<value>.*?);\s*Row:\s*(?P<row>\d+);\s*Column:\s*(?P<column>\d+)",
+        evidence,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        interpretations.append(
+            "Authoritative serialized-table interpretation: "
+            f"at row headers [{match.group('rows').strip()}] and column headers "
+            f"[{match.group('columns').strip()}], the literal cell value is "
+            f"[{match.group('value').strip()}]. There is no hidden value behind this field."
+        )
+    if not interpretations:
+        return evidence
+    return evidence + "\n\n" + "\n".join(interpretations)
+
+
+def verify_question_answer_with_model(
+    *,
+    question: str,
+    answer: str,
+    evidence: str,
+    expected_outcome: str = "answerable",
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Strictly verify a manuals answer against source evidence.
+
+    This verifier is intentionally fail-closed.  A valid result must satisfy the
+    complete schema; aliases, omitted fields, and contradictory verdicts are
+    rejected instead of being interpreted as a pass.
+    """
+
+    normalized_outcome = str(expected_outcome or "answerable").strip().lower()
+    if normalized_outcome not in {"answerable", "insufficient"}:
+        raise ValueError(f"unsupported expected outcome: {expected_outcome!r}")
+    selected_model = str(model or settings.ollama_eval_model)
+    normalized_evidence = _clarify_serialized_table_evidence(str(evidence).strip())
+    verifier_input = {
+        "question": str(question).strip(),
+        "expected_outcome": normalized_outcome,
+        "source_evidence": normalized_evidence[:12000],
+        "answer": str(answer).strip()[:6000],
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "verdict": {"type": "string", "enum": ["pass", "fail"]},
+            "question_answered": {"type": "boolean"},
+            "answer_supported": {"type": "boolean"},
+            "answer_complete": {"type": "boolean"},
+            "correct_abstention": {"type": "boolean"},
+            "missing_information": {"type": "array", "items": {"type": "string"}},
+            "unsupported_claims": {"type": "array", "items": {"type": "string"}},
+            "reason": {"type": "string"},
+        },
+        "required": [
+            "verdict",
+            "question_answered",
+            "answer_supported",
+            "answer_complete",
+            "correct_abstention",
+            "missing_information",
+            "unsupported_claims",
+            "reason",
+        ],
+    }
+    messages = [
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict manuals question-answer verifier. Use only the supplied source evidence. "
+                    "For expected_outcome=answerable, pass only if the answer directly answers every part of the question, "
+                    "is factually consistent with the evidence, contains no unsupported operational claim, and is complete. "
+                    "A correct fact plus an incorrect extra fact must fail. Reversed polarity, wrong numbers/models/units, "
+                    "missing conditions, missing requested subparts, or invented procedures must fail. "
+                    "Manuals evidence may be serialized from tables. Treat an explicit 'Cell value: X' as the authoritative "
+                    "value at the accompanying row/column coordinates, even when X looks like a label, symbol, check mark, "
+                    "dash, or short phrase. Do not invent a hidden numeric value behind that cell. Source title and metadata "
+                    "in the evidence packet establish product/model scope; the answer need not repeat that scope. A concise "
+                    "answer that accurately restates the serialized cell is complete when the question asks for that cell. "
+                    "A literal dash is itself a complete cell value; do not require the answer to expand it to 'N/A' or infer "
+                    "another meaning. The check-mark glyphs U+F0FC and U+2713 are equivalent display forms. Correct extra "
+                    "row or column labels from the same serialized table are permitted context; fail extra content only when "
+                    "it is unsupported, contradictory, operational, or unrelated. Row and column headers identify the cell "
+                    "but are not required in the answer unless the question asks for them. Semantically faithful paraphrases "
+                    "of a cell value are permitted; punctuation, bullet glyphs, and list formatting are not factual claims. "
+                    "This semantic-equivalence rule has priority over requests elsewhere in the evidence packet to treat a "
+                    "cell value as literal: 'literal' prevents inventing a hidden value, but does not require verbatim wording "
+                    "or typography. Never fail an otherwise supported answer solely because it changes y, bullet, separator, "
+                    "line-break, capitalization, or wording that preserves the same meaning. "
+                    "For comparison questions, evaluate each requested scope/value pair independently and treat the order of "
+                    "those pairs as irrelevant. Reversing the presentation order of two otherwise identical supported facts "
+                    "must not change the verdict. "
+                    "For expected_outcome=insufficient, pass only when the answer clearly abstains because the evidence is "
+                    "ambiguous or insufficient and does not present a disputed value as fact. A concise source-centered "
+                    "statement that the available manual evidence is ambiguous or insufficient is a complete abstention; "
+                    "the answer need not enumerate missing fields or conflicting values unless the question asks for that "
+                    "explanation. For that outcome, a correct abstention has question_answered=false, "
+                    "correct_abstention=true, and verdict=pass even when missing_information is non-empty. Apply these exact "
+                    "decision rules: answerable passes only when question_answered, answer_supported, and answer_complete are "
+                    "all true and both issue lists are empty; insufficient passes exactly when correct_abstention is true. "
+                    "Return the exact JSON schema."
+                ),
+            },
+            {"role": "user", "content": json.dumps(verifier_input, ensure_ascii=True)},
+        ]
+    required_types = {
+        "verdict": str,
+        "question_answered": bool,
+        "answer_supported": bool,
+        "answer_complete": bool,
+        "correct_abstention": bool,
+        "missing_information": list,
+        "unsupported_claims": list,
+        "reason": str,
+    }
+    payload: dict[str, Any] | None = None
+    raw_response = ""
+    attempt_errors: list[str] = []
+    for _attempt in range(3):
+        try:
+            candidate, raw_response = chat_json(
+                model=selected_model,
+                purpose="eval_answer_verifier",
+                think=False,
+                timeout=180.0,
+                num_predict=520,
+                temperature=0.0,
+                seed=430,
+                json_schema=schema,
+                messages=messages,
+            )
+            # A few local structured-output runs wrap the one requested object
+            # in a singleton JSON array despite an object schema.  This is a
+            # transport-shape defect, not an ambiguous verdict, so unwrap only
+            # the lossless singleton-object form and continue to validate every
+            # required field fail-closed.
+            if (
+                isinstance(candidate, list)
+                and len(candidate) == 1
+                and isinstance(candidate[0], dict)
+            ):
+                candidate = candidate[0]
+            if not isinstance(candidate, dict):
+                raise ValueError(
+                    "answer verifier response must be a JSON object, got "
+                    f"{type(candidate).__name__}"
+                )
+            malformed = [
+                key
+                for key, expected_type in required_types.items()
+                if not isinstance(candidate.get(key), expected_type)
+            ]
+            if malformed:
+                preview = raw_response.strip().replace("\n", " ")[:240]
+                raise ValueError(
+                    f"answer verifier response has invalid fields {malformed}: "
+                    f"{preview or '<empty>'}"
+                )
+            payload = candidate
+            break
+        except (json.JSONDecodeError, TypeError, AttributeError, ValueError) as exc:
+            attempt_errors.append(f"{type(exc).__name__}: {exc}")
+    if payload is None:
+        raise ValueError(
+            "answer verifier failed after 3 malformed responses: "
+            + " | ".join(attempt_errors)
+        )
+    verdict = str(payload["verdict"]).lower()
+    if verdict not in {"pass", "fail"}:
+        raise ValueError(f"answer verifier returned invalid verdict: {verdict!r}")
+    logical_pass = (
+        bool(payload["correct_abstention"])
+        if normalized_outcome == "insufficient"
+        else bool(payload["question_answered"])
+        and bool(payload["answer_supported"])
+        and bool(payload["answer_complete"])
+        and not payload["missing_information"]
+        and not payload["unsupported_claims"]
+    )
+    if (verdict == "pass") != logical_pass:
+        raise ValueError(
+            "answer verifier returned a self-contradictory verdict: "
+            + json.dumps(payload, sort_keys=True)[:800]
+        )
+    if verdict == "fail" and not (payload["reason"].strip() or payload["missing_information"] or payload["unsupported_claims"]):
+        raise ValueError("answer verifier failed without an explanation")
+    return {
+        "schema_version": ANSWER_VERIFIER_SCHEMA_VERSION,
+        "checked": True,
+        "provider": "ollama",
+        "model": selected_model,
+        "input_sha256": hashlib.sha256(json.dumps(verifier_input, sort_keys=True).encode()).hexdigest(),
+        "passed": verdict == "pass",
+        **payload,
+    }
+
+
+def verify_question_with_model(
+    *,
+    question: str,
+    evidence: str,
+    expected_outcome: str = "answerable",
+    model: str | None = None,
+) -> dict[str, Any]:
+    """Verify that a benchmark question is source-backed and correctly labelled."""
+
+    normalized_outcome = str(expected_outcome or "answerable").strip().lower()
+    if normalized_outcome not in {"answerable", "insufficient"}:
+        raise ValueError(f"unsupported expected outcome: {expected_outcome!r}")
+    selected_model = str(model or settings.ollama_eval_model)
+    verifier_input = {
+        "question": str(question).strip(),
+        "expected_outcome": normalized_outcome,
+        "source_evidence": _clarify_serialized_table_evidence(str(evidence).strip())[:12000],
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "scope_supported": {"type": "boolean"},
+            "unambiguous": {"type": "boolean"},
+            "answer_present": {"type": "boolean"},
+            "evidence_binding_unique": {"type": "boolean"},
+            "defects": {"type": "array", "items": {"type": "string"}},
+            "reason": {"type": "string"},
+        },
+        "required": [
+            "scope_supported",
+            "unambiguous",
+            "answer_present",
+            "evidence_binding_unique",
+            "defects",
+            "reason",
+        ],
+    }
+    payload, raw_response = chat_json(
+        model=selected_model,
+        purpose="eval_question_verifier",
+        think=False,
+        timeout=180.0,
+        num_predict=700,
+        temperature=0.0,
+        seed=430,
+        json_schema=schema,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a strict manuals benchmark-question verifier. Use only the supplied evidence packet. "
+                    "Source-record metadata establishes product/model scope. Explicit serialized table cell values are "
+                    "authoritative. For expected_outcome=answerable, pass only if the question has one clear interpretation, "
+                    "all named scope is supported, and the evidence contains the complete answer rather than merely pointing "
+                    "to another missing section. For expected_outcome=insufficient, pass only if the evidence genuinely makes "
+                    "the question ambiguous, contradictory, or unanswerable as written. A question that asks for two facts "
+                    "passes when both are present; the evidence need only contain the source facts, not a prewritten comparative "
+                    "sentence. NEVER fail a compare question merely because the evidence does not already contain a synthesized "
+                    "comparison sentence: if both requested source facts are present, a grounded answer can compare them. Literal "
+                    "serialized cell values such as a check mark or dash are valid complete answers when the "
+                    "question asks what that exact cell contains; do not reinterpret them as missing placeholders. Descriptors "
+                    "such as straight or right-angle are valid orientation answers when attached to the identified cable. A "
+                    "singular question such as 'what value applies?' is ambiguous when the "
+                    "evidence gives different values for different modes/conditions and the question names none of them; do "
+                    "not treat listing all possible values as a unique answer. This is benchmark-oracle validation, so also "
+                    "set evidence_binding_unique=false when the question omits a row, message, mode, condition, or other "
+                    "qualifier needed to select the intended evidence record. A broad question is not oracle-aligned merely "
+                    "because a respondent could list every potentially matching record. For comparisons, each requested "
+                    "scope must uniquely bind the intended fact, unless the question explicitly asks for all matching facts. "
+                    "If the packet labels both a benchmark-intended record and a competing relevant record that the question "
+                    "does not distinguish, evidence_binding_unique must be false. "
+                    "Conversely, when the question literally names the intended row/message label and the competing record "
+                    "has a different label, that exact label distinguishes the intended record and must not be rejected merely "
+                    "because the competing record is shown. "
+                    "Set evidence_binding_unique=true when the wording names enough scope and row/message qualifiers to select "
+                    "the supplied source facts without guessing. A title, heading, warning label, cross-reference, or section "
+                    "name is not the answer to a question asking "
+                    "for the underlying instruction, value, cause, or caution unless that underlying content is also present. "
+                    "When the question explicitly asks for the title or heading label itself, the literal title or heading is "
+                    "a complete answer to that requested subpart. "
+                    "Evaluate scope_supported, unambiguous, answer_present, and evidence_binding_unique independently and list "
+                    "concrete defects. The caller derives whether the expected outcome "
+                    "is correct from those factual fields; do not return a verdict or an expected-outcome judgment."
+                ),
+            },
+            {"role": "user", "content": json.dumps(verifier_input, ensure_ascii=True)},
+        ],
+    )
+    required_types = {
+        "scope_supported": bool,
+        "unambiguous": bool,
+        "answer_present": bool,
+        "evidence_binding_unique": bool,
+        "defects": list,
+        "reason": str,
+    }
+    malformed = [key for key, expected_type in required_types.items() if not isinstance(payload.get(key), expected_type)]
+    if malformed:
+        preview = raw_response.strip().replace("\n", " ")[:240]
+        raise ValueError(f"question verifier response has invalid fields {malformed}: {preview or '<empty>'}")
+    answerable = (
+        bool(payload["scope_supported"])
+        and bool(payload["unambiguous"])
+        and bool(payload["answer_present"])
+        and bool(payload["evidence_binding_unique"])
+    )
+    expected_outcome_correct = answerable if normalized_outcome == "answerable" else not answerable
+    logical_pass = expected_outcome_correct
+    return {
+        "schema_version": QUESTION_VERIFIER_SCHEMA_VERSION,
+        "checked": True,
+        "provider": "ollama",
+        "model": selected_model,
+        "input_sha256": hashlib.sha256(json.dumps(verifier_input, sort_keys=True).encode()).hexdigest(),
+        **payload,
+        "expected_outcome_correct": expected_outcome_correct,
+        "passed": logical_pass,
+        "verdict": "pass" if logical_pass else "fail",
+    }
 
 
 STOPWORDS = {
@@ -4833,83 +5166,17 @@ def _llm_required_information_judgment(
             )
             if overlap >= 2 and not current_chunk_match:
                 evidence_text = candidate_text
-    schema = {
-        "type": "object",
-        "properties": {
-            "contains_required_information": {"type": "boolean"},
-            "missing_information": {"type": "array", "items": {"type": "string"}},
-            "reason": {"type": "string"},
-        },
-        "required": ["contains_required_information", "missing_information", "reason"],
-    }
-    payload, raw_response = chat_json(
-        model=settings.ollama_eval_model,
-        purpose="eval_answer_required_information",
-        think=False,
-        timeout=120.0,
-        num_predict=360,
-        json_schema=schema,
-        messages=[
-            {
-                "role": "system",
-                "content": (
-                    "You are grading whether an answer contains the information needed to answer a manuals question. "
-                    "Use only the expected evidence as the factual reference and the question as the scope. "
-                    "Expected terms are retrieval/generation anchors, not a checklist: do not require a table header, "
-                    "error code, or other anchor that the question does not ask the answer to repeat. "
-                    "Return JSON only, using the exact schema field contains_required_information. "
-                    "Mark it true only when the answer gives all operational facts requested by the question, even if wording differs."
-                ),
-            },
-            {
-                "role": "user",
-                "content": json.dumps(
-                    {
-                        "question": case.query,
-                        "expected_source_filename": case.source_filename,
-                        "expected_terms": expected_terms,
-                        "required_material_terms": material_terms,
-                        "expected_evidence": evidence_text[:5000],
-                        "answer": answer_text[:5000],
-                    },
-                    ensure_ascii=True,
-                ),
-            },
-        ],
+    verdict = verify_question_answer_with_model(
+        question=case.query,
+        answer=answer_text,
+        evidence=evidence_text,
+        expected_outcome="answerable",
     )
-    verdict_field = "contains_required_information"
-    verdict = payload.get(verdict_field)
-    if not isinstance(verdict, bool):
-        # Some local models ignore the requested schema name and emit a familiar
-        # boolean grading alias. Accept only explicit booleans; never turn a
-        # malformed or empty judge response into a false answer evaluation.
-        for alias in ("is_correct", "passed", "answer_contains_required_information"):
-            alias_verdict = payload.get(alias)
-            if isinstance(alias_verdict, bool):
-                verdict_field = alias
-                verdict = alias_verdict
-                break
-    if not isinstance(verdict, bool):
-        preview = raw_response.strip().replace("\n", " ")[:240]
-        raise ValueError(f"answer judge response omitted a boolean verdict: {preview or '<empty>'}")
-    missing_information = payload.get("missing_information")
-    if not isinstance(missing_information, list):
-        missing_information = []
-    reason = str(payload.get("reason") or "").strip()
-    if verdict is False and not missing_information and not reason:
-        # A negative verdict with neither missing facts nor an explanation is
-        # internally inconsistent. Treat it like a malformed response so a
-        # fully supported deterministic score is not converted into a false
-        # failure by an opaque local-model glitch.
-        raise ValueError("answer judge rejected the answer without identifying missing information")
     return {
-        "checked": True,
-        "provider": "ollama",
-        "model": settings.ollama_eval_model,
-        "passed": verdict,
-        "verdict_field": verdict_field,
-        "missing_information": list(missing_information),
-        "reason": reason,
+        **verdict,
+        "verdict_field": "verdict",
+        "expected_terms": expected_terms,
+        "required_material_terms": material_terms,
     }
 
 
@@ -5049,21 +5316,10 @@ def score_answer_response(
             if llm_required_info.get("checked"):
                 terms["llm_judged"] = True
                 terms["llm_required_information"] = llm_required_info
-                if llm_required_info.get("passed"):
-                    terms["passed"] = True
-                elif exact_evidence_answer_support.get("passed"):
-                    terms["llm_negative_overridden_by_exact_expected_evidence"] = True
-                    terms["passed"] = True
-                elif calculation_answer_support.get("passed"):
-                    terms["llm_negative_overridden_by_calculation_support"] = True
-                    terms["passed"] = True
-                else:
-                    terms["passed"] = False
+                terms["passed"] = bool(llm_required_info.get("passed"))
         except Exception as exc:
             llm_required_info = {"checked": False, "error": f"{exc.__class__.__name__}: {exc}"}
-            if calculation_answer_support.get("passed"):
-                terms["llm_negative_overridden_by_calculation_support"] = True
-                terms["passed"] = True
+            terms["passed"] = False
     citation_fidelity = _answer_citation_fidelity(answer, retrieved_results)
     evidence_citation_support = _expected_evidence_citation_support(case, answer, retrieved_results)
     equivalent_answer_support = [
@@ -5116,6 +5372,10 @@ def score_answer_response(
         failure_reasons.append("expected_document_not_cited_or_used")
     if not terms["passed"]:
         failure_reasons.append("expected_terms_missing")
+    if use_llm_required_info_judge and not llm_required_info.get("checked"):
+        failure_reasons.append("llm_answer_verifier_unchecked")
+    elif use_llm_required_info_judge and not llm_required_info.get("passed"):
+        failure_reasons.append("llm_answer_verifier_rejected")
     if not citation_fidelity["passed"]:
         failure_reasons.append("unsupported_citation_quote")
     if not evidence_citation_support["passed"]:

@@ -1196,6 +1196,15 @@ def _is_comparison_query(query: str) -> bool:
         or re.search(r"\bdifferences?\s+between\b", query, flags=re.IGNORECASE)
         or re.search(r"\b(?:how|what)\b.+\b(?:differ|differs)\s+from\b", query, flags=re.IGNORECASE)
         or re.search(r"\bwhat\s+(?:is|are)\b.+\band what\s+(?:is|are)\b", query, flags=re.IGNORECASE)
+        # "What caused it, and what should I do?" is a single
+        # troubleshooting request, not a comparison.  The broader pattern is
+        # still useful for paired factual questions, but the conventional
+        # action-request forms belong to the troubleshooting path.
+        or re.search(
+            r"\bwhat\b.+?,\s*and\s+what\b(?!\s+(?:should|must|can|do)\b)",
+            query,
+            flags=re.IGNORECASE,
+        )
     )
 
 
@@ -1295,6 +1304,24 @@ def _concise_menu_mapping_answer(
     if not re.search(r"\b(?:what|which)\b", query, flags=re.I):
         return "", []
 
+    # For an explicit menu/navigation-area question, a serialized table cell is
+    # more authoritative than an adjacent rendered menu list.  Keep this narrow:
+    # ordinary specification-table questions have more precise extractors later
+    # in the pipeline and must not be short-circuited here.
+    asks_mapping_area = bool(
+        re.search(
+            r"\b(?:menu|navigation|configuration\s+area|settings?\s+(?:area|screen)|"
+            r"where\b.{0,100}\b(?:configured|set\s+up))\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+    )
+    if asks_mapping_area:
+        for result in results[:10]:
+            direct_cell = _focused_labeled_table_cell_answer_text(query, result)
+            if direct_cell:
+                return direct_cell, [result]
+
     def terms(text: str) -> set[str]:
         output: set[str] = set()
         for token in re.findall(r"[a-z0-9]+", text.lower()):
@@ -1322,7 +1349,7 @@ def _concise_menu_mapping_answer(
         item_terms = terms(mapping.group("item"))
         if len(label_terms.intersection(query_terms)) < min(4, len(label_terms)):
             continue
-        if len(item_terms.intersection(query_terms)) < min(3, len(item_terms)):
+        if not asks_mapping_area and len(item_terms.intersection(query_terms)) < min(3, len(item_terms)):
             continue
         label = re.sub(r"\s*\(Page\s+[^)]+\)", "", mapping.group("label"), flags=re.I).strip()
         item = re.sub(r"\s*\(Page\s+[^)]+\)", "", mapping.group("item"), flags=re.I).strip()
@@ -1332,7 +1359,168 @@ def _concise_menu_mapping_answer(
     _item_score, _label_score, _index, label, item, result = max(
         candidates, key=lambda candidate: candidate[:3]
     )
+    if re.search(r"\b(?:configuration|settings?)\s+area\b", query, flags=re.I):
+        return f"{label}.", [result]
     return f"{item} is listed under {label}.", [result]
+
+
+def _concise_configured_together_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Extract the bounded source clause for a configured-together question."""
+    if not re.search(r"\bwhat\b.+\bcan\s+be\s+configured\s+together\b", query, flags=re.I):
+        return "", []
+    query_terms = _material_claim_terms(query).difference(
+        {"can", "configured", "for", "the", "together", "what"}
+    )
+    candidates: list[tuple[int, int, str, SearchResult]] = []
+    for result_index, result in enumerate(results[:12]):
+        if not result_matches_requested_mode(result, query):
+            continue
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        for match in re.finditer(
+            r"(?P<clause>[^.;:]{12,420}\bcan\s+be\s+configured\s+together\b)",
+            evidence,
+            flags=re.I,
+        ):
+            clause = match.group("clause").strip(" -|:;")
+            overlap = len(query_terms.intersection(_material_claim_terms(clause)))
+            # The question can intentionally ask for the unknown setting names
+            # ("what settings can be configured together?").  In that shape
+            # there is no expected lexical overlap beyond the scoped manual and
+            # the exact relation itself, so the bounded source clause is enough.
+            candidates.append((overlap, -result_index, clause, result))
+    if not candidates:
+        return "", []
+    _overlap, _index, clause, result = max(candidates, key=lambda item: item[:2])
+    return f"{clause}.", [result]
+
+
+def _concise_grounded_comparison_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Serialize one independently confirmed source record per comparison branch."""
+    if not _is_comparison_query(query):
+        return "", []
+    candidates_by_hop: dict[str, list[SearchResult]] = {}
+    for result in results:
+        for hop_id in (result.metadata or {}).get("agent_hops") or []:
+            hop = str(hop_id)
+            if hop:
+                candidates_by_hop.setdefault(hop, []).append(result)
+    # A broadly retrieved record can be tagged to multiple branches. Assign
+    # constrained branches first and avoid reusing a record when a distinct
+    # branch-specific candidate exists, preserving one source record per claim.
+    selected_by_hop: dict[str, SearchResult] = {}
+    used_chunk_ids: set[str] = set()
+    for hop, candidates in sorted(candidates_by_hop.items(), key=lambda item: len(item[1])):
+        selected = next(
+            (candidate for candidate in candidates if candidate.chunk_id not in used_chunk_ids),
+            candidates[0],
+        )
+        selected_by_hop[hop] = selected
+        used_chunk_ids.add(selected.chunk_id)
+    selected = [selected_by_hop[hop] for hop in candidates_by_hop if hop in selected_by_hop]
+    if len(selected) < 2:
+        return "", []
+
+    lines: list[str] = []
+    for result in selected:
+        evidence = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        cell = re.search(
+            r"Column\s+headers:\s*(?P<column>.*?);\s*Row\s+headers:\s*(?P<row>.*?);\s*"
+            r"Cell\s+value:\s*(?P<value>.*?)(?:;\s*Row:\s*\d+|$)",
+            evidence,
+            flags=re.I | re.S,
+        )
+        setting = re.search(
+            r"Setting\s+item:\s*(?P<row>.*?);\s*Settings:\s*(?P<value>.*)$",
+            evidence,
+            flags=re.I | re.S,
+        )
+        metadata = result.metadata or {}
+        query_identity = re.sub(r"[^a-z0-9]", "", query.lower())
+        scope_candidates = [
+            str(metadata.get("product_model") or "").strip(),
+            str(metadata.get("product_family") or "").strip(),
+        ]
+        matched_scopes = [
+            scope_candidate
+            for scope_candidate in scope_candidates
+            if scope_candidate
+            and re.sub(r"[^a-z0-9]", "", scope_candidate.lower()) in query_identity
+        ]
+        scope = (
+            max(matched_scopes, key=lambda value: len(re.sub(r"[^a-z0-9]", "", value)))
+            if matched_scopes
+            else str(metadata.get("product_family") or metadata.get("product_model") or result.title).strip()
+        )
+        if cell:
+            row = cell.group("row").strip()
+            column = cell.group("column").strip()
+            value = cell.group("value").strip().replace("\uf0fc", "✓")
+            if re.search(r"\b(?:at\s+(?:the\s+time\s+of\s+)?|sensor\s+)?startup\b", query, flags=re.I):
+                value = re.sub(
+                    r"\bwhen\s+the\s+(?:sensor|device)\s+started\b",
+                    "at sensor startup",
+                    value,
+                    flags=re.I,
+                )
+                value = re.sub(
+                    r"\s+or\s+during\s+operation(?=[.;]|$)",
+                    "",
+                    value,
+                    flags=re.I,
+                )
+            # Comparison questions already name the requested coordinates.  A
+            # retrieved row label can be a value-equivalent sibling coordinate
+            # or a symptom/message containing unrelated instructions.  Emit
+            # only the confirmed field and value so the answer stays bounded to
+            # the requested fact while the citation retains the full coordinate.
+            lines.append(f"{scope} — {column}: {value}")
+        elif setting:
+            lines.append(
+                f"{scope} — {setting.group('row').strip()}: {setting.group('value').strip()}"
+            )
+        else:
+            fallback = ""
+            if _is_troubleshooting_query(query):
+                fields = _troubleshooting_fields(_fallback_answer_text(result))
+                if re.search(
+                    r"\b(?:corrective\s+actions?|remed(?:y|ies)|corrections?|fix(?:ed)?)\b",
+                    query,
+                    flags=re.IGNORECASE,
+                ):
+                    action = (
+                        fields.get("corrective action")
+                        or fields.get("remedy")
+                        or fields.get("solution")
+                    )
+                    if action:
+                        fallback = f"Corrective action: {action}"
+                rows: list[tuple[int, int, str]] = []
+                query_terms = _material_claim_terms(query).difference(
+                    {"cause", "causes", "compare", "documented", "for", "the", "with"}
+                )
+                for index, line in enumerate(_fallback_answer_text(result).splitlines()):
+                    cells = [cell.strip() for cell in line.split("|")]
+                    if len(cells) < 3 or not all(cells[:3]):
+                        continue
+                    overlap = len(query_terms.intersection(_material_claim_terms(" ".join(cells[:2]))))
+                    rows.append((overlap, -index, cells[2]))
+                if rows and not fallback:
+                    overlap, _index, value = max(rows, key=lambda item: item[:2])
+                    if overlap >= 2:
+                        fallback = f"Cause: {value.strip()}"
+            if not fallback:
+                fallback = _concise_general_fallback_answer(query, result)
+            if fallback:
+                lines.append(f"{scope}: {fallback}")
+    if len(lines) != len(selected):
+        return "", []
+    return "\n".join(lines), selected
 
 
 def _concise_scoped_yes_no_answer(
@@ -1340,7 +1528,11 @@ def _concise_scoped_yes_no_answer(
     results: list[SearchResult],
 ) -> tuple[str, list[SearchResult]]:
     """Return the directly matching source sentence for a scoped ``can`` query."""
-    if not re.search(r"^\s*for\s+.+?,\s*can\b", query, flags=re.I):
+    if not re.search(
+        r"^\s*for\s+.+?,\s*(?:can\b|(?:is|are)\b.+\ballowed\b)",
+        query,
+        flags=re.I,
+    ):
         return "", []
     def canonical(term: str) -> str:
         value = re.sub(r"[^a-z0-9-]+", "", term.lower())
@@ -1350,14 +1542,20 @@ def _concise_scoped_yes_no_answer(
 
     query_terms = {
         canonical(term)
-        for term in _material_claim_terms(query).difference({"can", "for", "the", "with"})
+        for term in _material_claim_terms(query).difference(
+            {"allowed", "can", "for", "the", "while", "with"}
+        )
     }
     query_numbers = _quantity_terms(query)
     candidates: list[tuple[float, int, int, str, SearchResult]] = []
     for result_index, result in enumerate(results[:10]):
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", _fallback_answer_text(result)):
             sentence = re.sub(r"\s+", " ", sentence).strip(" -|•·▪\t\r\n")
-            if not sentence or not re.search(r"\bcan(?:not|'t)?\b", sentence, flags=re.I):
+            if not sentence or not re.search(
+                r"\b(?:can(?:not|'t)?|allowed|permitted|prohibited)\b",
+                sentence,
+                flags=re.I,
+            ):
                 continue
             terms = {canonical(term) for term in _material_claim_terms(sentence)}
             overlap = len(query_terms.intersection(terms)) / max(1, len(query_terms))
@@ -6406,6 +6604,11 @@ def _clean_final_answer_text(text: str, query: str) -> str:
         text,
         flags=re.IGNORECASE,
     ).rstrip()
+    # Keyence manuals encode the table's check mark as the Wingdings private-use
+    # glyph U+F0FC.  It is a real cell value for fields such as Referenceable,
+    # not decorative whitespace, so normalize it before removing other PDF
+    # private-use artifacts.
+    clean_answer = clean_answer.replace("\uf0fc", "✓")
     # Some PDFs encode visual bullets or spacing as private-use glyphs.
     clean_answer = re.sub(r"\s*[\ue000-\uf8ff]\s*", " ", clean_answer).strip()
     for broken, repaired in (
@@ -6643,6 +6846,86 @@ def generate_answer_with_trace(
                 "num_predict": None,
                 "used_fallback": False,
                 "answer_source": "deterministic_temporal_effect",
+            }
+        )
+        return answer, trace
+    comparison_answer, comparison_results = _concise_grounded_comparison_answer(
+        query,
+        prioritized_results or results,
+    )
+    if comparison_answer:
+        answer = validate_answer(
+            _fallback_answer(query, comparison_results),
+            comparison_results,
+            query=query,
+        )
+        answer = answer.model_copy(
+            update={
+                "answer": _clean_final_answer_text(comparison_answer, query),
+                "citations": [
+                    {
+                        "chunk_id": result.chunk_id,
+                        "document_id": result.source_document_id,
+                        "pages": result.pages,
+                        "quote_span": None,
+                    }
+                    for result in comparison_results
+                ],
+                "used_documents": [
+                    {
+                        "document_id": result.source_document_id,
+                        "title": result.title,
+                        "version": result.document_version_id,
+                        "pages": result.pages,
+                        "section_path": result.section_path,
+                    }
+                    for result in comparison_results
+                ],
+                "insufficient_evidence": False,
+            }
+        )
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "grounded_comparison"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "grounded_comparison",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_grounded_comparison",
+            }
+        )
+        return answer, trace
+    configured_answer, configured_results = _concise_configured_together_answer(
+        query,
+        prioritized_results or results,
+    )
+    if configured_answer:
+        answer = validate_answer(
+            _fallback_answer(query, configured_results),
+            configured_results,
+            query=query,
+        )
+        answer.answer = _clean_final_answer_text(configured_answer, query)
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "configured_together"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "configured_together",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_configured_together",
             }
         )
         return answer, trace
