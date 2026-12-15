@@ -4,7 +4,8 @@ create table if not exists corpora (
     id text primary key,
     tenant_id text not null,
     name text not null,
-    permissions_json jsonb not null default '{}'::jsonb
+    permissions_json jsonb not null default '{}'::jsonb,
+    unique (tenant_id, id)
 );
 
 create table if not exists source_documents (
@@ -28,8 +29,12 @@ create table if not exists source_documents (
     current_version_id uuid,
     visibility_scope text not null default 'internal',
     permissions_tags jsonb not null default '[]'::jsonb,
-    retention_policy text
+    retention_policy text,
+    foreign key (tenant_id, corpus_id) references corpora (tenant_id, id)
 );
+
+create unique index if not exists source_documents_tenant_id_id_uidx
+    on source_documents (tenant_id, id);
 
 create unique index if not exists source_documents_tenant_sha256_uidx
     on source_documents (tenant_id, corpus_id, sha256);
@@ -150,17 +155,21 @@ create table if not exists document_metadata_extractions (
 
 create table if not exists ingestion_runs (
     id uuid primary key,
+    tenant_id text not null,
     source_document_id uuid not null references source_documents(id) on delete cascade,
     document_version_id uuid not null references document_versions(id) on delete cascade,
     status text not null,
     failure_class text,
     failure_reason text,
     created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default now(),
+    foreign key (tenant_id, source_document_id) references source_documents (tenant_id, id),
+    unique (tenant_id, id)
 );
 
 create table if not exists ingestion_run_steps (
     run_id uuid not null references ingestion_runs(id) on delete cascade,
+    tenant_id text not null,
     step_key text not null,
     sequence integer not null,
     label text not null,
@@ -170,17 +179,20 @@ create table if not exists ingestion_run_steps (
     duration_ms double precision,
     detail_json jsonb not null default '{}'::jsonb,
     error text,
-    primary key (run_id, step_key)
+    primary key (run_id, step_key),
+    foreign key (tenant_id, run_id) references ingestion_runs (tenant_id, id) on delete cascade
 );
 
 create table if not exists feedback (
     id uuid primary key,
+    tenant_id text not null,
     payload_json jsonb not null,
     created_at timestamptz not null default now()
 );
 
 create table if not exists app_runs (
     id uuid primary key,
+    tenant_id text not null,
     run_type text not null,
     status text not null,
     request_json jsonb not null default '{}'::jsonb,
@@ -188,16 +200,19 @@ create table if not exists app_runs (
     result_json jsonb,
     error text,
     created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
+    updated_at timestamptz not null default now(),
+    unique (tenant_id, id)
 );
 
 create table if not exists app_run_events (
     id bigserial primary key,
     run_id uuid not null references app_runs(id) on delete cascade,
+    tenant_id text not null,
     event_index integer not null,
     event_json jsonb not null,
     created_at timestamptz not null default now(),
-    unique (run_id, event_index)
+    unique (run_id, event_index),
+    foreign key (tenant_id, run_id) references app_runs (tenant_id, id) on delete cascade
 );
 
 create table if not exists agent_repair_cases (
@@ -212,6 +227,20 @@ create table if not exists agent_repair_cases (
     created_at timestamptz not null default now(),
     updated_at timestamptz not null default now()
 );
+
+create table if not exists agent_question_feedback (
+    id uuid primary key default gen_random_uuid(),
+    request_id text not null references agent_repair_cases(request_id) on delete cascade,
+    source_run_id text not null unique,
+    question text not null,
+    issue_codes jsonb not null default '[]'::jsonb check (jsonb_typeof(issue_codes) = 'array'),
+    other_feedback text,
+    run_snapshot jsonb not null check (jsonb_typeof(run_snapshot) = 'object'),
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+);
+create index if not exists agent_question_feedback_created_idx
+    on agent_question_feedback (created_at desc);
 
 create table if not exists agent_repair_fixes (
     id uuid primary key default gen_random_uuid(),

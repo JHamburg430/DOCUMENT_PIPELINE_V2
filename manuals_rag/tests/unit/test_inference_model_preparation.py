@@ -98,12 +98,36 @@ def test_installed_model_warms_without_pull_and_confirms_loaded_state(monkeypatc
             assert kwargs["body"]["options"]["num_predict"] == 0
             assert kwargs["body"]["keep_alive"] == 120
             return {"done": True}
+        if url.endswith("/api/show"):
+            return {"capabilities": ["completion"]}
         return {"models": [{"name": "qwen3.5:9b"}]}
     monkeypatch.setattr(node_agent, "_json_request", request)
     agent = node()
     assert warm(agent)["loaded"] is True
-    assert [url.rsplit("/", 1)[-1] for url, _ in calls] == ["tags", "generate", "ps"]
+    assert [url.rsplit("/", 1)[-1] for url, _ in calls] == ["tags", "show", "generate", "ps"]
     assert agent.activity()[-1]["operation"] == "model_warm_completed"
+
+
+def test_embedding_model_warms_through_embed_endpoint(monkeypatch):
+    calls = []
+    def request(url, **kwargs):
+        calls.append((url, kwargs))
+        if url.endswith("/api/tags"):
+            return {"models": [{"name": "qwen3-embedding:0.6b"}]}
+        if url.endswith("/api/show"):
+            return {"capabilities": ["embedding"]}
+        if url.endswith("/api/embed"):
+            assert kwargs["body"] == {"model": "qwen3-embedding:0.6b", "input": ["warmup"], "keep_alive": 120}
+            return {"embeddings": [[0.1, 0.2]]}
+        if url.endswith("/api/ps"):
+            return {"models": [{"name": "qwen3-embedding:0.6b"}]}
+        raise AssertionError(url)
+    monkeypatch.setattr(node_agent, "_json_request", request)
+    command = {"action": "warm_model", "model": "qwen3-embedding:0.6b", "size_bytes": 700000000, "issued_at": time.time(), "timeout_seconds": 1}
+    agent = node()
+    result = agent.command(command, sign_command(command, agent.secret))
+    assert result["loaded"] is True
+    assert [url.rsplit("/", 1)[-1] for url, _ in calls] == ["tags", "show", "embed", "ps"]
 
 
 def test_warm_does_not_download_a_missing_model(monkeypatch):

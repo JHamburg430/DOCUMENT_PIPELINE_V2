@@ -3,11 +3,27 @@ import pytest
 import apps.worker_embed.main as worker
 
 
+@pytest.fixture(autouse=True)
+def _valid_job_identity(monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "fetch_one",
+        lambda _query, _params: {
+            "source_document_id": "document",
+            "document_version_id": "version",
+            "current_version_id": "version",
+            "corpus_id": "corpus",
+            "tenant_id": "tenant",
+            "run_tenant_id": "tenant",
+        },
+    )
+
+
 @pytest.mark.parametrize("fail_upsert", [False, True])
 def test_refresh_preserves_old_index_until_upsert_succeeds(monkeypatch, fail_upsert):
     events = []
     chunk = dict(id="chunk", document_version_id="version", source_document_id="document",
-                 logical_node_ids_json=[], metadata_json={})
+                 logical_node_ids_json=[], metadata_json={"tenant_id": "tenant", "corpus_id": "corpus"})
     def fetch(query, params):
         if "count(*)" in query:
             return [{"count": 1}]
@@ -16,9 +32,9 @@ def test_refresh_preserves_old_index_until_upsert_succeeds(monkeypatch, fail_ups
         return [{"corpus_id": "corpus"}]
     monkeypatch.setattr(worker, "fetch_all", fetch)
     monkeypatch.setattr(worker, "RetrievalChunk", SimpleNamespace(model_validate=lambda row:SimpleNamespace(id=row["id"])))
-    for name in ("execute", "start_ingestion_step", "complete_ingestion_step", "fail_ingestion_step"):
+    for name in ("execute", "start_ingestion_step", "update_ingestion_step", "complete_ingestion_step", "fail_ingestion_step"):
         monkeypatch.setattr(worker, name, lambda *a, **kw:None)
-    monkeypatch.setattr(worker, "_fetch_document_metadata_record", lambda doc:{"source_document_id":doc})
+    monkeypatch.setattr(worker, "_fetch_document_metadata_record", lambda doc, version:{"source_document_id":doc})
     class Store:
         def __init__(self, **kw):
             assert kw["timeout"] == 30
@@ -32,7 +48,7 @@ def test_refresh_preserves_old_index_until_upsert_succeeds(monkeypatch, fail_ups
         def upsert_document_metadata(self, *a):
             events.append("selector_upsert")
     monkeypatch.setattr(worker, "QdrantStore", Store)
-    job=dict(run_id="run",document_id="document",version_id="version")
+    job=dict(run_id="run",document_id="document",version_id="version",tenant_id="tenant",corpus_id="corpus")
     if fail_upsert:
         with pytest.raises(RuntimeError, match="embedding unavailable"):
             worker.process_job(job)
@@ -43,12 +59,26 @@ def test_refresh_preserves_old_index_until_upsert_succeeds(monkeypatch, fail_ups
 
 
 def test_empty_refresh_does_not_delete_existing_index(monkeypatch):
+    monkeypatch.setattr(
+        worker,
+        "fetch_one",
+        lambda _query, _params: {
+            "source_document_id": "doc",
+            "document_version_id": "version",
+            "current_version_id": "version",
+            "corpus_id": "corpus",
+            "tenant_id": "tenant",
+            "run_tenant_id": "tenant",
+        },
+    )
     monkeypatch.setattr(worker,"fetch_all",lambda *a:[])
-    monkeypatch.setattr(worker,"start_ingestion_step",lambda *a:None)
+    monkeypatch.setattr(worker,"execute",lambda *a, **kw:None)
+    monkeypatch.setattr(worker,"start_ingestion_step",lambda *a, **kw:None)
+    monkeypatch.setattr(worker,"update_ingestion_step",lambda *a, **kw:None)
     monkeypatch.setattr(worker,"fail_ingestion_step",lambda *a:None)
     monkeypatch.setattr(worker,"QdrantStore",lambda **kw:pytest.fail("Empty refresh must not touch Qdrant"))
     with pytest.raises(ValueError,match="No chunks"):
-        worker.process_job(dict(run_id="run",document_id="doc",version_id="version"))
+        worker.process_job(dict(run_id="run",document_id="doc",version_id="version",tenant_id="tenant",corpus_id="corpus"))
 
 
 def test_metadata_only_refresh_updates_payload_without_reembedding(monkeypatch):
@@ -58,10 +88,12 @@ def test_metadata_only_refresh_updates_payload_without_reembedding(monkeypatch):
             return [{"count": 38340}]
         return [{"corpus_id": "corpus"}]
     monkeypatch.setattr(worker, "fetch_all", fetch)
-    for name in ("execute", "start_ingestion_step", "complete_ingestion_step", "fail_ingestion_step"):
+    for name in ("execute", "start_ingestion_step", "update_ingestion_step", "complete_ingestion_step", "fail_ingestion_step"):
         monkeypatch.setattr(worker, name, lambda *a, **kw: None)
-    monkeypatch.setattr(worker, "_fetch_document_metadata_record", lambda doc: {
+    monkeypatch.setattr(worker, "_fetch_document_metadata_record", lambda doc, version: {
         "source_document_id": doc,
+        "visibility_scope": "internal",
+        "permissions_tags": ["role:operator"],
         "metadata_json": {
             "metadata_pipeline_version": "v7",
             "routing_product_models": ["XG-X2700"],
@@ -82,11 +114,17 @@ def test_metadata_only_refresh_updates_payload_without_reembedding(monkeypatch):
         "run_id": "run",
         "document_id": "document",
         "version_id": "version",
+        "tenant_id": "tenant",
+        "corpus_id": "corpus",
         "metadata_only": True,
     })
 
     assert [event[0] for event in events] == ["payload", "selector"]
     assert events[0][2]["payload"]["routing_product_models"] == ["XG-X2700"]
+    assert events[0][2]["payload"]["tenant_id"] == "tenant"
+    assert events[0][2]["payload"]["corpus_id"] == "corpus"
+    assert events[0][2]["payload"]["visibility_scope"] == "internal"
+    assert events[0][2]["payload"]["permissions_tags"] == ["role:operator"]
 
 
 def test_qdrant_payload_refresh_uses_document_filter_for_dense_and_bm25(monkeypatch):

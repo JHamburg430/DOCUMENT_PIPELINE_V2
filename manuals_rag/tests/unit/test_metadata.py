@@ -460,6 +460,50 @@ def test_version_completeness_detects_named_editor_and_runtime_statements():
         assert _expected_version_kinds([MetadataSourceSegment(text, 2, 2)]) == {"software_version"}
 
 
+def test_version_update_notes_ground_bare_software_versions_with_section_scope():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    segment = MetadataSourceSegment(
+        "Version update notes\n"
+        "Ver. 2.2.0000 (December 2024)\n"
+        "Ver. 2.1.0000 (September 2024)",
+        7,
+        7,
+    )
+    claims = _deterministic_version_evidence([segment], {"software_version"})
+    assert {(claim["kind"], claim["value"], claim["type"]) for claim in claims} == {
+        ("software_version", "2.2.0000", "software"),
+        ("software_version", "2.1.0000", "software"),
+    }
+    assert all(claim["page_from"] == 7 and claim["grounded"] is True for claim in claims)
+
+
+def test_source_native_ledger_carries_update_scope_across_docling_segments():
+    """Docling may split a heading and its version rows into separate nodes."""
+    from manuals_rag_parsers.metadata import _canonical_source_native_claims
+
+    segments = [
+        MetadataSourceSegment("Version update notes", 9, 9),
+        MetadataSourceSegment("Ver. 2.2.0000 (December 2024)", 9, 9),
+        MetadataSourceSegment("Ver. 2.1.0000 (September 2024)", 9, 9),
+    ]
+    claims = _canonical_source_native_claims("rag_canary_ljs8000_20261022.pdf", "LJ-S8000", segments)
+    assert {(claim["kind"], claim["value"]) for claim in claims} == {
+        ("software_version", "2.2.0000"),
+        ("software_version", "2.1.0000"),
+    }
+
+
+def test_license_version_is_not_a_product_software_version_requirement():
+    source = MetadataSourceSegment(
+        "Software components are licensed under the Apache License.\n"
+        "Version 2.0, January 2004.",
+        3,
+        3,
+    )
+    assert _expected_version_kinds([source]) == set()
+
+
 def test_firmware_table_values_are_grounded_without_inventing_applicability():
     from manuals_rag_parsers.metadata import _deterministic_version_evidence
 
@@ -476,6 +520,29 @@ def test_firmware_table_values_are_grounded_without_inventing_applicability():
     assert claims[0]["promotion"] == "evidence_only"
 
 
+def test_named_firmware_ver_prefix_is_grounded_as_hardware_version():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    segment = MetadataSourceSegment(
+        "The behavior change in LJ-V firmware Ver. 3.14 is now supported.",
+        23,
+        23,
+    )
+    claims = _deterministic_version_evidence([segment], {"firmware_version"})
+    assert len(claims) == 1
+    assert claims[0]["value"] == "3.14"
+    assert claims[0]["kind"] == "firmware_version"
+    assert claims[0]["type"] == "hardware"
+    assert claims[0]["subject"] == "LJ-V"
+    assert claims[0]["source_quote"] == segment.text
+
+
+def test_firmware_signal_does_not_cross_line_boundaries():
+    assert _expected_version_kinds([
+        MetadataSourceSegment("LJ-V firmware\nVer. 3.14", 23, 23),
+    ]) == set()
+
+
 def test_firmware_table_does_not_capture_adjacent_software_version():
     from manuals_rag_parsers.metadata import _deterministic_version_evidence
 
@@ -487,6 +554,86 @@ def test_firmware_table_does_not_capture_adjacent_software_version():
     )
     claims = _deterministic_version_evidence([segment], {"firmware_version"})
     assert not any(claim["value"] == "115" for claim in claims)
+
+
+def test_prefixed_firmware_table_does_not_capture_adjacent_software_version():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    segment = MetadataSourceSegment(
+        "6-210 CV-X UM_A\n"
+        "PLC model | EtherCAT communications unit | Firmware version | Software used | Version of software used\n"
+        "NJ101-9000 | - (Built-in in PLC CPU Unit) | 1.1.521 | Sysmac Studio | Ver.1.15",
+        210,
+        210,
+    )
+    claims = _deterministic_version_evidence(
+        [segment], {"firmware_version", "software_version"}
+    )
+    assert not any(
+        claim["kind"] == "firmware_version" and claim["value"] == "115"
+        for claim in claims
+    )
+    assert any(
+        claim["kind"] == "software_version"
+        and claim["value"] == "1.15"
+        and claim["subject"] == "Sysmac Studio"
+        for claim in claims
+    )
+
+
+def test_ocr_split_firmware_header_and_bare_firmware_value_are_grounded():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence, _literal_deterministic_version_claim_is_confirmed
+
+    segment = MetadataSourceSegment(
+        "PLC model | EtherCAT communication unit | Firmware ver ion | Software u ed | Ver ion of  oftware u ed\n"
+        "NJ101-9000 | - (Built-in in PLC CPU Unit) | 1.1.521 | Sysmac Studio | Ver.1.15",
+        949,
+        949,
+    )
+    claims = _deterministic_version_evidence([segment], {"firmware_version", "software_version"})
+    firmware = next(claim for claim in claims if claim["kind"] == "firmware_version")
+    assert firmware["value"] == "1.1.521"
+    assert firmware["source"] == "deterministic_table_version"
+    assert _literal_deterministic_version_claim_is_confirmed(firmware)
+    assert any(claim["kind"] == "software_version" and claim["value"] == "1.15" for claim in claims)
+
+
+def test_software_table_fallback_runs_when_only_software_signal_is_expected():
+    segment = MetadataSourceSegment(
+        "PLC model | EtherCAT communications unit | Firmware version | Software used | Version of software used\n"
+        "NJ101-9000 | - (Built-in in PLC CPU Unit) | 1.1.521 | Sysmac Studio | Ver.1.15",
+        949,
+        949,
+    )
+    claims = _deterministic_version_evidence([segment], {"software_version"})
+    assert any(
+        claim["kind"] == "software_version"
+        and claim["value"] == "1.15"
+        and claim["subject"] == "Sysmac Studio"
+        for claim in claims
+    )
+
+
+def test_source_native_ledger_accepts_prefixed_version_table_rows():
+    from manuals_rag_parsers.metadata import _canonical_source_native_claims
+
+    segments = [
+        MetadataSourceSegment(
+            "CV-X firmware version 6.0\n"
+            "6-210 CV-X UM_A\n"
+            "PLC model | EtherCAT communications unit | Firmware version | Software used | Version of software used\n"
+            "NJ101-9000 | - (Built-in in PLC CPU Unit) | Ver. 1.1.521 | Sysmac Studio | Ver.1.15",
+            210,
+            210,
+        )
+    ]
+    claims = _canonical_source_native_claims("cvx.pdf", "CV-X", segments)
+    assert any(
+        claim["kind"] == "software_version"
+        and claim["value"] == "1.15"
+        and claim["verification_status"] == "confirmed"
+        for claim in claims
+    )
 
 
 def test_firmware_absence_and_ambiguous_mentions_do_not_create_version_claims():
@@ -669,6 +816,120 @@ def test_model_column_coverage_excludes_compatible_products():
     assert _model_column_identifiers(MetadataSourceSegment("Model name | ZX-15 | ZX-25\nRange | 5 | 10", 2, 2)) == ["ZX-15", "ZX-25"]
 
 
+def test_model_column_ledger_excludes_spec_tokens_and_does_not_route_semantic_rows():
+    from manuals_rag_parsers.metadata import (
+        _focused_model_column_claims,
+        _model_column_identifiers,
+    )
+
+    row_segment = MetadataSourceSegment(
+        "Model | Role\n"
+        "RS-232C | Interface\n"
+        "IP67 | Enclosure rating\n"
+        "ZX-1000 | Primary model\n"
+        "COMP-200 | Competitor model\n"
+        "ACC-300 | Accessory model",
+        7,
+        7,
+    )
+    compatible_segment = MetadataSourceSegment(
+        "Compatible model | Notes\nCOMP-400 | Third-party device",
+        8,
+        8,
+    )
+
+    assert _model_column_identifiers(row_segment) == ["ZX-1000", "COMP-200", "ACC-300"]
+    assert _model_column_identifiers(compatible_segment) == []
+    claims = _focused_model_column_claims("manual.pdf", [row_segment, compatible_segment])
+    assert {item["value"] for item in claims} == {"ZX-1000", "COMP-200", "ACC-300"}
+    assert {item["relation"] for item in claims} == {"mentioned"}
+    confirmed = [{**item, "verification_status": "confirmed"} for item in claims]
+    assert _values_for_routing(confirmed, "product_model") == []
+
+
+def test_fragmented_adjacent_model_header_suffix_is_reconstructed_generically():
+    from manuals_rag_parsers.metadata import _model_column_identifiers
+
+    segment = MetadataSourceSegment(
+        "Model | | ZX-A7020K / ZX-A7020KB / ZX-A7020 | 1/ ZX-A7060K / B *1 ZX-A7060KB\n"
+        "Range | | 20 | 60",
+        9,
+        9,
+    )
+
+    assert _model_column_identifiers(segment) == [
+        "ZX-A7020K",
+        "ZX-A7020KB",
+        "ZX-A7020",
+        "ZX-A7060K",
+        "ZX-A7060KB",
+        "ZX-A7020B",
+    ]
+
+
+def test_literal_model_header_claims_survive_verifier_omission(monkeypatch):
+    from manuals_rag_parsers.metadata import (
+        _focused_model_column_claims,
+        _literal_deterministic_model_column_claim_is_confirmed,
+    )
+
+    controller_segment = MetadataSourceSegment(
+        "Model | | LJ-X8002/LJ-X8000E *6\n"
+        "Head input | | Up to 2 compatible head units",
+        34,
+        34,
+        ("Specifications",),
+    )
+    head_segment = MetadataSourceSegment(
+        "Model | | LJ-V7060/ LJ-V7060B | LJ-V7080/ LJ-V7080B | "
+        "LJ-V7200/ LJ-V7200B | LJV7300/ LJ-V7300B\n"
+        "Reference distance | | 60 mm | 80 mm | 200 mm | 300 mm",
+        45,
+        45,
+        ("Specifications",),
+    )
+    segments = [controller_segment, head_segment]
+    claims = _focused_model_column_claims("manual.pdf", segments)
+    expected = {"LJX8002", "LJV7060B", "LJV7080B", "LJV7200B", "LJV7300B"}
+
+    assert expected.issubset({str(item["value"]).replace("-", "") for item in claims})
+    assert {item["relation"] for item in claims} == {"mentioned"}
+    assert all(_literal_deterministic_model_column_claim_is_confirmed(item) for item in claims)
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+    verified = verify_metadata_claims("manual.pdf", reconcile_metadata_claims(claims), segments)
+    assert expected.issubset(
+        {
+            str(item["value"]).replace("-", "")
+            for item in verified
+            if item["verification_status"] == "confirmed"
+        }
+    )
+
+
+def test_model_column_reconciliation_preserves_page_and_literal_provenance_variants():
+    from manuals_rag_parsers.metadata import _focused_model_column_claims
+
+    segments = [
+        MetadataSourceSegment("Model | ZX-1000\nRange | 10", 2, 2),
+        MetadataSourceSegment("Model | ZX-1000 | AB-20\nResolution | 1 | 2", 2, 2),
+        MetadataSourceSegment("Model | ZX-1000 | AB-30\nAccuracy | 2 | 3", 8, 8),
+    ]
+
+    reconciled = reconcile_metadata_claims(
+        _focused_model_column_claims("manual.pdf", segments)
+    )
+
+    zx_claims = [item for item in reconciled if item["value"] == "ZX-1000"]
+    assert len(zx_claims) == 3
+    assert [item["page_from"] for item in zx_claims] == [2, 2, 8]
+    assert {item["source_quote"] for item in zx_claims} == {
+        segment.text.splitlines()[0] for segment in segments
+    }
+
+
 def test_compatible_model_claims_can_be_rebound_to_literal_table_spacing():
     from manuals_rag_parsers.metadata import (
         _compatible_model_column_claims,
@@ -719,6 +980,24 @@ def test_dedupe_preserves_grounded_upload_identity_provenance_for_routing():
     }
 
     assert _dedupe_evidence([model_claim, upload_claim])[0]["source_method"] == "upload_identity_page_grounded"
+
+    model_table_claim = {
+        "value": "CA-E200LJ",
+        "kind": "product_model",
+        "relation": "mentioned",
+        "subject": None,
+        "source_quote": "CA-E200LJ",
+        "page_from": 35,
+        "source_method": "page_aware_model_extraction",
+    }
+    structural_table_claim = {
+        **model_table_claim,
+        "source_quote": "Model | | CA-E200LJ",
+        "source_method": "deterministic_model_column",
+    }
+
+    deduped = _dedupe_evidence([model_table_claim, structural_table_claim])
+    assert deduped == [model_table_claim, structural_table_claim]
 
 
 def test_verified_upload_identity_requires_deterministic_provenance():
@@ -1496,6 +1775,76 @@ def test_opening_pages_are_ordered_by_physical_page_before_title_extraction(monk
     assert metadata.title == "ZX-900 Easy Configuration Manual"
 
 
+def test_late_sole_copyright_owner_is_published_as_grounded_manufacturer(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(
+            document_kind="brochure",
+            title="LJ-X8000 Series",
+        ),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "AS_151019_LJ-X8000_C_689092_KA_US_2055_2.pdf",
+        [
+            MetadataSourceSegment("2D/3D Laser Profiler\nLJ-X8000 Series", 1, 1),
+            MetadataSourceSegment(
+                "Copyright © 2025 KEYENCE CORPORATION. All rights reserved.",
+                48,
+                48,
+            ),
+        ],
+    )
+
+    assert metadata.manufacturer == "KEYENCE CORPORATION"
+    assert "KEYENCE CORPORATION" in metadata.companies
+    assert any(
+        claim["kind"] == "company"
+        and claim["value"] == "KEYENCE CORPORATION"
+        and claim["relation"] == "primary_manufacturer"
+        and claim["page_from"] == 48
+        and claim["source_method"] == "deterministic_publication_owner"
+        and claim["verification_status"] == "confirmed"
+        for claim in metadata.metadata_evidence
+    )
+    assert any(
+        claim["value"] == "KEYENCE CORPORATION"
+        and claim["claim_type"] == "identity"
+        and claim["promotion"] == "routing"
+        for claim in metadata.metadata_claims
+    )
+
+
+def test_multiple_copyright_owners_do_not_create_document_manufacturer(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="ZX-900 Manual"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "ZX-900_manual.pdf",
+        [
+            MetadataSourceSegment("ZX-900 Manual", 1, 1),
+            MetadataSourceSegment("Copyright © 2025 ACME CORPORATION. All rights reserved.", 20, 20),
+            MetadataSourceSegment("Copyright © 2024 NORTHRIDGE AUTOMATION. All rights reserved.", 21, 21),
+        ],
+    )
+
+    assert metadata.manufacturer == "Unknown"
+    assert not any(
+        claim.get("source_method") == "deterministic_publication_owner"
+        for claim in metadata.metadata_evidence
+    )
+
+
 def test_descriptive_opening_title_beats_isolated_document_code(monkeypatch):
     monkeypatch.setattr(
         "manuals_rag_parsers.metadata._extract_metadata_with_model",
@@ -1821,6 +2170,22 @@ def test_literal_deterministic_version_claim_survives_model_omission(monkeypatch
     assert verified[0]["confidence"] >= 0.8
 
 
+def test_literal_firmware_ver_prefix_is_confirmed_without_normalizing_decimal():
+    from manuals_rag_parsers.metadata import _literal_deterministic_version_claim_is_confirmed
+
+    claim = {
+        "value": "1.15",
+        "kind": "firmware_version",
+        "relation": "mentioned",
+        "subject": "FIRMWARE",
+        "source_quote": "FIRMWARE ver.1.15",
+        "grounded": True,
+        "source_method": "deterministic_explicit_version",
+    }
+
+    assert _literal_deterministic_version_claim_is_confirmed(claim)
+
+
 def test_filename_prefix_collision_cannot_override_grounded_opening_title_identity(monkeypatch):
     monkeypatch.setattr(
         "manuals_rag_parsers.metadata._extract_metadata_with_model",
@@ -2112,6 +2477,43 @@ def test_runtime_version_does_not_become_firmware_without_firmware_evidence():
         "subject": "Lua", "source_quote": text, "confidence": 0.95,
     }]})
     assert _ground_scoped_candidates(extracted, [MetadataSourceSegment(text, 2, 2)]) == []
+
+
+def test_version_scope_both_expands_to_independent_hardware_and_software_claims():
+    quote = "Controller firmware and Studio software version 4.2 are supported."
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "4.2", "kind": "version", "type": "both", "relation": "applies_to",
+        "subject": "Controller", "source_quote": quote, "confidence": 0.95,
+    }]})
+    claims = _ground_scoped_candidates(extracted, [MetadataSourceSegment(quote, 4, 4)])
+    assert {claim["kind"] for claim in claims} == {"firmware_version", "software_version"}
+    assert {claim["type"] for claim in claims} == {"hardware", "software"}
+
+
+def test_version_type_cannot_cross_label_firmware_and_software():
+    quote = "Studio software version 4.2 is supported."
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "4.2", "kind": "firmware_version", "type": "software", "relation": "applies_to",
+        "subject": "Studio", "source_quote": quote, "confidence": 0.95,
+    }]})
+    assert _ground_scoped_candidates(extracted, [MetadataSourceSegment(quote, 4, 4)]) == []
+
+
+def test_document_revision_requires_revision_context_and_is_not_firmware():
+    bare = "Firmware version 4.2 is required."
+    revision = "Document revision 4.2, issued for this manual."
+    bare_extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "4.2", "kind": "document_revision", "relation": "mentioned",
+        "source_quote": bare, "confidence": 0.95,
+    }]})
+    revision_extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "4.2", "kind": "document_revision", "relation": "mentioned",
+        "source_quote": revision, "confidence": 0.95,
+    }]})
+    assert _ground_scoped_candidates(bare_extracted, [MetadataSourceSegment(bare, 2, 2)]) == []
+    claims = _ground_scoped_candidates(revision_extracted, [MetadataSourceSegment(revision, 1, 1)])
+    assert len(claims) == 1
+    assert claims[0]["kind"] == "document_revision"
 
 
 def test_version_coverage_accepts_printed_version_prefix_without_losing_values():

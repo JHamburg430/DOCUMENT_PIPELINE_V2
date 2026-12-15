@@ -138,7 +138,7 @@ def _embed_one_with_fallbacks(client: httpx.Client, text: str) -> list[float]:
 
 
 def embed_dense(texts: list[str]) -> list[list[float]]:
-    if inference_gateway.enabled():
+    if inference_gateway.enabled() and inference_gateway.embeddings_via_gateway_enabled():
         try:
             normalized_texts = [normalize_for_embedding(text) or "content unavailable" for text in texts]
             body = inference_gateway.embeddings(

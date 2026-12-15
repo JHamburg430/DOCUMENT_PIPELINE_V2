@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Iterable
 
 
 DOCUMENT_METADATA_SIGNAL_KEYS = (
@@ -32,13 +32,18 @@ DOCUMENT_METADATA_SIGNAL_KEYS = (
 
 def enrich_document_metadata_with_chunk_signals(
     document: dict[str, Any],
-    chunk_rows: list[dict[str, Any]],
+    chunk_rows: Iterable[dict[str, Any]],
     *,
     max_values_per_key: int = 200,
 ) -> dict[str, Any]:
     metadata_json = dict(document.get("metadata_json") or {})
-    signals: dict[str, list[str]] = {}
-    seen: dict[str, set[str]] = {}
+    existing = metadata_json.get("chunk_metadata_signals")
+    signals: dict[str, list[str]] = {
+        key: list(values)
+        for key, values in (existing.items() if isinstance(existing, dict) else ())
+        if isinstance(values, list)
+    }
+    seen: dict[str, set[str]] = {key: set(values) for key, values in signals.items()}
     for row in chunk_rows:
         metadata = row.get("metadata_json") if isinstance(row, dict) else None
         if not isinstance(metadata, dict):

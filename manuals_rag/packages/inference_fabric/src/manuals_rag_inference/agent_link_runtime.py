@@ -38,8 +38,8 @@ class OwnerRuntime:
         while not self.stop_event.is_set():
             try:
                 if time.time() >= self.session['expires_at_epoch']:
-                    self.emit('status', 'Owner sign-in expired. Sign in again to reconnect agent sessions.')
-                    self.close();return
+                    self.emit('expired', None)
+                    self.close(clear_session_file=True);return
                 if time.monotonic() - heartbeat > 10:
                     if self.threads: self.request('publish', {'threads': list(self.threads)})
                     self.emit('messages', self.request('messages')['messages'])
@@ -63,12 +63,14 @@ class OwnerRuntime:
             self.emit('status', 'Delivery is uncertain. Inspect the target session before resending.')
         finally: self.busy.clear()
 
-    def close(self):
+    def close(self, *, clear_session_file=False, logout=False):
         if self.stop_event.is_set(): return
         self.stop_event.set()
         if self.codex: self.codex.close()
-        clear_session()
-        def logout():
-            try: call(self.gateway, self.session['session_token'], 'logout')
-            except Exception: pass
-        threading.Thread(target=logout, daemon=True).start()
+        if clear_session_file:
+            clear_session()
+        if logout:
+            def logout_owner_session():
+                try: call(self.gateway, self.session['session_token'], 'logout')
+                except Exception: pass
+            threading.Thread(target=logout_owner_session, daemon=True).start()

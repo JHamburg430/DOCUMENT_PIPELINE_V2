@@ -15,6 +15,8 @@ import httpx
 
 from manuals_rag_common.config import settings
 from manuals_rag_common import inference_gateway
+from manuals_rag_common.telemetry_privacy import redact_text, sanitized_telemetry_event
+from manuals_rag_common.thinking import THINK_LEVELS, ThinkSetting, configured_thinking
 
 logger = logging.getLogger(__name__)
 DEFAULT_KEEP_ALIVE = "10m"
@@ -25,12 +27,14 @@ _recent_ollama_calls_lock = Lock()
 _active_usage_capture: ContextVar[list[dict[str, Any]] | None] = ContextVar(
     "manuals_rag_ollama_usage_capture", default=None
 )
+_thinking_capability_cache: dict[str, tuple[str | bool, ...] | None] = {}
+_thinking_capability_cache_lock = Lock()
 
 
 def _record_call(event: dict[str, Any]) -> None:
     payload = {
         "ts": datetime.now(UTC).isoformat(),
-        **event,
+        **sanitized_telemetry_event(event),
     }
     with _recent_ollama_calls_lock:
         _recent_ollama_calls.append(payload)
@@ -104,13 +108,13 @@ def supports_thinking_control(model: str) -> bool:
     return model_family(model) == "qwen"
 
 
-def _thinking_directive(model: str, think: bool | None) -> str:
-    if think is None or not supports_thinking_control(model):
+def _thinking_directive(model: str, think: ThinkSetting | None) -> str:
+    if not isinstance(think, bool) or not supports_thinking_control(model):
         return ""
     return "/think" if think else "/no_think"
 
 
-def _inject_thinking_directive(model: str, messages: list[dict[str, str]], think: bool | None) -> list[dict[str, str]]:
+def _inject_thinking_directive(model: str, messages: list[dict[str, str]], think: ThinkSetting | None) -> list[dict[str, str]]:
     directive = _thinking_directive(model, think)
     if not directive:
         return messages
@@ -121,6 +125,59 @@ def _inject_thinking_directive(model: str, messages: list[dict[str, str]], think
     content = str(updated[target_index].get("content") or "").strip()
     updated[target_index]["content"] = f"{content}\n\n{directive}".strip()
     return updated
+
+
+def clear_thinking_capability_cache() -> None:
+    with _thinking_capability_cache_lock:
+        _thinking_capability_cache.clear()
+
+
+def _thinking_capabilities(client: httpx.Client, model: str) -> tuple[str | bool, ...] | None:
+    """Read Ollama's advertised ``/api/show`` thinking values once per model."""
+    with _thinking_capability_cache_lock:
+        if model in _thinking_capability_cache:
+            return _thinking_capability_cache[model]
+    try:
+        response = client.post("/api/show", json={"model": model})
+        response.raise_for_status()
+        thinking = response.json().get("thinking")
+        values = thinking.get("values") if isinstance(thinking, dict) else None
+        if not isinstance(values, list):
+            values = []
+        normalized: list[str | bool] = []
+        for value in values:
+            if isinstance(value, bool):
+                normalized.append(value)
+            elif isinstance(value, str) and value.strip().lower() in THINK_LEVELS:
+                normalized.append(value.strip().lower())
+        capabilities: tuple[str | bool, ...] | None = tuple(dict.fromkeys(normalized)) or None
+    except Exception as error:
+        # Capability discovery is advisory. Preserve the requested setting for known
+        # thinking-capable families, while making the failure visible in diagnostics.
+        _record_call({"kind": "thinking_capability_error", "model": model, "error": error.__class__.__name__})
+        capabilities = None
+    with _thinking_capability_cache_lock:
+        _thinking_capability_cache[model] = capabilities
+    return capabilities
+
+
+def resolve_thinking_setting(
+    *, client: httpx.Client, model: str, purpose: str | None, think: ThinkSetting | None
+) -> ThinkSetting | None:
+    """Resolve deployment policy and reject/fallback unsupported named levels."""
+    requested = configured_thinking(purpose, think)
+    if requested is None or isinstance(requested, bool):
+        return requested
+    if not supports_thinking_control(model):
+        _record_call({"kind": "thinking_level_fallback", "model": model, "purpose": purpose, "requested": requested, "resolved": None})
+        return None
+    capabilities = _thinking_capabilities(client, model)
+    if capabilities is None or requested in capabilities:
+        return requested if capabilities is not None else True
+    if True in capabilities:
+        _record_call({"kind": "thinking_level_fallback", "model": model, "purpose": purpose, "requested": requested, "resolved": True})
+        return True
+    raise ValueError(f"Ollama model {model!r} does not advertise thinking level {requested!r}")
 
 
 def _chat_options(
@@ -172,7 +229,7 @@ def build_chat_payload(
     model: str,
     messages: list[dict[str, str]],
     json_schema: dict[str, Any] | None = None,
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     keep_alive: str | None = DEFAULT_KEEP_ALIVE,
     stream: bool = False,
     temperature: float | None = None,
@@ -298,7 +355,7 @@ def _post_chat(
     model: str,
     messages: list[dict[str, str]],
     json_schema: dict[str, Any] | None = None,
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     keep_alive: str | None = DEFAULT_KEEP_ALIVE,
     purpose: str | None = None,
     temperature: float | None = None,
@@ -362,7 +419,7 @@ def _post_chat_stream(
     model: str,
     messages: list[dict[str, str]],
     json_schema: dict[str, Any] | None = None,
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     keep_alive: str | None = DEFAULT_KEEP_ALIVE,
     purpose: str | None = None,
     on_token: Any | None = None,
@@ -439,7 +496,7 @@ def chat_json(
     model: str,
     messages: list[dict[str, str]],
     json_schema: dict[str, Any],
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     timeout: float = 90.0,
     load_timeout: float = DEFAULT_LOAD_TIMEOUT,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
@@ -450,9 +507,10 @@ def chat_json(
     num_ctx: int | None = None,
     num_batch: int | None = None,
 ) -> tuple[dict[str, Any] | list[Any], str]:
+    gateway_think = configured_thinking(purpose, think)
     if inference_gateway.enabled():
         try:
-            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=think, timeout=timeout, keep_alive=keep_alive, temperature=temperature, seed=seed, num_predict=num_predict, num_ctx=num_ctx, num_batch=num_batch)
+            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=gateway_think, timeout=timeout, keep_alive=keep_alive, temperature=temperature, seed=seed, num_predict=num_predict, num_ctx=num_ctx, num_batch=num_batch)
             _record_call({"kind": "chat_response", "model": model, "purpose": purpose, "status": "ok", "routing": body.get("_inference_routing"), "via": "inference_gateway"})
             content = extract_chat_content(body)
             if not content.strip():
@@ -471,6 +529,7 @@ def chat_json(
             num_ctx=num_ctx,
             num_batch=num_batch,
         )
+        resolved_think = resolve_thinking_setting(client=client, model=model, purpose=purpose, think=think)
         # Model loading may legitimately need longer than inference. Do not let
         # that load allowance silently override the caller's inference budget.
         client.timeout = httpx.Timeout(max(1.0, timeout))
@@ -480,7 +539,7 @@ def chat_json(
                 model=model,
                 messages=messages,
                 json_schema=json_schema,
-                think=think,
+                think=resolved_think,
                 keep_alive=keep_alive,
                 purpose=purpose,
                 temperature=temperature,
@@ -495,7 +554,11 @@ def chat_json(
                 # deadline breach creates duplicate work and defeats hop budgets.
                 _record_call({"kind": "chat_error", "model": model, "purpose": purpose, "error": str(exc)})
                 raise
-            logger.warning("Ollama chat_json failed for model=%s; reloading and retrying once: %s", model, exc)
+            logger.warning(
+                "Ollama chat_json failed for model=%s; reloading and retrying once: %s",
+                model,
+                redact_text(str(exc)),
+            )
             _record_call({"kind": "chat_error", "model": model, "purpose": purpose, "error": str(exc)})
             client.timeout = httpx.Timeout(max(1.0, load_timeout))
             ensure_model_loaded(
@@ -513,7 +576,7 @@ def chat_json(
                 model=model,
                 messages=messages,
                 json_schema=json_schema,
-                think=think,
+                think=resolved_think,
                 keep_alive=keep_alive,
                 purpose=purpose,
                 temperature=temperature,
@@ -534,7 +597,7 @@ def chat_json_stream(
     messages: list[dict[str, str]],
     json_schema: dict[str, Any],
     on_token: Any | None = None,
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     timeout: float = 90.0,
     load_timeout: float = DEFAULT_LOAD_TIMEOUT,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
@@ -542,9 +605,10 @@ def chat_json_stream(
     num_predict: int | None = None,
     num_ctx: int | None = None,
 ) -> tuple[dict[str, Any] | list[Any], str]:
+    gateway_think = configured_thinking(purpose, think)
     if inference_gateway.enabled():
         try:
-            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
+            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, json_schema=json_schema, think=gateway_think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
             content = extract_chat_content(body)
             if on_token is not None and content:
                 on_token(content)
@@ -557,12 +621,13 @@ def chat_json_stream(
             _record_call({"kind": "gateway_fallback", "model": model, "purpose": purpose, "status": "local_fallback", "error": error.__class__.__name__})
     with httpx.Client(base_url=settings.ollama_url, timeout=max(timeout, load_timeout)) as client:
         ensure_model_loaded(client=client, model=model, keep_alive=keep_alive, purpose=purpose, num_ctx=num_ctx)
+        resolved_think = resolve_thinking_setting(client=client, model=model, purpose=purpose, think=think)
         body = _post_chat_stream(
             client=client,
             model=model,
             messages=messages,
             json_schema=json_schema,
-            think=think,
+            think=resolved_think,
             keep_alive=keep_alive,
             purpose=purpose,
             on_token=on_token,
@@ -579,7 +644,7 @@ def chat_text(
     *,
     model: str,
     messages: list[dict[str, str]],
-    think: bool | None = None,
+    think: ThinkSetting | None = None,
     timeout: float = 90.0,
     load_timeout: float = DEFAULT_LOAD_TIMEOUT,
     keep_alive: str = DEFAULT_KEEP_ALIVE,
@@ -587,9 +652,10 @@ def chat_text(
     num_predict: int | None = None,
     num_ctx: int | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    gateway_think = configured_thinking(purpose, think)
     if inference_gateway.enabled():
         try:
-            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, think=think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
+            body = inference_gateway.chat(model=model, messages=messages, purpose=purpose, think=gateway_think, timeout=timeout, keep_alive=keep_alive, num_predict=num_predict, num_ctx=num_ctx)
             content = extract_chat_content(body)
             if not content.strip():
                 raise ValueError("inference gateway returned empty text output")
@@ -600,26 +666,31 @@ def chat_text(
             _record_call({"kind": "gateway_fallback", "model": model, "purpose": purpose, "status": "local_fallback", "error": error.__class__.__name__})
     with httpx.Client(base_url=settings.ollama_url, timeout=max(timeout, load_timeout)) as client:
         ensure_model_loaded(client=client, model=model, keep_alive=keep_alive, purpose=purpose, num_ctx=num_ctx)
+        resolved_think = resolve_thinking_setting(client=client, model=model, purpose=purpose, think=think)
         try:
             body = _post_chat(
                 client=client,
                 model=model,
                 messages=messages,
-                think=think,
+                think=resolved_think,
                 keep_alive=keep_alive,
                 purpose=purpose,
                 num_predict=num_predict,
                 num_ctx=num_ctx,
             )
         except Exception as exc:
-            logger.warning("Ollama chat_text failed for model=%s; reloading and retrying once: %s", model, exc)
+            logger.warning(
+                "Ollama chat_text failed for model=%s; reloading and retrying once: %s",
+                model,
+                redact_text(str(exc)),
+            )
             _record_call({"kind": "chat_error", "model": model, "purpose": purpose, "error": str(exc)})
             ensure_model_loaded(client=client, model=model, keep_alive=keep_alive, force_reload=True, purpose=purpose, num_ctx=num_ctx)
             body = _post_chat(
                 client=client,
                 model=model,
                 messages=messages,
-                think=think,
+                think=resolved_think,
                 keep_alive=keep_alive,
                 purpose=purpose,
                 num_predict=num_predict,

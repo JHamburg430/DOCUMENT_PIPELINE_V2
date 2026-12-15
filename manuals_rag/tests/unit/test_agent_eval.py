@@ -1,9 +1,139 @@
 from manuals_rag_evals.agent_eval import (
     AGENT_EVALUATION_LAYERS,
     _equivalent_chunk_ids,
+    _expected_term_matches_answer,
+    _relation_grounding,
     _result_preserves_expected_evidence,
     score_agent_run,
 )
+
+
+def _strict_binding_case():
+    return {
+        "case_id": "strict-binding",
+        "query": "What voltage does MODEL-A need?",
+        "source_document_id": "doc-1",
+        "document_version_id": "ver-1",
+        "source_chunk_id": "historical",
+        "page_from": 4,
+        "page_to": 4,
+        "expected_terms": ["24 VDC"],
+        "expected_evidence": [{
+            "chunk_id": "historical",
+            "source_document_id": "doc-1",
+            "document_version_id": "ver-1",
+            "page_from": 4,
+            "page_to": 4,
+            "facet_id": "power_voltage",
+            "expected_terms": ["24 VDC"],
+            "snippet": "MODEL-A power supply voltage: 24 VDC.",
+        }],
+        "evaluation_contract_enabled": True,
+    }
+
+
+def _strict_binding_trace(chunk_id="replacement"):
+    return {
+        "sufficient": True,
+        "plan": {"mode": "single", "hops": [{"hop_id": "one", "depends_on": []}]},
+        "evidence_ledger": {"one": {
+            "required": True,
+            "sufficient": True,
+            "strategy": "hybrid",
+            "chunk_ids": [chunk_id],
+        }},
+        "cost": {},
+    }
+
+
+def test_agent_grounding_uses_strict_binding_for_equivalent_chunk():
+    result = score_agent_run(
+        _strict_binding_case(),
+        trace=_strict_binding_trace(),
+        results=[{
+            "chunk_id": "replacement",
+            "source_document_id": "doc-1",
+            "document_version_id": "ver-1",
+            "pages": [4],
+            "content": "MODEL-A power supply voltage: 24 VDC.",
+            "metadata": {"facet_id": "power_voltage"},
+        }],
+        answer={"answer": "MODEL-A power supply voltage is 24 VDC.", "citations": [{"chunk_id": "replacement"}]},
+    )
+
+    assert result["cells"]["candidate_recall"]["status"] == "pass"
+    assert result["cells"]["grounded_answer"]["status"] == "pass"
+
+
+def test_agent_grounding_rejects_strict_binding_from_wrong_document():
+    result = score_agent_run(
+        _strict_binding_case(),
+        trace=_strict_binding_trace(),
+        results=[{
+            "chunk_id": "replacement",
+            "source_document_id": "wrong-doc",
+            "document_version_id": "ver-1",
+            "pages": [4],
+            "content": "MODEL-A power supply voltage: 24 VDC.",
+            "metadata": {"facet_id": "power_voltage"},
+        }],
+        answer={"answer": "MODEL-A power supply voltage is 24 VDC.", "citations": [{"chunk_id": "replacement"}]},
+    )
+
+    assert result["cells"]["candidate_recall"]["status"] == "fail"
+    assert result["cells"]["grounded_answer"]["status"] == "fail"
+
+
+def test_agent_grounding_accepts_verified_support_for_logical_expected_chunk():
+    case = {
+        "case_id": "logical-expected-chunk",
+        "query": "Where is the pre-correction value entered?",
+        "source_document_id": "doc-1",
+        "expected_evidence_graph": {
+            "mode": "single",
+            "category": "single_hop_control",
+            "expected_outcome": "answerable",
+            "nodes": [{
+                "node_id": "claim_1",
+                "claim": "Enter the current measurement in the Before Correction field.",
+                "expected_chunk_ids": ["logical-case-id"],
+                "expected_terms": ["current", "measurement", "before", "correction"],
+                "required": True,
+            }],
+            "answer_requires": ["claim_1"],
+        },
+        "expected_terms": ["current", "measurement", "before", "correction"],
+        "evaluation_contract_enabled": True,
+    }
+    actual_chunk = "verified-atomic-chunk"
+    trace = {
+        "sufficient": True,
+        "plan": {"mode": "single", "hops": [{"hop_id": "one", "depends_on": []}]},
+        "evidence_ledger": {"one": {
+            "required": True,
+            "sufficient": True,
+            "chunk_ids": ["logical-case-id", actual_chunk],
+            "verified_chunk_ids": [actual_chunk],
+            "assessment": {"supporting_chunk_ids": [actual_chunk]},
+        }},
+        "cost": {},
+    }
+    result = score_agent_run(
+        case,
+        trace=trace,
+        results=[{
+            "chunk_id": actual_chunk,
+            "source_document_id": "doc-1",
+            "pages": [101],
+            "content": "Enter the current measurement values in the Before Correction field.",
+        }],
+        answer={
+            "answer": "Enter the current measurement values in the Before Correction field.",
+            "citations": [{"chunk_id": actual_chunk}],
+        },
+    )
+
+    assert result["cells"]["grounded_answer"]["status"] == "pass"
 
 
 def test_equivalence_accepts_long_verbatim_passage_from_another_manual_edition():
@@ -511,6 +641,184 @@ def test_agent_evaluation_scores_each_requested_layer():
     assert evaluation["passed"] is True
 
 
+def test_answerable_grounding_rejects_answer_or_trace_insufficient_marker():
+    trace = {
+        "sufficient": True,
+        "plan": {
+            "mode": "dependent",
+            "hops": [
+                {"hop_id": "one", "depends_on": []},
+                {"hop_id": "two", "depends_on": ["one"]},
+            ],
+        },
+        "evidence_ledger": {
+            "one": {"required": True, "sufficient": True, "strategy": "sparse", "chunk_ids": ["identify"]},
+            "two": {"required": True, "sufficient": True, "strategy": "structural", "chunk_ids": ["orientation"]},
+        },
+        "cost": {},
+    }
+    answer = {
+        "answer": "The cable is OP-26487 and it is straight.",
+        "citations": [{"chunk_id": "identify"}, {"chunk_id": "orientation"}],
+        "insufficient_evidence": True,
+    }
+
+    answer_marked = score_agent_run(
+        _case(),
+        trace=trace,
+        results=[{"chunk_id": "orientation", "source_document_id": "doc-a"}],
+        answer=answer,
+    )
+    trace_marked = score_agent_run(
+        _case(),
+        trace={**trace, "insufficient_evidence": True},
+        results=[{"chunk_id": "orientation", "source_document_id": "doc-a"}],
+        answer={**answer, "insufficient_evidence": False},
+    )
+
+    assert answer_marked["cells"]["grounded_answer"]["status"] == "fail"
+    assert trace_marked["cells"]["grounded_answer"]["status"] == "fail"
+    assert trace_marked["cells"]["grounded_answer"]["metrics"]["trace_insufficient_evidence"] is True
+
+
+def test_measured_tokens_do_not_inherit_legacy_estimate_cap():
+    trace = {
+        "sufficient": True,
+        "plan": {
+            "mode": "dependent",
+            "hops": [
+                {"hop_id": "one", "depends_on": []},
+                {"hop_id": "two", "depends_on": ["one"]},
+            ],
+        },
+        "evidence_ledger": {
+            "one": {"required": True, "sufficient": True, "strategy": "sparse", "chunk_ids": ["identify"]},
+            "two": {"required": True, "sufficient": True, "strategy": "structural", "chunk_ids": ["orientation"]},
+        },
+        "cost": {"measured": True, "total_tokens": 4_001, "llm_token_estimate": 200},
+    }
+    evaluation = score_agent_run(
+        _case(),
+        trace=trace,
+        results=[{"chunk_id": "orientation", "source_document_id": "doc-a"}],
+        answer={
+            "answer": "The cable is OP-26487 and it is straight.",
+            "citations": [{"chunk_id": "identify"}, {"chunk_id": "orientation"}],
+        },
+    )
+
+    cost_cell = evaluation["cells"]["latency_token_cost"]
+    assert cost_cell["status"] == "pass"
+    assert cost_cell["metrics"]["max_token_estimate"] == 4_000
+    assert cost_cell["metrics"]["max_total_tokens"] is None
+    assert cost_cell["metrics"]["applied_token_limit"] is None
+    assert cost_cell["metrics"]["applied_token_metric"] == "total_tokens"
+
+
+def test_measured_and_estimated_token_caps_are_independent():
+    case = _case()
+    case["source_metadata"] = {
+        "max_agent_token_estimate": 100,
+        "max_agent_total_tokens": 500,
+    }
+    base_trace = {
+        "sufficient": True,
+        "plan": {
+            "mode": "dependent",
+            "hops": [
+                {"hop_id": "one", "depends_on": []},
+                {"hop_id": "two", "depends_on": ["one"]},
+            ],
+        },
+        "evidence_ledger": {
+            "one": {"required": True, "sufficient": True, "strategy": "sparse", "chunk_ids": ["identify"]},
+            "two": {"required": True, "sufficient": True, "strategy": "structural", "chunk_ids": ["orientation"]},
+        },
+    }
+    answer = {
+        "answer": "The cable is OP-26487 and it is straight.",
+        "citations": [{"chunk_id": "identify"}, {"chunk_id": "orientation"}],
+    }
+
+    measured = score_agent_run(
+        case,
+        trace={**base_trace, "cost": {"measured": True, "total_tokens": 501, "llm_token_estimate": 1}},
+        results=[{"chunk_id": "orientation", "source_document_id": "doc-a"}],
+        answer=answer,
+    )
+    estimated = score_agent_run(
+        case,
+        trace={**base_trace, "cost": {"measured": False, "total_tokens": 1, "llm_token_estimate": 101}},
+        results=[{"chunk_id": "orientation", "source_document_id": "doc-a"}],
+        answer=answer,
+    )
+
+    measured_cell = measured["cells"]["latency_token_cost"]
+    estimated_cell = estimated["cells"]["latency_token_cost"]
+    assert measured_cell["status"] == "fail"
+    assert measured_cell["metrics"]["applied_token_limit"] == 500
+    assert estimated_cell["status"] == "fail"
+    assert estimated_cell["metrics"]["applied_token_limit"] == 100
+
+
+def test_expected_insufficient_allows_rejected_candidates_but_not_false_positive_output():
+    case = {
+        "case_id": "invented-model",
+        "query": "What is the range of the invented model?",
+        "retrieval_task": "unanswerable",
+        "expected_evidence_graph": {
+            "mode": "abstain",
+            "category": "unanswerable",
+            "expected_outcome": "insufficient",
+            "nodes": [],
+            "answer_requires": [],
+        },
+    }
+    rejected_trace = {
+        "sufficient": False,
+        "plan": {"mode": "single", "hops": [{"hop_id": "lookup", "depends_on": []}]},
+        "evidence_ledger": {
+            "lookup": {
+                "required": True,
+                "sufficient": False,
+                "strategy": "hybrid",
+                "chunk_ids": ["wrong-model"],
+                "assessment": {
+                    "verification": {
+                        "invalid_citation_ids": ["wrong-model"],
+                        "out_of_scope_chunk_ids": ["wrong-model"],
+                    }
+                },
+            }
+        },
+        "cost": {},
+    }
+    abstention = {
+        "answer": "There is insufficient manual evidence for that model.",
+        "citations": [],
+        "insufficient_evidence": True,
+    }
+
+    correct = score_agent_run(case, trace=rejected_trace, results=[], answer=abstention)
+    false_sufficient = score_agent_run(
+        case,
+        trace={**rejected_trace, "sufficient": True},
+        results=[],
+        answer=abstention,
+    )
+    cited_abstention = score_agent_run(
+        case,
+        trace=rejected_trace,
+        results=[],
+        answer={**abstention, "citations": [{"chunk_id": "wrong-model"}]},
+    )
+
+    assert correct["cells"]["evidence_sufficiency"]["status"] == "pass"
+    assert correct["cells"]["evidence_sufficiency"]["metrics"]["unsupported"] == ["lookup"]
+    assert false_sufficient["cells"]["evidence_sufficiency"]["status"] == "fail"
+    assert cited_abstention["cells"]["grounded_answer"]["status"] == "fail"
+
+
 def test_agent_evaluation_fails_sufficiency_for_verifier_scope_or_citation_violations():
     for field in ("invalid_citation_ids", "out_of_scope_chunk_ids"):
         trace = {
@@ -1010,6 +1318,125 @@ def test_agent_evaluation_ignores_incidental_action_for_how_many_lookup():
     relation = evaluation["cells"]["grounded_answer"]["metrics"]["relation_grounding"]
     assert evaluation["cells"]["grounded_answer"]["status"] == "pass"
     assert relation["passed"] is True
+
+
+def test_relation_grounding_ignores_incidental_actions_when_none_are_expected():
+    relation = _relation_grounding(
+        {
+            "query": "Compare the sampling frequency and interval.",
+            "expected_snippet": "Frequency: 16 kHz; interval: 63 us.",
+        },
+        (
+            "Frequency is 16 kHz and the interval is 63 us. Use the table, "
+            "configure the system, and perform the check as needed."
+        ),
+    )
+
+    assert relation["checked"] is True
+    assert relation["passed"] is True
+
+
+def test_relation_grounding_does_not_treat_bracketed_ui_label_suffix_as_measurement():
+    case = {
+        "query": "Which field holds the measurement value before correction in the LJ-S8000?",
+        "expected_evidence": [
+            {
+                "chunk_id": "chunk-1",
+                "snippet": "enter the current measurement values in the [Before Correction] field of [Correction Value 1].",
+                "required": True,
+            }
+        ],
+    }
+
+    relation = _relation_grounding(
+        case,
+        "Click [Input Meas. Value], then enter the current measurement values in the [Before Correction] field.",
+    )
+
+    assert relation["checked"] is False
+    assert relation["passed"] is True
+
+
+def test_relation_grounding_ignores_structured_cell_footnote_numbers():
+    relation = _relation_grounding(
+        {
+            "query": "Compare the maximum sampling speed and trigger interval.",
+            "expected_evidence": [
+                {
+                    "chunk_id": "speed-cell",
+                    "snippet": (
+                        "Column headers: LJ-X8000A; Row headers: Sampling cycle; "
+                        "Cell value: maximum speed of 16 kHz (63 us) *1 maximum speed "
+                        "of 64 kHz (16 us) *2 maximum speed of 8 kHz (125 us) *3; "
+                        "Row: 2; Column: 2"
+                    ),
+                }
+            ],
+            "expected_source_chunk_ids": ["speed-cell"],
+        },
+        (
+            "The maximum sampling speed is 16 kHz with a 63 us trigger interval; "
+            "the maximum sampling speed is 64 kHz with a 16 us trigger interval; "
+            "the maximum sampling speed is 8 kHz with a 125 us interval."
+        ),
+    )
+
+    assert relation["checked"] is True
+    assert relation["passed"] is True
+    assert relation["expected"]["speed"] == [
+        "125",
+        "16",
+        "16 khz",
+        "63",
+        "64 khz",
+        "8 khz",
+    ]
+
+
+def test_relation_grounding_still_enforces_expected_action_polarity():
+    relation = _relation_grounding(
+        {
+            "query": "What action should I take in a hazardous location?",
+            "expected_snippet": "Do not use this product in a hazardous location.",
+        },
+        "Use this product in a hazardous location.",
+    )
+
+    assert relation["checked"] is True
+    assert relation["passed"] is False
+    assert relation["polarity_mismatch"] is True
+
+
+def test_expected_term_matches_bounded_per_entity_inversion():
+    assert _expected_term_matches_answer(
+        "2 per ca e200lj",
+        "each ca e200lj accepts 2 camera heads",
+    )
+
+
+def test_expected_term_rejects_per_entity_inversion_with_wrong_entity_or_count():
+    assert not _expected_term_matches_answer(
+        "2 per ca e200lj",
+        "each ca e100lj accepts 2 camera heads",
+    )
+    assert not _expected_term_matches_answer(
+        "2 per ca e200lj",
+        "each ca e200lj accepts 3 camera heads",
+    )
+
+
+def test_expected_term_matches_camera_head_count_synonym():
+    assert _expected_term_matches_answer(
+        "4 cameras",
+        "the controller supports a maximum of 4 heads",
+    )
+
+
+def test_expected_term_rejects_camera_head_synonym_with_wrong_count():
+    assert not _expected_term_matches_answer(
+        "4 cameras",
+        "the controller supports a maximum of 3 heads",
+    )
 
 
 def test_agent_evaluation_treats_should_i_configure_values_as_factual_lookup():

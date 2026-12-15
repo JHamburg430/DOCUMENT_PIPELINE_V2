@@ -12,6 +12,8 @@ import httpx
 from manuals_rag_common.config import settings
 from manuals_rag_common import inference_gateway
 from manuals_rag_common.ollama import chat_json
+from manuals_rag_evals.evaluation_contract import score_answer_claim_contract, score_evidence_contract
+from manuals_rag_evals.source_claim_contract import validate_source_claim
 
 
 STOPWORDS = {
@@ -58,6 +60,42 @@ def _trace_question_generation_event(event: str, **fields: object) -> None:
     print(json.dumps(payload, ensure_ascii=True, default=str), flush=True)
 
 
+class QuestionGenerationFailureBudgetExceeded(RuntimeError):
+    """Raised before another source chunk can trigger an over-budget call."""
+
+
+@dataclass
+class QuestionGenerationFailureBudget:
+    total_limit: int
+    consecutive_limit: int
+    total_failures: int = 0
+    consecutive_failures: int = 0
+    exhausted_reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.total_limit < 1 or self.consecutive_limit < 1:
+            raise ValueError("question-generation failure budgets must be positive")
+
+    @property
+    def exhausted(self) -> bool:
+        return self.exhausted_reason is not None
+
+    def record_failure(self, error: Exception) -> None:
+        self.total_failures += 1
+        self.consecutive_failures += 1
+        if self.consecutive_failures >= self.consecutive_limit:
+            self.exhausted_reason = "consecutive_failure_budget_exhausted"
+        elif self.total_failures >= self.total_limit:
+            self.exhausted_reason = "total_failure_budget_exhausted"
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+
+    def raise_if_exhausted(self) -> None:
+        if self.exhausted:
+            raise QuestionGenerationFailureBudgetExceeded(self.exhausted_reason)
+
+
 def _post_ollama_generate_with_optional_trace(
     *,
     client: httpx.Client,
@@ -73,6 +111,7 @@ def _post_ollama_generate_with_optional_trace(
             purpose=trace_event,
             think=request_payload.get("think") if isinstance(request_payload.get("think"), bool) else None,
             options=dict(request_payload.get("options") or {}),
+            response_format=request_payload.get("format"),
             timeout=float(timeout_seconds or settings.ollama_eval_question_timeout_seconds),
             keep_alive=request_payload.get("keep_alive", "10m"),
         )
@@ -527,6 +566,10 @@ Return strict JSON with this shape:
 or
 {"approved":false,"category":"too_vague","feedback":"short actionable feedback for rewriting","answer_in_snippet":false,"false_rejection_check":{"synonym_or_smoother_wording_only":false,"valid_context_anchor_only":false,"single_step_or_setting_how_question":false,"valid_yes_no_restriction_question":false}}
 
+For an approved question, optionally include claim_contract with only
+subject, predicate, object, value, unit, scope, and polarity. Populate a field
+only when the supplied source supports it; never guess missing values.
+
 Allowed rejection categories:
 - too_vague: the question asks for a generic value, item, detail, entry, applicability, or broad topic without a concrete source-backed target.
 - not_answerable_from_snippet: the snippet does not contain the answer, even after using document_context only for disambiguation.
@@ -616,6 +659,17 @@ class RetrievalEvalCase:
     expected_evidence_graph: dict[str, Any] | None = None
     evaluation_split: str | None = None
     adjudication: dict[str, Any] | None = None
+    # Optional v2 evaluation contract.  These fields are additive so older
+    # frozen banks remain loadable and retain their legacy diagnostics.
+    evaluation_contract_enabled: bool | None = None
+    expected_facets: list[dict[str, Any]] | None = None
+    expected_pages: list[int] | None = None
+    expected_version_ids: list[str] | None = None
+    min_recall_at_k: float | None = None
+    require_provenance: bool = False
+    must_not_terms: list[str] | None = None
+    expected_claims: list[str] | None = None
+    answer_must_not_contain: list[str] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -628,6 +682,7 @@ class GeneratedQueryReview:
     feedback: str
     answer_in_snippet: bool | None = None
     false_rejection_check: dict[str, bool] | None = None
+    claim_contract: dict[str, Any] | None = None
 
 
 def normalize_text(text: str) -> str:
@@ -1751,7 +1806,13 @@ def _parse_generated_queries(payload: str) -> list[dict[str, str]]:
 
 def _generated_query_response_is_none(payload: str) -> bool:
     text = _strip_generated_json_wrappers(payload).strip()
-    return text.upper() == "NONE"
+    if text.upper() == "NONE":
+        return True
+    try:
+        decoded = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(decoded, str) and decoded.strip().upper() == "NONE"
 
 
 def _parse_query_review(payload: str) -> GeneratedQueryReview:
@@ -1770,12 +1831,16 @@ def _parse_query_review(payload: str) -> GeneratedQueryReview:
     answer_in_snippet = data.get("answer_in_snippet")
     if not isinstance(answer_in_snippet, bool):
         answer_in_snippet = None
+    claim_contract = data.get("claim_contract")
+    if not isinstance(claim_contract, dict):
+        claim_contract = None
     return GeneratedQueryReview(
         approved=approved,
         category=category,
         feedback=str(data.get("feedback", "")).strip(),
         answer_in_snippet=answer_in_snippet,
         false_rejection_check=false_rejection_check,
+        claim_contract=claim_contract,
     )
 
 
@@ -1905,6 +1970,10 @@ def _request_generated_queries(
                 ),
                 "stream": False,
                 "think": False,
+                # Keep the existing textual NONE sentinel in the prompt, but
+                # require JSON for every structured generation response when
+                # the call crosses the node broker.
+                "format": "json",
                 "options": {
                     "temperature": 0.15,
                     "top_p": 0.85,
@@ -2039,6 +2108,18 @@ def _question_quality_static_check(query: str, content: str) -> tuple[str, str] 
     lowered = text.lower()
     if re.search(r"\b(?:what|which|how|where|when|can|should|is)\s+(?:the\s+)?(?:value|item|detail|entry|information)\b", lowered):
         return "too_vague", "Replace generic wording with the specific source-backed target."
+    # Reject a common model failure mode where a source label is turned into
+    # an unnatural question by combining a modal verb with a generic noun
+    # phrase (for example, "what must match the valid number ...").  This is
+    # deliberately structural: it should catch the pattern across manuals,
+    # without naming a product, command, or document-specific field.
+    if re.search(
+        r"\b(?:what|which)\b.{0,36}\b(?:must|should|needs? to)\b.{0,24}"
+        r"\b(?:the\s+)?(?:valid|current|specified|correct|proper|required|actual)\s+"
+        r"(?:number|value|item|detail|information|entry)\b",
+        lowered,
+    ):
+        return "mechanical_question", "Ask directly for the device behavior, setting, or procedure instead of combining a modal with a generic source label."
     source_words = re.findall(r"[a-z0-9]+", content.lower())
     if source_words:
         source_bigrams = {tuple(source_words[i : i + 2]) for i in range(len(source_words) - 1)}
@@ -2057,6 +2138,7 @@ def generate_user_style_queries(
     prompt_guidance: str | None = None,
     num_ctx: int | None = None,
     timeout_seconds: float | None = None,
+    failure_budget: QuestionGenerationFailureBudget | None = None,
 ) -> list[tuple[str, str]]:
     previous_questions = previous_questions or []
     trace_fields = _question_generation_trace_fields(chunk)
@@ -2083,7 +2165,12 @@ def generate_user_style_queries(
             **trace_fields,
             error=f"{error.__class__.__name__}: {error}",
         )
+        if failure_budget is not None:
+            failure_budget.record_failure(error)
+            failure_budget.raise_if_exhausted()
         return []
+    if failure_budget is not None:
+        failure_budget.record_success()
     if model_declared_none:
         return []
 
@@ -2138,6 +2225,26 @@ def generate_user_style_queries(
                 )
                 continue
             review = _review_generated_query(item["query"], chunk, anchors, num_ctx=num_ctx, timeout_seconds=timeout_seconds)
+            if review.approved and review.claim_contract:
+                claim_check = validate_source_claim(review.claim_contract, str(chunk.get("content") or ""))
+                if not claim_check["supported"]:
+                    review_feedback.append(
+                        {
+                            "question": item["query"],
+                            "category": "not_answerable_from_snippet",
+                            "feedback": "The typed claim is not grounded in the supplied source; correct the subject, relation, value, or scope.",
+                            "answer_in_snippet": False,
+                        }
+                    )
+                    _trace_question_generation_event(
+                        "question_generation_rejected",
+                        chunk_id=chunk.get("id"),
+                        **trace_fields,
+                        question=item["query"],
+                        category="typed_claim_not_grounded",
+                        reason=claim_check["missing_fields"],
+                    )
+                    continue
             if not review.approved:
                 review_feedback.append(
                     {
@@ -2391,6 +2498,7 @@ def build_eval_cases_from_chunks(
     prompt_guidance: str | None = None,
     num_ctx: int | None = None,
     timeout_seconds: float | None = None,
+    failure_budget: QuestionGenerationFailureBudget | None = None,
 ) -> list[RetrievalEvalCase]:
     cases: list[RetrievalEvalCase] = []
     previous_questions_by_chunk_id = previous_questions_by_chunk_id or {}
@@ -2412,19 +2520,23 @@ def build_eval_cases_from_chunks(
             *previous_questions_by_chunk_id.get(str(chunk.get("id")), []),
             *previous_questions_global,
         ]
-        candidates = (
-            generate_user_style_queries(
-                chunk,
-                anchors=anchors,
-                previous_questions=previous_questions,
-                limit=per_chunk_limit,
-                prompt_guidance=prompt_guidance,
-                num_ctx=num_ctx,
-                timeout_seconds=timeout_seconds,
+        try:
+            candidates = (
+                generate_user_style_queries(
+                    chunk,
+                    anchors=anchors,
+                    previous_questions=previous_questions,
+                    limit=per_chunk_limit,
+                    prompt_guidance=prompt_guidance,
+                    num_ctx=num_ctx,
+                    timeout_seconds=timeout_seconds,
+                    failure_budget=failure_budget,
+                )
+                if use_llm_generation
+                else []
             )
-            if use_llm_generation
-            else []
-        )
+        except QuestionGenerationFailureBudgetExceeded:
+            return cases
         if len(anchors) < 1:
             continue
         accepted_query_texts: list[str] = list(previous_questions)
@@ -2445,6 +2557,19 @@ def build_eval_cases_from_chunks(
             expected_terms = extract_anchor_terms(expected_snippet)
             if not expected_terms:
                 expected_terms = anchors
+            expected_evidence = [
+                {
+                    "chunk_id": str(chunk["id"]),
+                    "source_document_id": str(chunk["source_document_id"]),
+                    "document_version_id": str(chunk["document_version_id"]),
+                    "field": str(chunk.get("chunk_type") or "fact"),
+                    "snippet": expected_snippet,
+                    "expected_terms": expected_terms[:4],
+                    "page_from": int(chunk.get("page_from", 0)),
+                    "page_to": int(chunk.get("page_to", 0)),
+                        "required": True,
+                }
+            ]
             cases.append(
                 RetrievalEvalCase(
                     case_id=f"{chunk['id']}::{index}",
@@ -2464,6 +2589,32 @@ def build_eval_cases_from_chunks(
                     source_metadata=source_metadata,
                     benchmark_quality=quality,
                     anchor_terms=expected_terms[:4],
+                    evaluation_contract_enabled=True,
+                    expected_evidence=expected_evidence,
+                    expected_facets=[
+                        {
+                            "facet_id": "primary_evidence",
+                            "label": str(chunk.get("chunk_type") or "fact"),
+                            "expected_chunk_ids": [str(chunk["id"])],
+                            "expected_document_ids": [str(chunk["source_document_id"])],
+                            "expected_version_ids": [str(chunk["document_version_id"])],
+                            "expected_terms": expected_terms[:4],
+                            "expected_pages": [
+                                page
+                                for page in range(int(chunk.get("page_from", 0)), int(chunk.get("page_to", 0)) + 1)
+                                if page > 0
+                            ],
+                            "required": True,
+                        }
+                    ],
+                    expected_pages=[
+                        page
+                        for page in range(int(chunk.get("page_from", 0)), int(chunk.get("page_to", 0)) + 1)
+                        if page > 0
+                    ],
+                    expected_version_ids=[str(chunk["document_version_id"])],
+                    min_recall_at_k=1.0,
+                    require_provenance=True,
                 )
             )
             if len(cases) >= max_cases:
@@ -3960,7 +4111,7 @@ def score_document_selection(
     }
 
 
-def score_search_results(
+def _score_search_results_legacy(
     case: RetrievalEvalCase,
     results: list[dict[str, Any]],
     *,
@@ -4051,6 +4202,35 @@ def score_search_results(
                 "candidate_recall": True,
                 "metadata_document_selection": document_selection,
             }
+        # A concise answer-bearing chunk on the expected page is an acceptable
+        # equivalent when table and atomic renderings split the same row into
+        # different chunk IDs. Require a bounded page span, strong expected
+        # term overlap, and query overlap so a broad same-document section
+        # cannot satisfy this fallback.
+        expected_pages = set(range(int(case.page_from), int(case.page_to) + 1)) if case.page_from and case.page_to else set()
+        result_pages = {
+            int(page)
+            for page in (result.get("pages") or [])
+            if str(page).isdigit()
+        }
+        if (
+            same_document
+            and expected_pages.intersection(result_pages)
+            and len(result_pages) <= 8
+            and overlap >= max(2, min(3, len(case.expected_terms)))
+            and query_overlap >= 2
+        ):
+            return {
+                "passed": True,
+                "rank": rank,
+                "match_reason": "same_page_answerable_evidence",
+                "overlap_terms": overlap,
+                "query_overlap_terms": query_overlap,
+                "failure_category": None,
+                "retrieval_stage": "final_top_k",
+                "candidate_recall": True,
+                "metadata_document_selection": document_selection,
+            }
         if same_document and overlap >= 2 and query_overlap >= 2:
             return {
                 "passed": True,
@@ -4123,6 +4303,30 @@ def score_search_results(
         "candidate_recall": found_same_document,
         "metadata_document_selection": document_selection,
     }
+
+
+def score_search_results(
+    case: RetrievalEvalCase,
+    results: list[dict[str, Any]],
+    *,
+    top_k: int = 5,
+) -> dict[str, Any]:
+    """Score legacy retrieval rules plus the explicit v2 contract."""
+    legacy = _score_search_results_legacy(case, results, top_k=top_k)
+    contract = score_evidence_contract(case, results, top_k=top_k)
+    legacy["evaluation_contract"] = contract
+    if contract.get("enabled") and not contract.get("passed"):
+        legacy["passed"] = False
+        legacy["failure_category"] = "evaluation_contract_failed"
+        legacy["failure_reasons"] = list(
+            dict.fromkeys(
+                [
+                    *(legacy.get("failure_reasons") or []),
+                    *(contract.get("failure_reasons") or []),
+                ]
+            )
+        )
+    return legacy
 
 
 def _answer_document_ids(answer: dict[str, Any], key: str) -> set[str]:
@@ -4372,7 +4576,16 @@ def _add_answer_material_term(terms: list[str], seen: set[str], term: str) -> No
 def _material_answer_terms_from_sentence(sentence: str) -> list[str]:
     material: list[str] = []
     seen: set[str] = set()
-    for token in re.findall(r"\b[A-Za-z]*\d+(?:\.\d+)?[A-Za-z/%.-]*\b|\b[A-Z]{2,}\d+[A-Z0-9-]*\b", sentence):
+    numeric_pattern = re.compile(r"\b[A-Za-z]*\d+(?:\.\d+)?[A-Za-z/%.-]*\b|\b[A-Z]{2,}\d+[A-Z0-9-]*\b")
+    for match in numeric_pattern.finditer(sentence):
+        token = match.group(0)
+        # Bare numbers are answer material when they express a condition or
+        # measured value, but not when explicitly labeled as page/table
+        # structure. Keep this narrow so numeric source/reviewer gates remain
+        # unchanged while procedural row/column artifacts stay ignored.
+        prefix = sentence[max(0, match.start() - 24):match.start()]
+        if token.isdigit() and re.search(r"\b(?:step|row|column|page|table|section)\s*[:#-]?\s*$", prefix, flags=re.IGNORECASE):
+            continue
         _add_answer_material_term(material, seen, token)
     for token in tokenize(sentence):
         if token in ANSWER_SCORING_NUMBER_WORDS:
@@ -4647,7 +4860,12 @@ def _expected_evidence_supported_by_cited_text(item: dict[str, Any], cited_text:
     binding_check = _expected_evidence_binding_check(item, cited_text)
     if not binding_check["passed"]:
         return False
-    expected_terms = [str(term) for term in item.get("expected_terms") or [] if str(term).strip()]
+    snippet_for_term_filter = str(item.get("snippet") or item.get("expected_snippet") or "")
+    expected_terms = [
+        str(term)
+        for term in item.get("expected_terms") or []
+        if str(term).strip() and not _citation_metadata_only_term(str(term), snippet_for_term_filter)
+    ]
     role_terms = [
         term
         for term in expected_terms
@@ -4660,6 +4878,7 @@ def _expected_evidence_supported_by_cited_text(item: dict[str, Any], cited_text:
         term
         for term in extract_anchor_terms(snippet, limit=8)
         if normalize_text(term) not in {"procedure", "step", "setting", "item", "settings", "column", "headers", "row", "cell", "value"}
+        and not _citation_metadata_only_term(str(term), snippet)
     ]
     if not snippet_terms:
         return bool(required_terms)
@@ -4669,6 +4888,21 @@ def _expected_evidence_supported_by_cited_text(item: dict[str, Any], cited_text:
         if _expected_term_matches_text(term, text_lower, text_tokens)
     ]
     return len(matched_snippet_terms) >= max(2, min(len(snippet_terms), len(snippet_terms) - 1))
+
+
+def _citation_metadata_only_term(term: str, snippet: str) -> bool:
+    """Ignore a table row/step identifier when checking equivalent evidence."""
+    normalized = str(term).strip()
+    if not re.fullmatch(r"\d{1,6}", normalized):
+        return False
+    return bool(
+        re.search(r"^\s*\d{1,6}\s*\|", snippet)
+        or re.search(
+            r"\b(?:row|column|step)\s*[:#-]?\s*" + re.escape(normalized) + r"\b",
+            snippet,
+            flags=re.IGNORECASE,
+        )
+    )
 
 
 def _table_evidence_field_family(value: str) -> str:
@@ -5418,6 +5652,7 @@ def score_answer_response(
                 terms["passed"] = True
     citation_fidelity = _answer_citation_fidelity(answer, retrieved_results)
     evidence_citation_support = _expected_evidence_citation_support(case, answer, retrieved_results)
+    claim_contract = score_answer_claim_contract(case, answer)
     equivalent_answer_support = [
         item
         for item in evidence_citation_support.get("coverage", [])
@@ -5456,6 +5691,7 @@ def score_answer_response(
         and citation_fidelity["passed"]
         and evidence_citation_support["passed"]
         and location_completeness["passed"]
+        and claim_contract["passed"]
     )
     failure_reasons: list[str] = []
     if not answer_text:
@@ -5472,6 +5708,8 @@ def score_answer_response(
         failure_reasons.append("unsupported_citation_quote")
     if not evidence_citation_support["passed"]:
         failure_reasons.append("expected_evidence_not_cited")
+    if not claim_contract["passed"]:
+        failure_reasons.append("answer_claim_contract_failed")
     failure_reasons.extend(location_completeness["failure_reasons"])
     if retrieval_evaluation and not retrieval_evaluation.get("passed"):
         failure_reasons.append("retrieval_not_passed")
@@ -5491,6 +5729,7 @@ def score_answer_response(
         "calculation_answer_support": calculation_answer_support,
         "llm_required_information": llm_required_info,
         "configuration_location_completeness": location_completeness,
+        "answer_claim_contract": claim_contract,
     }
 
 
@@ -5522,13 +5761,13 @@ def _configuration_location_answer_completeness(
     if re.search(r"\.pdf\b|\bretrieved evidence\b", first_sentence, flags=re.IGNORECASE):
         failures.append("raw_context_answer")
     if not re.search(
-        r"\b(?:menu|screen|tab|section|page|unit|settings?|options?|area|panel|dialog|folder)\b",
+        r"\b(?:menu|screen|tab|section|page|unit|settings?|options?|area|panel|dialog|folder|click|select)\b",
         first_sentence,
         flags=re.IGNORECASE,
     ):
         failures.append("configuration_location_missing")
     if not re.match(r"^location\s*:", first_sentence, flags=re.IGNORECASE) and not re.search(
-        r"\b(?:in|under|inside|within|from|open|go to|navigate to)\b",
+        r"\b(?:in|under|inside|within|from|open|click|select|go to|navigate to)\b",
         first_sentence,
         flags=re.IGNORECASE,
     ):

@@ -59,6 +59,7 @@ def _documents(
     query = """
         select
             sd.id as document_id,
+            sd.tenant_id,
             sd.corpus_id,
             sd.source_filename,
             sd.current_version_id as version_id,
@@ -66,7 +67,7 @@ def _documents(
             dme.document_version_id as extracted_version_id,
             dme.metadata_json ->> 'metadata_pipeline_version' as extracted_pipeline_version
         from source_documents sd
-        join corpora c on c.id = sd.corpus_id
+        join corpora c on c.id = sd.corpus_id and c.tenant_id = sd.tenant_id
         join document_versions dv on dv.id = sd.current_version_id
         left join document_metadata_extractions dme on dme.source_document_id = sd.id
         where exists (
@@ -263,10 +264,10 @@ def _enqueue_embed_refresh(document: dict[str, Any]) -> tuple[bool, str | None]:
         cur.execute(
             """
             insert into ingestion_runs (
-                id, source_document_id, document_version_id, status, failure_class, created_at, updated_at
-            ) values (%s, %s, %s, 'parsed', null, now(), now())
+                id, tenant_id, source_document_id, document_version_id, status, failure_class, created_at, updated_at
+            ) values (%s, %s, %s, %s, 'parsed', null, now(), now())
             """,
-            (run_id, document["document_id"], document["version_id"]),
+            (run_id, document["tenant_id"], document["document_id"], document["version_id"]),
         )
         conn.commit()
     try:
@@ -276,6 +277,8 @@ def _enqueue_embed_refresh(document: dict[str, Any]) -> tuple[bool, str | None]:
                 "run_id": run_id,
                 "document_id": str(document["document_id"]),
                 "version_id": str(document["version_id"]),
+                "tenant_id": str(document["tenant_id"]),
+                "corpus_id": str(document["corpus_id"]),
                 "metadata_only": True,
             },
         )

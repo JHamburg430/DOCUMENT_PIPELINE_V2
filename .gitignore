@@ -10,12 +10,16 @@ htmlcov/
 .env
 .env.*
 !.env.example
+!manuals_rag/.env.production.example
 
 Technical_Documents/
 manuals_rag/tmp_eval_docs*/
 manuals_rag/test_reports/archive_*/
 manuals_rag/test_reports/*.jsonl
 manuals_rag/test_reports/.question_matrix_jobs.json
+manuals_rag/test_reports/.codex_ui_bridge_token
+manuals_rag/test_reports/improvement_loop/codex/
+manuals_rag/release-evidence/
 
 .DS_Store
 manuals_rag/test_reports/agent_repair_requests/

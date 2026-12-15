@@ -166,6 +166,19 @@ def _clauses(text: str) -> list[str]:
     ]
 
 
+def _is_delimited_label_value(clause: str, match: re.Match[str]) -> bool:
+    """Do not treat numeric UI-label suffixes as measured values.
+
+    Manual labels such as ``[Correction Value 1]`` occur beside genuine
+    measurement roles (for example ``current measurement``).  Counting the
+    label suffix as the measurement makes the evaluator demand a value the
+    answer never claimed.  Bracketed numeric labels are identifiers, not
+    quantitative evidence.
+    """
+    prefix = clause[: match.start()]
+    return prefix.rfind("[") > prefix.rfind("]")
+
+
 def _is_nominal_set_value(clause: str, match: re.Match[str]) -> bool:
     if match.group("action").lower() != "set":
         return False
@@ -224,6 +237,7 @@ def relation_profile(text: str) -> RelationProfile:
                 not match.group("unit")
                 and re.match(r"\s+times?\b", clause[match.end() :], flags=re.IGNORECASE)
             )
+            and not _is_delimited_label_value(clause, match)
         ]
         roles = [
             role_match

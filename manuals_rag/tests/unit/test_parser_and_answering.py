@@ -5,9 +5,12 @@ import fitz
 import manuals_rag_answering.generator as generator_module
 import pytest
 
+from manuals_rag_answering.evidence_gate import gate_agent_answer
 from manuals_rag_answering.generator import (
     _comparison_answer_covers_retrieved_model_sides,
+    _citation_quotes_are_supported,
     _concise_configuration_location_answer,
+    _concise_correction_field_answer,
     _concise_exact_control_answer,
     _concise_general_fallback_answer,
     _concise_structured_table_answer,
@@ -75,6 +78,80 @@ def test_concise_answer_keeps_bullets_required_by_following_precautions_referenc
     assert "magnetic fields" in answer
 
 
+@pytest.mark.parametrize("pages", ([0], [-1], [6], [2, 2], [], [True]))
+def test_citation_pages_must_be_positive_unique_and_bound_to_chunk(pages):
+    result = SearchResult(
+        chunk_id="page-bound",
+        score=0.9,
+        title="Manual.pdf",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[2, 3],
+        section_path=["Setup"],
+        content="Set the controller mode to automatic.",
+        metadata={},
+    )
+
+    assert not _citation_quotes_are_supported(
+        [{"chunk_id": "page-bound", "pages": pages, "quote_span": None}],
+        [result],
+    )
+
+
+def test_citation_pages_accept_exact_chunk_pages():
+    result = SearchResult(
+        chunk_id="page-bound",
+        score=0.9,
+        title="Manual.pdf",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[2, 3],
+        section_path=["Setup"],
+        content="Set the controller mode to automatic.",
+        metadata={},
+    )
+
+    assert _citation_quotes_are_supported(
+        [{"chunk_id": "page-bound", "pages": [2, 3], "quote_span": None}],
+        [result],
+    )
+
+
+def test_evidence_gate_rejects_page_not_present_in_retrieved_passage():
+    answer = {
+        "answer": "Set the controller mode to automatic.",
+        "confidence": "high",
+        "citations": [{"chunk_id": "page-bound", "document_id": "d1", "pages": [4], "quote_span": None}],
+        "used_documents": [],
+        "warnings": [],
+        "followup_questions": [],
+        "insufficient_evidence": False,
+    }
+    observations = [
+        {
+            "tool": "manuals_rag",
+            "result": {
+                "citations": [{"chunk_id": "page-bound", "document_id": "d1"}],
+                "evidence_results": [
+                    {
+                        "chunk_id": "page-bound",
+                        "source_document_id": "d1",
+                        "pages": [2, 3],
+                        "title": "Manual.pdf",
+                        "content": "Set the controller mode to automatic.",
+                        "metadata": {},
+                    }
+                ],
+            },
+        }
+    ]
+
+    gated = gate_agent_answer("How do I set the controller mode?", answer, observations)
+
+    assert gated["evidence_gate"]["status"] == "rejected"
+    assert gated["evidence_gate"]["reason"] == "citation pages are not supported by the retrieved passage"
+
+
 def test_generate_answer_preserves_compound_laser_wavelength_and_output():
     result = SearchResult(
         chunk_id="laser-label",
@@ -99,6 +176,68 @@ def test_generate_answer_preserves_compound_laser_wavelength_and_output():
     assert answer.answer == "The laser wavelength is 405 nm and the output power is 10 mW."
     assert [citation["chunk_id"] for citation in answer.citations] == ["laser-label"]
     assert trace["final_answer"]["answer_source"] == "deterministic_compound_laser_measurement"
+
+
+def test_correction_field_answers_use_the_matching_duplicate_source_record():
+    menu_record = SearchResult(
+        chunk_id="correction-menu",
+        score=0.5,
+        title="LJ-S8000 manual",
+        document_version_id="v1",
+        source_document_id="doc",
+        pages=[101],
+        section_path=["2 Click [Set] under [2-Points]."],
+        content="3 Click [Correction Value 1] - [Input Meas. Value], then enter the current measurement values in the [Before Correction] field of [Correction Value 1].",
+        metadata={"chunk_type": "atomic_text"},
+    )
+    later_record = menu_record.model_copy(
+        update={
+            "chunk_id": "correction-menu-later",
+            "pages": [125],
+            "section_path": ["5 Perform measurement once more."],
+        }
+    )
+
+    menu_answer, menu_sources = _concise_correction_field_answer(
+        "Which menu item opens the input screen for Correction Value 1?",
+        [later_record, menu_record],
+    )
+    holds_answer, holds_sources = _concise_correction_field_answer(
+        "Which field holds the measurement value before correction in the LJ-S8000?",
+        [menu_record, later_record],
+    )
+
+    assert "Click [Correction Value 1]" in menu_answer
+    assert menu_sources[0].chunk_id == "correction-menu"
+    assert "[Before Correction]" in holds_answer
+    assert holds_sources[0].chunk_id == "correction-menu-later"
+
+
+def test_correction_field_answers_support_requested_correction_value_two():
+    record = SearchResult(
+        chunk_id="correction-two",
+        score=0.9,
+        title="LJ-S8000 manual",
+        document_version_id="v1",
+        source_document_id="doc",
+        pages=[101],
+        section_path=["5 Perform measurement once more."],
+        content=(
+            "6 Click [Correction Value 2] - [Input Meas. Value], then enter the current "
+            "measurement values in the [Before Correction] field of [Correction Value 2]."
+        ),
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    answer, sources = _concise_correction_field_answer(
+        "Where do I enter the pre-correction measurement for Correction Value 2?",
+        [record],
+    )
+
+    assert "Correction Value 2" in answer
+    assert "current measurement values" in answer
+    assert "[Before Correction]" in answer
+    assert sources[0].chunk_id == "correction-two"
 
 
 def test_generate_answer_uses_exact_numerical_focus_and_brightness_relationship():
@@ -3324,6 +3463,11 @@ def test_validate_answer_falls_back_when_generated_answer_is_not_supported():
     validated = validate_answer(answer, results)
     assert validated.answer == "Defect Tool"
     assert any("not sufficiently supported" in warning for warning in validated.warnings)
+    assert validated.evidence_gap["status"] == "fallback_applied"
+    assert validated.evidence_gap["final_status"] == "grounded_fallback_accepted"
+    assert validated.evidence_gap["fallback_accepted"] is True
+    assert "answer_evidence_overlap" in validated.evidence_gap["validation_failures"]
+    assert validated.evidence_gap["fallback_validation_failures"] == []
 
 
 def test_multi_part_procedure_fallback_keeps_clause_bound_evidence():
@@ -6303,6 +6447,31 @@ def test_error_cause_number_column_is_not_rendered_as_the_cause():
 
     assert answer.answer == "Cause: The controller output buffer is full."
     assert answer.citations[0]["chunk_id"] == "full-error-row"
+
+
+def test_error_number_pipe_table_selects_requested_row_not_adjacent_error():
+    result = SearchResult(
+        chunk_id="combined-error-table",
+        score=0.9,
+        title="LJ-S8000 Manual",
+        document_version_id="v1",
+        source_document_id="d1",
+        pages=[487],
+        section_path=["A-81"],
+        content=(
+            "Error Number | Error Messages | Cause | Remedy\n"
+            "13301 | Failed to establish a link with the PLC. | PLC-Link connection failed. | "
+            "Check the PLC connection and settings; disable PLC-Link if unused.\n"
+            "13302 | PLC-Link output buffer full. | Output buffer is full. | Reduce output data."
+        ),
+        metadata={"chunk_type": "table_record"},
+    )
+    answer, _trace = generate_answer_with_trace(
+        "What is the remedy for Error Number 13301?", [result]
+    )
+    assert "Check the PLC connection" in answer.answer
+    assert "13302" not in answer.answer
+    assert "Check the PLC connection" in answer.answer
 
 
 def test_generate_answer_uses_deterministic_troubleshooting_path_for_section_evidence(monkeypatch):

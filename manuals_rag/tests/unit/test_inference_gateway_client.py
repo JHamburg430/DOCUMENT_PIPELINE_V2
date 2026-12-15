@@ -8,6 +8,23 @@ from manuals_rag_retrieval import embeddings as retrieval_embeddings
 from manuals_rag_common import ollama
 
 
+@pytest.fixture(autouse=True)
+def _isolate_inference_route(monkeypatch):
+    """Each test opts into its intended direct-gateway or node-broker route."""
+    monkeypatch.delenv("INFERENCE_NODE_BROKER_URL", raising=False)
+    monkeypatch.delenv("INFERENCE_GATEWAY_URL", raising=False)
+    monkeypatch.delenv("INFERENCE_NODE_BROKER_PROTOCOL", raising=False)
+    # Never append mocked routing events to the live monitor journal when the
+    # suite is executed inside the API container. The dedicated privacy test
+    # opts back in with its own temporary file below.
+    monkeypatch.delenv("INFERENCE_ROUTING_EVENT_FILE", raising=False)
+    monkeypatch.delenv("OLLAMA_EVENT_FILE", raising=False)
+    # The client caches the mixed-version broker protocol after its first
+    # successful probe.  Keep that production optimization, but do not let
+    # one test's explicit OpenAI protocol selection leak into another test.
+    monkeypatch.setattr(inference_gateway, "_NODE_BROKER_PROTOCOL", None)
+
+
 def test_gateway_client_builds_application_aware_request(monkeypatch):
     captured = {}
 
@@ -62,6 +79,190 @@ def test_node_broker_requires_no_gateway_credentials(monkeypatch):
     assert path == "/v1/node/broker/inference"
     assert kwargs["json"]["request"]["application"] == "manuals_rag"
     assert "headers" not in kwargs
+
+
+def test_node_broker_uses_current_openai_compatible_routes_after_legacy_404(monkeypatch):
+    calls = []
+
+    class Response:
+        def __init__(self, status, payload):
+            self.status_code = status
+            self._payload = payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                request = httpx.Request("POST", "http://node" + calls[-1][0])
+                raise httpx.HTTPStatusError("not found", request=request, response=httpx.Response(self.status_code, request=request))
+
+        def json(self):
+            return self._payload
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def post(self, path, **kwargs):
+            calls.append((path, kwargs))
+            if path == "/v1/node/broker/inference":
+                return Response(404, {"detail": "not found"})
+            return Response(200, {
+                "choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                "_inference_routing": {"node_id": "gpu-a", "placement": {"mode": "multi_gpu"}},
+            })
+
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_URL", "http://node")
+    monkeypatch.setenv("INFERENCE_APPLICATION", "manuals_rag")
+    monkeypatch.setattr(inference_gateway.httpx, "Client", Client)
+
+    result = inference_gateway.chat(model="qwen3.5:9b", messages=[{"role": "user", "content": "Hi"}], purpose="answer")
+
+    assert [path for path, _ in calls] == ["/v1/node/broker/inference", "/v1/chat/completions"]
+    assert calls[1][1]["headers"]["X-ProVIS-Application"] == "manuals_rag"
+    assert result["message"]["content"] == "ok"
+    assert result["_inference_routing"]["placement"]["mode"] == "multi_gpu"
+
+
+def test_node_broker_routes_embeddings_without_local_ollama_fallback(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            if calls[-1][0] == "/v1/embeddings":
+                return {
+                    "data": [{"embedding": [0.1, 0.2], "index": 0}],
+                    "model": "qwen3-embedding:0.6b",
+                    "_inference_routing": {"node_id": "gpu-a"},
+                }
+            return {"detail": "not found"}
+
+    class Client:
+        def __init__(self, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def post(self, path, **kwargs):
+            calls.append((path, kwargs))
+            return Response()
+
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_URL", "http://node")
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_PROTOCOL", "openai")
+    monkeypatch.setenv("INFERENCE_APPLICATION", "manuals_rag")
+    monkeypatch.setattr(inference_gateway.httpx, "Client", Client)
+
+    result = inference_gateway.embeddings(
+        model="qwen3-embedding:0.6b",
+        inputs=["manual passage"],
+        purpose="retrieval",
+    )
+
+    assert [path for path, _ in calls] == ["/v1/embeddings"]
+    assert result["embeddings"] == [[0.1, 0.2]]
+
+
+def test_node_broker_persists_privacy_safe_routing_event(monkeypatch, tmp_path):
+    event_file = tmp_path / "routing.jsonl"
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {
+                "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                "_inference_routing": {
+                    "node_id": "gpu-a",
+                    "placement": {"mode": "multi_gpu", "gpu_ids": ["GPU-1"], "backend": "ollama"},
+                },
+            }
+
+    class Client:
+        def __init__(self, **_kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def post(self, _path, **_kwargs):
+            return Response()
+
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_URL", "http://node")
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_PROTOCOL", "openai")
+    monkeypatch.setenv("OLLAMA_EVENT_FILE", str(event_file))
+    monkeypatch.setattr(inference_gateway.httpx, "Client", Client)
+
+    inference_gateway.chat(
+        model="qwen3.5:9b",
+        messages=[{"role": "user", "content": "private prompt"}],
+        purpose="answer",
+    )
+
+    event = json.loads(event_file.read_text(encoding="utf-8").splitlines()[-1])
+    assert event["kind"] == "inference_routing"
+    assert event["operation"] == "chat"
+    assert event["routing"]["node_id"] == "gpu-a"
+    assert event["routing"]["placement"]["gpu_ids"] == ["GPU-1"]
+    assert "private prompt" not in event_file.read_text(encoding="utf-8")
+
+
+def test_gateway_retries_only_transient_availability_errors(monkeypatch):
+    calls = []
+
+    class Response:
+        def __init__(self, status):
+            self.status_code = status
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                request = httpx.Request("POST", "http://gateway/v1/inference")
+                raise httpx.HTTPStatusError("unauthorized", request=request, response=httpx.Response(self.status_code, request=request))
+
+        def json(self):
+            return {"routing": {}, "response": {"message": {"content": "ok"}}}
+
+    class Client:
+        def post(self, path, **kwargs):
+            calls.append(path)
+            return Response(503 if len(calls) == 1 else 200)
+
+    monkeypatch.setenv("INFERENCE_GATEWAY_MAX_ATTEMPTS", "2")
+    monkeypatch.setenv("INFERENCE_GATEWAY_RETRY_BACKOFF_SECONDS", "0")
+    result = inference_gateway._post_json(Client(), "/v1/inference", json_body={})
+
+    assert result["response"]["message"]["content"] == "ok"
+    assert calls == ["/v1/inference", "/v1/inference"]
+
+
+def test_gateway_does_not_retry_authentication_errors(monkeypatch):
+    calls = []
+
+    class Client:
+        def post(self, path, **kwargs):
+            calls.append(path)
+            request = httpx.Request("POST", "http://gateway/v1/inference")
+            response = httpx.Response(401, request=request)
+            return response
+
+    monkeypatch.setenv("INFERENCE_GATEWAY_MAX_ATTEMPTS", "3")
+    monkeypatch.setenv("INFERENCE_GATEWAY_RETRY_BACKOFF_SECONDS", "0")
+
+    with pytest.raises(httpx.HTTPStatusError):
+        inference_gateway._post_json(Client(), "/v1/inference", json_body={})
+    assert calls == ["/v1/inference"]
 
 
 def test_gateway_client_builds_embedding_request(monkeypatch):
@@ -123,6 +324,82 @@ def test_gateway_client_builds_generate_request(monkeypatch):
     assert kwargs["json"]["operation"] == "generate"
     assert kwargs["json"]["payload"]["stream"] is False
     assert kwargs["json"]["request"]["context_tokens"] == 32768
+
+
+def test_node_broker_generate_translates_json_mode_for_openai(monkeypatch):
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self): return None
+        def json(self):
+            return {"choices": [{"message": {"content": "{\"ready\":true}"}}]}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def post(self, path, **kwargs):
+            captured["path"] = path
+            captured["json"] = kwargs["json"]
+            return Response()
+
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_URL", "http://node")
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_PROTOCOL", "openai")
+    monkeypatch.setattr(inference_gateway.httpx, "Client", Client)
+    inference_gateway.generate(
+        model="qwen3.5:27b",
+        prompt="Return JSON.",
+        purpose="question_generation",
+        response_format="json",
+        options={"num_predict": 32},
+    )
+    payload = captured["json"]
+    assert captured["path"] == "/v1/chat/completions"
+    assert payload["model"] == "qwen3.5:27b"
+    assert payload["messages"][0]["role"] == "user"
+    assert payload["stream"] is False
+    assert payload["options"] == {"num_predict": 32}
+    assert payload["response_format"] == {"type": "json_object"}
+    assert "format" not in payload
+
+
+def test_node_broker_generate_preserves_legacy_ollama_format(monkeypatch):
+    captured = {}
+
+    class Response:
+        status_code = 200
+
+        def raise_for_status(self): return None
+        def json(self): return {"response": {"response": "{\"ready\":true}"}}
+
+    class Client:
+        def __init__(self, **kwargs): pass
+        def __enter__(self): return self
+        def __exit__(self, *args): return None
+        def post(self, path, **kwargs):
+            captured["path"] = path
+            captured["json"] = kwargs["json"]
+            return Response()
+
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_URL", "http://node")
+    monkeypatch.setenv("INFERENCE_NODE_BROKER_PROTOCOL", "legacy")
+    monkeypatch.setattr(inference_gateway.httpx, "Client", Client)
+    inference_gateway.generate(
+        model="qwen3.5:27b",
+        prompt="Return JSON.",
+        purpose="question_generation",
+        response_format="json",
+        options={"num_predict": 32},
+    )
+    payload = captured["json"]["payload"]
+    assert captured["path"] == "/v1/node/broker/inference"
+    assert payload["model"] == "qwen3.5:27b"
+    assert payload["stream"] is False
+    assert payload["options"] == {"num_predict": 32}
+    assert payload["format"] == "json"
+    assert "response_format" not in payload
 
 
 def test_retrieval_embedding_call_uses_gateway_when_enabled(monkeypatch):

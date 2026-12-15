@@ -19,6 +19,13 @@ def test_agentic_query_safely_declines_visual_dependency_before_retrieval(monkey
         "settings",
         SimpleNamespace(**{**vars(main.settings), "agentic_retrieval_enabled": True}),
     )
+    monkeypatch.setattr(
+        main,
+        "fetch_all",
+        lambda *_args: [
+            {"id": "manuals", "permissions_json": {"roles": ["end_user"]}}
+        ],
+    )
 
     response = client.post(
         "/query",
@@ -397,6 +404,68 @@ def test_agentic_answer_reduces_each_confirmed_required_claim(monkeypatch):
     assert {citation["chunk_id"] for citation in answer.citations} == {"weight", "direction"}
 
 
+def test_agentic_answer_reduces_one_confirmed_fact_from_its_verified_evidence(monkeypatch):
+    result = main.SearchResult(
+        chunk_id="baud-rate",
+        score=1.0,
+        title="Controller manual",
+        document_version_id="controller-v1",
+        source_document_id="controller-doc",
+        pages=[8],
+        section_path=["Serial communication"],
+        content="Select the RS-232C interface and set the baud rate to 9600 bps.",
+        metadata={},
+    )
+    calls = []
+
+    def fake_reduce(objective, branch_results, rationale):
+        calls.append((objective, [item.chunk_id for item in branch_results], rationale))
+        return main.AnswerResponse(
+            answer="Select the RS-232C interface and set the baud rate to 9600 bps.",
+            confidence="high",
+            used_documents=[{"document_id": result.source_document_id}],
+            citations=[{"chunk_id": result.chunk_id, "document_id": result.source_document_id, "pages": result.pages}],
+            warnings=[],
+            followup_questions=[],
+            insufficient_evidence=False,
+        )
+
+    monkeypatch.setattr(main, "_answer_confirmed_claim", fake_reduce)
+    answer = main._generate_agentic_answer(
+        "Which serial interface and baud rate should I use?",
+        [result],
+        {
+            "required_claim_support": {"serial_claim": ["baud-rate"]},
+            "verification_facets": [
+                {
+                    "facet_id": "serial_claim",
+                    "requirement": "Identify the serial interface and baud rate.",
+                    "required": True,
+                    "status": "confirmed",
+                    "confirmed": True,
+                    "evidence_chunk_ids": ["baud-rate"],
+                }
+            ],
+            "evidence_ledger": {
+                "serial_claim": {
+                    "assessment": {
+                        "verification": {"rationale": "The same source unit states both settings."}
+                    }
+                }
+            },
+        },
+    )
+
+    assert calls == [
+        (
+            "Identify the serial interface and baud rate.",
+            ["baud-rate"],
+            "The same source unit states both settings.",
+        )
+    ]
+    assert "9600" in answer.answer
+
+
 def _fake_query_result():
     return {
         "answer": {
@@ -447,12 +516,19 @@ def test_query_can_return_pdf_download_source_assets(monkeypatch):
         def presigned_get_url(self, bucket, object_name, *, expires):
             return f"http://minio.local/{bucket}/{object_name}?signed=1"
 
-    def fake_fetch_all(_query, _params):
+    def fake_fetch_all(query, _params):
+        if "from corpora" in query:
+            return [
+                {
+                    "id": "manuals_vendor_keyence",
+                    "permissions_json": {"roles": ["end_user"]},
+                }
+            ]
         return [
             {
                 "id": "doc-1",
                 "tenant_id": "tenant-1",
-                "current_version_id": "ver-1",
+                "version_id": "ver-1",
                 "title": "Manual",
                 "source_filename": "Manual.pdf",
                 "storage_uri": "s3://manuals-originals/tenant-1/sha256/manual.pdf",
@@ -492,27 +568,35 @@ def test_query_can_return_stored_page_and_table_image_assets(monkeypatch):
         def presigned_get_url(self, bucket, object_name, *, expires):
             return f"http://minio.local/{bucket}/{object_name}?signed=1"
 
-    def fake_fetch_all(_query, _params):
+    def fake_fetch_all(query, _params):
+        if "from corpora" in query:
+            return [
+                {
+                    "id": "manuals_vendor_keyence",
+                    "permissions_json": {"roles": ["end_user"]},
+                }
+            ]
         return [
             {
                 "id": "doc-1",
                 "tenant_id": "tenant-1",
-                "current_version_id": "ver-1",
+                "current_version_id": "ver-2",
+                "version_id": "ver-1",
                 "title": "Manual",
                 "source_filename": "Manual.pdf",
                 "storage_uri": "s3://manuals-originals/tenant-1/sha256/manual.pdf",
-                "docling_artifact_uri": "s3://manuals-artifacts/tenant-1/artifact.json",
+                "docling_artifact_uri": "s3://manuals-artifacts/tenant-1/ver-1/artifact.json",
             }
         ]
 
     def fake_image_assets(_store, _document):
         return {
-            "page_images": [{"page": 2, "uri": "s3://manuals-artifacts/tenant-1/page-0002.png"}],
+            "page_images": [{"page": 2, "uri": "s3://manuals-artifacts/tenant-1/ver-1/page-0002.png"}],
             "table_images": [
                 {
                     "page": 2,
                     "table_index": 1,
-                    "uri": "s3://manuals-artifacts/tenant-1/table-0001.png",
+                    "uri": "s3://manuals-artifacts/tenant-1/ver-1/table-0001.png",
                     "bbox": {"l": 1, "t": 2, "r": 3, "b": 4},
                 }
             ],
@@ -537,9 +621,10 @@ def test_query_can_return_stored_page_and_table_image_assets(monkeypatch):
     assert response.status_code == 200
     payload = response.json()
     assert payload["source_assets"]["citation_pages"][0]["page_image_url"] == (
-        "http://minio.local/manuals-artifacts/tenant-1/page-0002.png?signed=1"
+        "http://minio.local/manuals-artifacts/tenant-1/ver-1/page-0002.png?signed=1"
     )
     assert payload["source_assets"]["tables"][0]["table_image_url"] == (
-        "http://minio.local/manuals-artifacts/tenant-1/table-0001.png?signed=1"
+        "http://minio.local/manuals-artifacts/tenant-1/ver-1/table-0001.png?signed=1"
     )
+    assert payload["source_assets"]["documents"][0]["version_id"] == "ver-1"
     assert payload["citations"][0]["table_assets"][0]["table_index"] == 1

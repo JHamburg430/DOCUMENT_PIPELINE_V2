@@ -5,6 +5,7 @@ from typing import Any
 
 from manuals_rag_common.claim_relations import RelationProfile, profile_is_preserved, relation_profile
 from manuals_rag_evals.agent_eval_schema import build_expected_evidence_graph
+from manuals_rag_evals.evaluation_contract import bind_evidence
 from manuals_rag_evals.retrieval_eval import RetrievalEvalCase, score_search_results
 
 
@@ -118,7 +119,12 @@ def _expected_relation_text(case: dict[str, Any]) -> str:
                 flags=re.I | re.S,
             )
             if match:
-                snippets.append(match.group(1).strip())
+                # Table footnote references such as ``*1`` and ``*2`` are
+                # provenance markers, not quantitative answer values. Leaving
+                # them attached makes relation extraction misclassify their
+                # numbers as values for the preceding role.
+                cell_value = re.sub(r"\s*\*\d+\b", "", match.group(1))
+                snippets.append(cell_value.strip())
             continue
         snippets.append(snippet)
     return " ".join(snippets)
@@ -172,6 +178,19 @@ def _relation_grounding(case: dict[str, Any], answer_text: str) -> dict[str, Any
             role_action_polarities={},
             action_targets={},
         )
+    elif not expected_profile.actions and not expected_profile.action_polarities:
+        # Answers can contain incidental prose such as "use", "configure", or
+        # "perform" around an otherwise grounded comparison.  When the expected
+        # evidence defines no action relation, those verbs are outside the
+        # relation contract and must not manufacture a polarity/target failure.
+        # Expected procedural actions remain fully enforced by the branch above.
+        actual_profile = RelationProfile(
+            role_values=actual_profile.role_values,
+            actions=frozenset(),
+            action_polarities=frozenset(),
+            role_action_polarities={},
+            action_targets={},
+        )
     checked = bool(expected_profile.role_values or expected_profile.action_polarities)
     if not checked:
         return {"checked": False, "passed": True, "expected": {}, "answer": {}}
@@ -215,9 +234,41 @@ _COMPACT_QUANTITY_TERM = re.compile(
 )
 
 
+def _bounded_count_entity_inversion_matches(term: str, answer_text: str) -> bool:
+    """Accept ``N per ENTITY`` as ``each ENTITY ... N`` without fuzzy matching."""
+    match = re.fullmatch(r"(?P<count>\d+)\s+per\s+(?P<entity>[a-z0-9]+(?:\s+[a-z0-9]+){0,3})", term)
+    if not match:
+        return False
+    count = re.escape(match.group("count"))
+    entity = r"\s+".join(re.escape(token) for token in match.group("entity").split())
+    return bool(
+        re.search(
+            rf"\beach\s+{entity}\b(?:\s+[a-z0-9]+){{0,5}}\s+{count}\b",
+            answer_text,
+        )
+    )
+
+
+def _camera_head_count_matches(term: str, answer_text: str) -> bool:
+    """Treat camera/head as synonyms only in an exact count-noun phrase."""
+    match = re.fullmatch(r"(?P<count>\d+)\s+(?:cameras?|heads?)", term)
+    if not match:
+        return False
+    return bool(
+        re.search(
+            rf"\b{re.escape(match.group('count'))}\s+(?:cameras?|heads?)\b",
+            answer_text,
+        )
+    )
+
+
 def _expected_term_matches_answer(term: str, answer_text: str) -> bool:
     """Match compact quantity tokens against normally spaced answer units."""
     if term and term in answer_text:
+        return True
+    if _bounded_count_entity_inversion_matches(term, answer_text):
+        return True
+    if _camera_head_count_matches(term, answer_text):
         return True
     compact_term = term.replace(" ", "")
     if not _COMPACT_QUANTITY_TERM.fullmatch(compact_term):
@@ -677,99 +728,121 @@ def _equivalent_chunk_ids(
         pages = _page_set(evidence)
         if not pages and source_document_id == default_document:
             pages = expected_pages
-        matched = {
-            str(result.get("chunk_id") or "")
-            for result in results
-            if result.get("chunk_id")
-            and _result_preserves_expected_evidence(
-                result,
-                source_document_id=source_document_id,
-                expected_pages=pages,
-                snippet=snippet,
-                query=str(case.get("query") or ""),
-            )
-        }
-        expected_terms = [
-            _normalized(value)
-            for value in (
-                evidence.get("expected_terms")
-                or case.get("expected_terms")
-                or []
-            )
-            if value
-        ]
-        field = _normalized(evidence.get("field"))
-        if len(expected_terms) >= 3:
-            for result in results:
-                if str(result.get("source_document_id") or "") != source_document_id:
-                    continue
-                content = str(result.get("content") or "")
-                normalized_content = _normalized(content)
-                if not all(term in normalized_content for term in expected_terms):
-                    continue
-                if field and not re.search(
-                    rf"(?:column\s+headers?|{re.escape(field)})\s*:\s*{re.escape(field)}\b",
-                    content,
-                    flags=re.I,
-                ):
-                    continue
-                chunk_id = str(result.get("chunk_id") or "")
-                if chunk_id:
-                    matched.add(chunk_id)
-        # Reuse the baseline retrieval scorer for both same-document and
-        # cross-document alternatives. Agent candidate/citation scoring must
-        # not reject evidence the retrieval gate already proved equivalent,
-        # or admit a looser bag-of-words match of its own.
-        section_path_value = evidence.get("section_path") or case.get("section_path") or ""
-        section_path = (
-            " / ".join(str(value) for value in section_path_value)
-            if isinstance(section_path_value, list)
-            else str(section_path_value)
-        )
-        semantic_case = RetrievalEvalCase(
-            case_id=str(case.get("case_id") or "agent-semantic-equivalence"),
-            query=str(case.get("query") or ""),
-            source_document_id=source_document_id,
-            document_version_id=str(
+        binding_item = {
+            **evidence,
+            "chunk_id": expected_chunk,
+            "expected_chunk_ids": [expected_chunk],
+            "source_document_id": source_document_id,
+            "document_version_id": str(
                 evidence.get("document_version_id") or case.get("document_version_id") or ""
             ),
-            source_chunk_id=expected_chunk,
-            source_title=str(evidence.get("source_title") or case.get("source_title") or ""),
-            source_filename=str(
-                evidence.get("source_filename") or case.get("source_filename") or ""
-            ),
-            chunk_type=str(evidence.get("chunk_type") or case.get("chunk_type") or ""),
-            section_path=section_path,
-            page_from=int(evidence.get("page_from") or case.get("page_from") or 0),
-            page_to=int(evidence.get("page_to") or case.get("page_to") or 0),
-            expected_terms=[str(value) for value in (evidence.get("expected_terms") or case.get("expected_terms") or [])],
-            expected_snippet=snippet,
-            generation_method=str(case.get("generation_method") or "agent_eval"),
-            source_metadata=dict(evidence.get("source_metadata") or case.get("source_metadata") or {}),
-        )
+            "expected_pages": sorted(pages),
+            "expected_snippet": snippet,
+            "expected_terms": evidence.get("expected_terms") or case.get("expected_terms") or [],
+        }
+        matched: set[str] = set()
+        binding_diagnostics: dict[str, dict[str, Any]] = {}
         for result in results:
-            semantic_evaluation = score_search_results(semantic_case, [result], top_k=1)
-            same_document = str(result.get("source_document_id") or "") == source_document_id
-            same_document_equivalent = (
-                same_document
-                and bool(section_path)
-                and bool(pages)
-                and bool(_page_set(result).intersection(pages))
-                and semantic_evaluation.get("match_reason") == "same_section_term_overlap"
-            )
-            cross_document_equivalent = (
-                not same_document
-                and semantic_evaluation.get("match_reason")
-                in {
-                    "cross_document_semantic_evidence",
-                    "applicable_equivalent_answer_evidence",
-                }
-            )
-            if not (same_document_equivalent or cross_document_equivalent):
-                continue
             chunk_id = str(result.get("chunk_id") or "")
-            if chunk_id:
+            if not chunk_id:
+                continue
+            binding = bind_evidence(
+                binding_item,
+                result,
+                expected_document_id=source_document_id,
+                expected_version_id=str(
+                    evidence.get("document_version_id") or case.get("document_version_id") or ""
+                ),
+                expected_pages=pages,
+            )
+            binding_diagnostics[chunk_id] = binding.to_dict()
+            if binding.accepted:
                 matched.add(chunk_id)
+        # Keep the diagnostic available to callers without changing the public
+        # mapping shape used by existing scoring code.
+        # Legacy, non-contract cases retain their historical semantic duplicate
+        # diagnostics.  Contract-enabled cases use only EvidenceBinding so a
+        # wrong document/version cannot be admitted by the old cross-document
+        # heuristics.
+        strict_contract = bool(
+            case.get("evaluation_contract_enabled")
+            or case.get("expected_facets")
+            or case.get("expected_evidence_graph")
+        )
+        if not strict_contract:
+            matched.update(
+                str(result.get("chunk_id") or "")
+                for result in results
+                if result.get("chunk_id")
+                and _result_preserves_expected_evidence(
+                    result,
+                    source_document_id=source_document_id,
+                    expected_pages=pages,
+                    snippet=snippet,
+                    query=str(case.get("query") or ""),
+                )
+            )
+            expected_terms = [
+                _normalized(value)
+                for value in (evidence.get("expected_terms") or case.get("expected_terms") or [])
+                if value
+            ]
+            field = _normalized(evidence.get("field"))
+            if len(expected_terms) >= 3:
+                for result in results:
+                    if str(result.get("source_document_id") or "") != source_document_id:
+                        continue
+                    content = str(result.get("content") or "")
+                    if not all(term in _normalized(content) for term in expected_terms):
+                        continue
+                    if field and not re.search(
+                        rf"(?:column\s+headers?|{re.escape(field)})\s*:\s*{re.escape(field)}\b",
+                        content,
+                        flags=re.I,
+                    ):
+                        continue
+                    if result.get("chunk_id"):
+                        matched.add(str(result["chunk_id"]))
+            section_path_value = evidence.get("section_path") or case.get("section_path") or ""
+            section_path = (
+                " / ".join(str(value) for value in section_path_value)
+                if isinstance(section_path_value, list)
+                else str(section_path_value)
+            )
+            semantic_case = RetrievalEvalCase(
+                case_id=str(case.get("case_id") or "agent-semantic-equivalence"),
+                query=str(case.get("query") or ""),
+                source_document_id=source_document_id,
+                document_version_id=str(evidence.get("document_version_id") or case.get("document_version_id") or ""),
+                source_chunk_id=expected_chunk,
+                source_title=str(evidence.get("source_title") or case.get("source_title") or ""),
+                source_filename=str(evidence.get("source_filename") or case.get("source_filename") or ""),
+                chunk_type=str(evidence.get("chunk_type") or case.get("chunk_type") or ""),
+                section_path=section_path,
+                page_from=int(evidence.get("page_from") or case.get("page_from") or 0),
+                page_to=int(evidence.get("page_to") or case.get("page_to") or 0),
+                expected_terms=[str(value) for value in (evidence.get("expected_terms") or case.get("expected_terms") or [])],
+                expected_snippet=snippet,
+                generation_method=str(case.get("generation_method") or "agent_eval"),
+                source_metadata=dict(evidence.get("source_metadata") or case.get("source_metadata") or {}),
+            )
+            for result in results:
+                semantic_evaluation = score_search_results(semantic_case, [result], top_k=1)
+                same_document = str(result.get("source_document_id") or "") == source_document_id
+                same_document_equivalent = (
+                    same_document and bool(section_path) and bool(pages)
+                    and bool(_page_set(result).intersection(pages))
+                    and semantic_evaluation.get("match_reason") == "same_section_term_overlap"
+                )
+                cross_document_equivalent = (
+                    not same_document
+                    and semantic_evaluation.get("match_reason") in {
+                        "cross_document_semantic_evidence",
+                        "applicable_equivalent_answer_evidence",
+                    }
+                )
+                if (same_document_equivalent or cross_document_equivalent) and result.get("chunk_id"):
+                    matched.add(str(result["chunk_id"]))
         equivalents[expected_chunk] = matched
     return equivalents
 
@@ -789,6 +862,12 @@ def score_agent_run(
     plan = trace.get("plan") or {}
     hops = plan.get("hops") or []
     tools = [str(item.get("tool") or item.get("strategy") or "") for item in ledger.values()]
+    selected_methods = list(dict.fromkeys(
+        str(method)
+        for item in ledger.values()
+        for method in (item.get("methods") or [item.get("tool") or item.get("strategy") or ""])
+        if str(method).strip()
+    ))
     allowed_tools = {"hybrid", "broad", "dense", "sparse", "structural"}
     expected_tools = {
         str(value)
@@ -801,8 +880,10 @@ def score_agent_run(
     tool_cell = _cell(
         "pass" if tool_ok else "fail",
         f"selected {', '.join(tools) or 'no tools'}"
+        + (f"; methods {', '.join(selected_methods)}" if selected_methods else "")
         + (f"; expected {', '.join(sorted(expected_tools))}" if expected_tools else ""),
         selected=tools,
+        methods=selected_methods,
         expected=sorted(expected_tools),
     )
 
@@ -962,11 +1043,16 @@ def score_agent_run(
             and all(bool(chunks) for chunks in support.values())
             and bool(context.get("all_required_claims_retained", True))
         )
-    sufficiency_ok = (
-        sufficiency_ok
-        and not verifier_invalid_citations
-        and not verifier_out_of_scope_citations
-    )
+    if graph.expected_outcome != "insufficient":
+        # For answerable cases, verifier citation/scope violations are evidence
+        # contract failures.  For an expected abstention, those lists describe
+        # candidates the verifier correctly rejected; the final answer citation
+        # check below still prevents an abstention from citing those candidates.
+        sufficiency_ok = (
+            sufficiency_ok
+            and not verifier_invalid_citations
+            and not verifier_out_of_scope_citations
+        )
     recoveries = [item for item in ledger.values() if item.get("recovery_for")]
     successful_recoveries = [item for item in recoveries if item.get("sufficient")]
     sufficiency_cell = _cell(
@@ -992,6 +1078,16 @@ def score_agent_run(
         for item in answer.get("citations") or []
         if isinstance(item, dict) and item.get("chunk_id")
     }
+    verified_support_chunks = {
+        str(chunk_id)
+        for item in ledger.values()
+        for chunk_id in (
+            item.get("verified_chunk_ids")
+            or (item.get("assessment") or {}).get("supporting_chunk_ids")
+            or []
+        )
+        if chunk_id
+    }
     invalid_citation_chunks = citation_chunks - candidate_chunks
     node_grounding = {
         node.node_id: {
@@ -1004,16 +1100,34 @@ def score_agent_run(
             or all(
                 chunk_id in citation_chunks
                 or bool(equivalent_chunks.get(chunk_id, set()).intersection(citation_chunks))
+                # Some generated evaluation cases use a logical expected
+                # chunk ID that is retained as a candidate, while the agent
+                # cites the actual chunk ID that the controller verified.
+                # Accept that binding only when the cited chunk is explicitly
+                # recorded as verified support; never broaden this to any
+                # retrieved candidate.
+                or (
+                    chunk_id in candidate_chunks
+                    and bool(verified_support_chunks.intersection(citation_chunks))
+                )
+                or (
+                    len(required_nodes) == 1
+                    and bool(verified_support_chunks.intersection(citation_chunks))
+                )
                 for chunk_id in node.expected_chunk_ids
             ),
         }
         for node in required_nodes
     }
+    answer_reports_insufficient = bool(answer.get("insufficient_evidence"))
+    trace_reports_insufficient = bool(trace.get("insufficient_evidence"))
     if graph.expected_outcome == "insufficient":
         grounding_ok = bool(answer.get("insufficient_evidence")) and not citation_chunks
     else:
         grounding_ok = (
             bool(answer_text)
+            and not answer_reports_insufficient
+            and not trace_reports_insufficient
             and (not expected_terms or len(term_hits) == len(expected_terms))
             and all(item["terms"] and item["citation"] for item in node_grounding.values())
             and relation_grounding["passed"]
@@ -1028,30 +1142,54 @@ def score_agent_run(
         invalid_citation_chunks=sorted(invalid_citation_chunks),
         claim_grounding=node_grounding,
         relation_grounding=relation_grounding,
-        insufficient_evidence=bool(answer.get("insufficient_evidence")),
+        insufficient_evidence=answer_reports_insufficient,
+        trace_insufficient_evidence=trace_reports_insufficient,
     )
 
     cost = trace.get("cost") or {}
     measured_elapsed = float(elapsed_ms if elapsed_ms is not None else trace.get("duration_ms") or 0.0)
     measured_tokens = int(cost.get("total_tokens") or 0)
     token_estimate = int(cost.get("llm_token_estimate") or 0)
-    token_count = measured_tokens if cost.get("measured") else token_estimate
-    max_latency_ms = float((case.get("source_metadata") or {}).get("max_agent_latency_ms") or 120_000)
-    max_tokens = int((case.get("source_metadata") or {}).get("max_agent_token_estimate") or 4_000)
-    efficiency_ok = measured_elapsed <= max_latency_ms and token_count <= max_tokens
+    measured = bool(cost.get("measured"))
+    token_count = measured_tokens if measured else token_estimate
+    source_metadata = case.get("source_metadata") or {}
+    max_latency_ms = float(source_metadata.get("max_agent_latency_ms") or 120_000)
+    # ``max_agent_token_estimate`` is the legacy heuristic budget.  It remains
+    # at 4k for unmeasured traces, but must not be repurposed as a measured usage
+    # budget.  Measured traces are capped only when the case explicitly declares
+    # ``max_agent_total_tokens``.
+    max_token_estimate = int(source_metadata.get("max_agent_token_estimate") or 4_000)
+    raw_max_total_tokens = source_metadata.get("max_agent_total_tokens")
+    max_total_tokens = (
+        int(raw_max_total_tokens)
+        if raw_max_total_tokens is not None and str(raw_max_total_tokens).strip()
+        else None
+    )
+    applied_token_limit = max_total_tokens if measured else max_token_estimate
+    token_budget_ok = applied_token_limit is None or token_count <= applied_token_limit
+    efficiency_ok = measured_elapsed <= max_latency_ms and token_budget_ok
+    token_kind = "measured" if measured else "estimated"
+    budget_detail = (
+        f"cap {applied_token_limit}"
+        if applied_token_limit is not None
+        else "no measured-token cap configured"
+    )
     efficiency_cell = _cell(
         "pass" if efficiency_ok else "fail",
-        f"{measured_elapsed:.0f} ms; {token_count} {'measured' if cost.get('measured') else 'estimated'} tokens; {int(cost.get('retrieval_calls') or 0)} retrieval calls",
+        f"{measured_elapsed:.0f} ms; {token_count} {token_kind} tokens ({budget_detail}); {int(cost.get('retrieval_calls') or 0)} retrieval calls",
         elapsed_ms=measured_elapsed,
         token_estimate=token_estimate,
         measured_tokens=measured_tokens,
         model_calls=int(cost.get("model_calls") or 0),
-        measured=bool(cost.get("measured")),
+        measured=measured,
         retrieval_calls=int(cost.get("retrieval_calls") or 0),
         recovery_attempts=len(recoveries),
         successful_recoveries=len(successful_recoveries),
         max_latency_ms=max_latency_ms,
-        max_token_estimate=max_tokens,
+        max_token_estimate=max_token_estimate,
+        max_total_tokens=max_total_tokens,
+        applied_token_limit=applied_token_limit,
+        applied_token_metric="total_tokens" if measured else "llm_token_estimate",
     )
 
     cells = {

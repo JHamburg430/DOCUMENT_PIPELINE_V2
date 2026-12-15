@@ -6,6 +6,7 @@ import sys
 import uuid
 
 from manuals_rag_common.config import settings
+from manuals_rag_common.telemetry_privacy import redact_text
 
 request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id", default="-")
 
@@ -13,6 +14,10 @@ request_id_var: contextvars.ContextVar[str] = contextvars.ContextVar("request_id
 class RequestIdFilter(logging.Filter):
     def filter(self, record: logging.LogRecord) -> bool:
         record.request_id = request_id_var.get()
+        # Format arguments before redaction so credentials cannot survive in
+        # deferred %-style logging parameters or proxy exception strings.
+        record.msg = redact_text(record.getMessage(), max_chars=4096)
+        record.args = ()
         return True
 
 

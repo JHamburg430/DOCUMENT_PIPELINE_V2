@@ -365,7 +365,12 @@ def test_apply_metadata_commits_document_payload_atomically_before_enqueue(monke
     monkeypatch.setattr(_MODULE, "enqueue", lambda queue, payload: queued.append((queue, payload)))
 
     chunk_count, embed_enqueued, warning = _MODULE._apply_metadata(
-        {"document_id": "doc-a", "version_id": "version-a"},
+        {
+            "document_id": "doc-a",
+            "version_id": "version-a",
+            "tenant_id": "tenant-a",
+            "corpus_id": "manuals",
+        },
         metadata,
         enqueue_embed=True,
     )
@@ -378,6 +383,8 @@ def test_apply_metadata_commits_document_payload_atomically_before_enqueue(monke
     assert connections[0].commits == 1
     assert queued[0][0] == "embed_jobs"
     assert queued[0][1]["metadata_only"] is True
+    assert queued[0][1]["tenant_id"] == "tenant-a"
+    assert queued[0][1]["corpus_id"] == "manuals"
 
 
 def test_exact_planned_report_apply_uses_report_metadata_without_reextracting(monkeypatch, tmp_path):

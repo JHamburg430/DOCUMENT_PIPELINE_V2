@@ -89,7 +89,8 @@ class VisualRetrievalSidecar:
         client: QdrantClient | None = None,
         encoder: VisualEncoder | None = None,
     ) -> None:
-        self.client = client or QdrantClient(url=settings.qdrant_url)
+        options = {"api_key": settings.qdrant_api_key} if settings.qdrant_api_key else {}
+        self.client = client or QdrantClient(url=settings.qdrant_url, **options)
         self.encoder = encoder or load_visual_encoder()
 
     def ensure_collection(self, corpus_id: str, vector_size: int = VISUAL_VECTOR_SIZE) -> None:

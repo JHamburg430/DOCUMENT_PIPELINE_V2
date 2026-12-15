@@ -52,10 +52,12 @@ class RunRegistry:
             raise ValueError("last_sequence must be a non-negative integer")
         with self._lock:
             previous = self._runs.get(run_id)
+            normalized_workflow = str(workflow or "").strip()
+            normalized_status = str(status or "").strip().casefold()
             snapshot = RunSnapshot(
                 run_id=run_id,
-                workflow=workflow or (previous.workflow if previous else "unknown"),
-                status=status or (previous.status if previous else "unknown"),
+                workflow=normalized_workflow if normalized_workflow and normalized_workflow != "unknown" else (previous.workflow if previous else "unknown"),
+                status=normalized_status if normalized_status and normalized_status != "unknown" else (previous.status if previous else "unknown"),
                 last_sequence=max(last_sequence, previous.last_sequence if previous else 0),
                 subscribers=previous.subscribers if previous else 0,
                 source=source,

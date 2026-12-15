@@ -1,4 +1,5 @@
 import httpx
+import pytest
 
 from manuals_rag_common.config import settings
 from manuals_rag_retrieval.embeddings import (
@@ -8,6 +9,13 @@ from manuals_rag_retrieval.embeddings import (
     embed_query_dense,
     normalize_for_embedding,
 )
+
+
+@pytest.fixture(autouse=True)
+def _use_direct_ollama_embedding_path(monkeypatch):
+    """These tests exercise the direct client; gateway routing has its own suite."""
+    monkeypatch.delenv("INFERENCE_NODE_BROKER_URL", raising=False)
+    monkeypatch.delenv("INFERENCE_GATEWAY_URL", raising=False)
 
 
 def test_normalize_for_embedding_clips_long_text():

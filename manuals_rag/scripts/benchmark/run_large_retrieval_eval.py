@@ -35,7 +35,10 @@ from manuals_rag_evals.retrieval_eval import (
     multi_step_case_quality_rejection_reason,
     score_answer_response,
     score_search_results,
+    QuestionGenerationFailureBudget,
+    QuestionGenerationFailureBudgetExceeded,
 )
+from manuals_rag_common.config import settings
 from manuals_rag_evals.retrieval_eval import RetrievalEvalCase
 
 
@@ -265,8 +268,17 @@ def create_corpus(corpus_id: str) -> None:
     )
 
 
-def requeue_embed_job(*, run_id: str, document_id: str, version_id: str) -> None:
-    payload = json.dumps({"run_id": run_id, "document_id": document_id, "version_id": version_id}, separators=(",", ":"))
+def requeue_embed_job(*, run_id: str, document_id: str, version_id: str, corpus_id: str) -> None:
+    payload = json.dumps(
+        {
+            "run_id": run_id,
+            "document_id": document_id,
+            "version_id": version_id,
+            "tenant_id": os.getenv("DEFAULT_TENANT_ID", "local-tenant"),
+            "corpus_id": corpus_id,
+        },
+        separators=(",", ":"),
+    )
     subprocess.run(
         ["docker", "exec", "compose-redis-1", "redis-cli", "LPUSH", "embed_jobs", payload],
         check=True,
@@ -300,7 +312,12 @@ def upload_and_ingest(file_path: Path, *, corpus_id: str) -> dict[str, Any]:
         if run["status"] == "parsed":
             parsed_polls += 1
             if parsed_polls >= 3 and not requeued:
-                requeue_embed_job(run_id=run_id, document_id=document["document_id"], version_id=document["version_id"])
+                requeue_embed_job(
+                    run_id=run_id,
+                    document_id=document["document_id"],
+                    version_id=document["version_id"],
+                    corpus_id=corpus_id,
+                )
                 requeued = True
             time.sleep(2)
             continue
@@ -828,6 +845,7 @@ def build_single_step_generation_cases_until_target(
     prompt_guidance: str | None,
     num_ctx: int | None,
     timeout_seconds: float | None,
+    failure_budget: QuestionGenerationFailureBudget | None = None,
 ) -> list[RetrievalEvalCase]:
     from manuals_rag_evals.retrieval_eval import _section_context_key
 
@@ -859,18 +877,22 @@ def build_single_step_generation_cases_until_target(
             cursor += window_size
             continue
         remaining = max_cases - len(accepted)
-        batch = build_eval_cases_from_chunks(
-            window_chunks,
-            max_cases=remaining,
-            per_chunk_limit=per_chunk_limit,
-            use_llm_generation=use_llm_generation,
-            previous_questions_by_chunk_id=previous_by_chunk,
-            previous_questions_by_section_key=previous_by_section,
-            previous_questions_global=accepted_query_texts,
-            prompt_guidance=prompt_guidance,
-            num_ctx=num_ctx,
-            timeout_seconds=timeout_seconds,
-        )
+        try:
+            batch = build_eval_cases_from_chunks(
+                window_chunks,
+                max_cases=remaining,
+                per_chunk_limit=per_chunk_limit,
+                use_llm_generation=use_llm_generation,
+                previous_questions_by_chunk_id=previous_by_chunk,
+                previous_questions_by_section_key=previous_by_section,
+                previous_questions_global=accepted_query_texts,
+                prompt_guidance=prompt_guidance,
+                num_ctx=num_ctx,
+                timeout_seconds=timeout_seconds,
+                failure_budget=failure_budget,
+            )
+        except QuestionGenerationFailureBudgetExceeded:
+            break
         globally_distinct_batch: list[RetrievalEvalCase] = []
         for case in batch:
             if _has_near_duplicate_query(case.query, accepted_query_texts):
@@ -881,6 +903,8 @@ def build_single_step_generation_cases_until_target(
         for case in globally_distinct_batch:
             previous_by_chunk.setdefault(str(case.source_chunk_id), []).append(case.query)
             previous_by_section.setdefault(_section_context_key(case.to_dict()), []).append(case.query)
+        if failure_budget is not None and failure_budget.exhausted:
+            break
         cursor += window_size
     return accepted
 
@@ -1300,6 +1324,8 @@ def main() -> int:
         ],
     }
 
+    generation_failure_budget = None
+    generation_stop_reason = "not_applicable"
     if args.dataset_path:
         cases, rejected_cases = load_eval_cases_and_rejections_from_dataset(
             args.dataset_path,
@@ -1339,6 +1365,10 @@ def main() -> int:
                 )
             ]
         else:
+            generation_failure_budget = QuestionGenerationFailureBudget(
+                total_limit=settings.ollama_eval_question_generation_failure_budget,
+                consecutive_limit=settings.ollama_eval_question_generation_consecutive_failure_budget,
+            )
             previous_questions_by_chunk_id, previous_questions_by_section_key = load_previous_questions_from_datasets(
                 args.previous_questions_dataset
             )
@@ -1359,15 +1389,39 @@ def main() -> int:
                         if args.question_generation_timeout_seconds > 0
                         else None
                     ),
+                    failure_budget=generation_failure_budget,
                 )
             ]
 
+            if generation_failure_budget.exhausted:
+                generation_stop_reason = generation_failure_budget.exhausted_reason or "failure_budget_exhausted"
+            elif len(cases) >= args.max_queries:
+                generation_stop_reason = "target_reached"
+            else:
+                generation_stop_reason = "source_chunks_exhausted"
+
     if not cases:
         partition_label = "document holdout" if args.held_out_document_count else "selected documents"
-        raise SystemExit(
-            f"No eligible {args.retrieval_task} cases were generated from the {partition_label}; "
-            "adjust the partition, case family, or generation window."
+        reason = (
+            f"; generation stopped because {generation_stop_reason}"
+            if generation_failure_budget and generation_failure_budget.exhausted
+            else ""
         )
+        raise SystemExit(
+            f"No eligible {args.retrieval_task} cases were generated from the {partition_label}{reason}; "
+            "no dataset was written. Adjust the partition, case family, or generation window."
+        )
+
+    target_reached = len(cases) >= args.max_queries
+    generation_outcome = "full_target" if target_reached else "bounded_partial"
+    generation_metadata = {
+        "generation_outcome": generation_outcome,
+        "generation_stop_reason": generation_stop_reason,
+        "generation_target_questions": args.max_queries,
+        "generation_accepted_questions": len(cases),
+        "generation_failure_count": generation_failure_budget.total_failures if generation_failure_budget else 0,
+        "generation_consecutive_failures": generation_failure_budget.consecutive_failures if generation_failure_budget else 0,
+    }
 
     reused_retrieval_by_case_id: dict[str, dict[str, Any]] = {}
     if args.retrieval_results_path:
@@ -1418,6 +1472,7 @@ def main() -> int:
             "total_questions": len(cases),
             "retrieval_task": args.retrieval_task,
             "evaluation_skipped": True,
+            **generation_metadata,
         }
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         manifest_path.write_text(
@@ -1444,6 +1499,7 @@ def main() -> int:
                     "summary_path": str(summary_path),
                     "results_path": None,
                     "evaluation_skipped": True,
+                    **generation_metadata,
                     "selected_documents": [str(path) for path in selected_docs],
                 },
                 indent=2,
@@ -1453,6 +1509,7 @@ def main() -> int:
         )
         print(json.dumps(summary, indent=2), flush=True)
         print(json.dumps({"dataset_path": str(dataset_path), "summary_path": str(summary_path), "results_path": None}, indent=2), flush=True)
+        print(json.dumps({"event": "question_generation_outcome", **generation_metadata}), flush=True)
         return 0
 
     results: list[dict[str, Any]] = []
@@ -1584,6 +1641,7 @@ def main() -> int:
                 "results_path": str(results_path),
                 "progress_path": str(progress_path),
                 "summary_path": str(summary_path),
+                **generation_metadata,
                 "selected_documents": [str(path) for path in selected_docs],
             },
             indent=2,
@@ -1593,6 +1651,7 @@ def main() -> int:
     )
     print(json.dumps(summary, indent=2), flush=True)
     print(json.dumps({"dataset_path": str(dataset_path), "results_path": str(results_path), "summary_path": str(summary_path)}, indent=2), flush=True)
+    print(json.dumps({"event": "question_generation_outcome", **generation_metadata}), flush=True)
     return 0
 
 

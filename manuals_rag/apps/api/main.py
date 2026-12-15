@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import queue
 import re
@@ -10,10 +11,11 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from datetime import datetime, timezone
 from io import BytesIO
+from pathlib import Path
 from threading import Lock, Thread
 from time import perf_counter
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from uuid import uuid4
 
 import fitz
@@ -41,12 +43,17 @@ from manuals_rag_answering.agentic_retrieval import (
     visual_evidence_unavailable_answer,
 )
 from manuals_rag_answering.generator import generate_answer, validate_answer
-from manuals_rag_answering.react_agent import run_react_agent
+from manuals_rag_answering.react_agent import controller_gate_open, run_react_agent
 from manuals_rag_common import inference_gateway
 from manuals_rag_common.config import settings
 from manuals_rag_common.db import execute, fetch_all, fetch_one, json_dumps
 from manuals_rag_common.ids import sha256_bytes
 from manuals_rag_common.ingestion_progress import ensure_ingestion_step_table, initialize_ingestion_steps
+from manuals_rag_common.ingestion_admission import (
+    AdmissionMetadataError,
+    get_admission_state,
+    set_admission_state,
+)
 from manuals_rag_common.logging import configure_logging, new_request_id, request_id_var
 from manuals_rag_common.ollama import (
     build_chat_payload,
@@ -68,9 +75,21 @@ from manuals_rag_observability.metrics import (
     QUERY_DURATION,
     READINESS_STATUS,
 )
+from manuals_rag_parsers.admission import (
+    DocumentAdmissionError,
+    admission_policy_from_settings,
+    validate_pdf_admission,
+)
 from manuals_rag_parsers.metadata import infer_document_metadata
 from manuals_rag_permissions.auth import Principal, require_role
-from manuals_rag_retrieval.retriever import build_filters, retrieve, reranker_residency_status
+from manuals_rag_retrieval.retriever import (
+    build_filters,
+    reranker_gpu_status,
+    reranker_residency_status,
+    retrieve,
+    warm_reranker,
+)
+from manuals_rag_retrieval.retrieval_learning import shadow_recommendation
 from manuals_rag_schemas.documents import (
     AnswerResponse,
     QueryRequest,
@@ -85,6 +104,95 @@ AGENT_CLAIM_ANSWER_SCHEMA = {
     "properties": {"answer": {"type": "string"}},
     "required": ["answer"],
 }
+
+logger = logging.getLogger(__name__)
+
+RETRIEVAL_POLICY_STATE_PATH = Path(__file__).resolve().parents[2] / "test_reports" / "retrieval_policy_agent_state.json"
+
+
+def _retrieval_policy_decision(request: QueryRequest | ReactAgentRequest, *, backend: str) -> dict[str, Any]:
+    """Return a traceable policy decision without changing default routing."""
+    mode = str(getattr(request, "retrieval_policy", "disabled") or "disabled")
+    if mode == "disabled":
+        return {"mode": "disabled", "execution": "disabled", "recommendation": None}
+    decision = shadow_recommendation(
+        RETRIEVAL_POLICY_STATE_PATH,
+        query=request.query,
+        category="live_agent",
+        retrieval_task="agentic_retrieval",
+        backend=backend,
+    )
+    decision["mode"] = mode
+    if mode != "learned":
+        decision["execution"] = "disabled"
+        return decision
+    # Learned execution is an explicit parallel workflow.  It still only
+    # permits strategies understood by the controller and leaves all other
+    # routing decisions unchanged when the policy has no recommendation.
+    decision["execution"] = "enabled" if decision.get("eligibility", {}).get("eligible") and decision.get("recommendation") in {"hybrid", "broad", "dense", "sparse", "structural"} else "disabled"
+    return decision
+
+
+def _extractive_confirmed_claim_text(objective: str, results: list[SearchResult]) -> str:
+    """Select a compact source passage when the claim reducer is too terse."""
+    objective_terms = {
+        token.casefold()
+        for token in re.findall(r"[a-z0-9][a-z0-9./:-]+", objective)
+        if len(token) > 2
+        and token.casefold()
+        not in {
+            "what", "which", "where", "when", "does", "should", "use",
+            "the", "for", "how", "can", "enter", "set", "this", "that",
+        }
+    }
+    candidates: list[tuple[float, str]] = []
+    for result in results[:8]:
+        metadata = result.metadata or {}
+        for source_text in (
+            str(result.content or ""),
+            str(metadata.get("local_rerank_context") or ""),
+            str(metadata.get("context_window") or ""),
+            str(metadata.get("parent_context") or ""),
+        ):
+            normalized = re.sub(r"\s+", " ", source_text).strip()
+            if not normalized:
+                continue
+            pieces = [piece.strip(" .") for piece in re.split(r"(?:\n+|(?<=[.!?])\s+)", normalized)]
+            for piece in pieces:
+                if len(piece) < 18:
+                    continue
+                lowered = piece.casefold()
+                piece_terms = set(re.findall(r"[a-z0-9][a-z0-9./:-]+", lowered))
+                overlap = len(objective_terms & piece_terms)
+                if overlap == 0:
+                    continue
+                score = float(overlap)
+                if re.search(r"\b(?:click|enter|select|specify|set|changed|change|failed|initialization|reconnect)\b", lowered):
+                    score += 2.0
+                if re.search(r"\b(?:start of program|before correction|input meas|currently valid execute no|correction value)\b", lowered):
+                    score += 3.0
+                candidates.append((score, piece))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda item: (item[0], len(item[1])), reverse=True)
+    return candidates[0][1][:1400]
+
+
+def _claim_reducer_needs_source_fallback(objective: str, answer_text: str) -> bool:
+    normalized = re.sub(r"\s+", " ", answer_text).strip()
+    if len(normalized) < 24:
+        return True
+    if re.fullmatch(r"(?:yes|no|true|false|[A-Za-z][A-Za-z0-9 -]{0,40})[.!]?", normalized, flags=re.I):
+        return True
+    if re.search(r"\b(?:when|where|which|how|does)\b", objective, flags=re.I):
+        return not bool(
+            re.search(
+                r"\b(?:click|enter|select|specify|set|during|when|field|menu|screen|initialization|reconnect|because|start|program)\b",
+                normalized,
+                flags=re.I,
+            )
+        )
+    return False
 
 
 def _answer_confirmed_claim(
@@ -102,7 +210,11 @@ def _answer_confirmed_claim(
                     "content": (
                         "Answer exactly one requested claim using only the independently confirmed "
                         "evidence. Return strict JSON with one key, answer. State the requested fact "
-                        "directly and concisely; do not mention chunk IDs or the verification process."
+                        "directly and concisely; preserve exact source terminology for command names, "
+                        "object numbers, menu items, field names, and named correction values. For a "
+                        "when/where question, include the condition or UI path explicitly rather than "
+                        "only paraphrasing the surrounding procedure. Do not mention chunk IDs or the "
+                        "verification process."
                     ),
                 },
                 {
@@ -156,7 +268,12 @@ def _answer_confirmed_claim(
         followup_questions=[],
         insufficient_evidence=False,
     )
-    return validate_answer(answer, results, query=objective)
+    validated = validate_answer(answer, results, query=objective)
+    if not validated.warnings and _claim_reducer_needs_source_fallback(objective, validated.answer):
+        extractive = _extractive_confirmed_claim_text(objective, results)
+        if extractive:
+            return _answer_from_results(extractive, results)
+    return validated
 
 
 def _deterministic_agentic_answer(
@@ -376,7 +493,34 @@ def _generate_agentic_answer(
         return deterministic_answer
     required_support = dict(trace.get("required_claim_support") or {})
     if len(required_support) <= 1:
-        answer = generate_answer(query, results)
+        # A single controller hop is still a required-fact contract.  Route it
+        # through the same claim reducer used for compound requests so the
+        # answer model sees the verified objective and its evidence together,
+        # rather than an unconstrained summary prompt that can omit a value or
+        # relation after retrieval has already succeeded.
+        facets = [
+            facet
+            for facet in trace.get("verification_facets") or []
+            if facet.get("required") and facet.get("status") == "confirmed"
+        ]
+        single_facet = facets[0] if len(facets) == 1 else None
+        if single_facet is not None and results:
+            fact_id = str(single_facet.get("facet_id") or "")
+            fact_results = [
+                result
+                for result in results
+                if result.chunk_id in {str(value) for value in single_facet.get("evidence_chunk_ids") or []}
+            ]
+            fact_results = fact_results or results
+            fact_entry = (trace.get("evidence_ledger") or {}).get(fact_id) or {}
+            verification = (fact_entry.get("assessment") or {}).get("verification") or {}
+            answer = _answer_confirmed_claim(
+                str(single_facet.get("requirement") or query),
+                fact_results,
+                str(verification.get("rationale") or ""),
+            )
+        else:
+            answer = generate_answer(query, results)
         # A procedure can be one controller hop while still containing many
         # independently verified facets. Preserve every facet's supporting
         # chunk in the answer contract so the downstream evidence gate can
@@ -502,7 +646,12 @@ def _upsert_corpus(
     *,
     update_on_conflict: bool = True,
 ) -> None:
-    conflict_action = "do update set name = excluded.name, permissions_json = excluded.permissions_json" if update_on_conflict else "do nothing"
+    conflict_action = (
+        "do update set name = excluded.name, permissions_json = excluded.permissions_json "
+        "where corpora.tenant_id = excluded.tenant_id"
+        if update_on_conflict
+        else "do nothing"
+    )
     execute(
         f"""
         insert into corpora (id, tenant_id, name, permissions_json)
@@ -527,14 +676,36 @@ def _safe_filename(filename: str) -> str:
     return f"{safe_stem or 'document'}{safe_extension}"
 
 
+async def _read_upload_bounded(upload: UploadFile, *, max_bytes: int) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        while True:
+            chunk = await upload.read(min(1024 * 1024, max_bytes + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+            if total > max_bytes:
+                raise DocumentAdmissionError(
+                    "DOCUMENT_TOO_LARGE",
+                    "Document exceeds the configured byte limit.",
+                    http_status=413,
+                )
+    finally:
+        await upload.close()
+    return b"".join(chunks)
+
+
 def _fetch_eval_chunk_rows(
     *,
+    tenant_id: str,
     corpus_ids: list[str],
     document_id: str | None,
     max_chunks: int,
 ) -> list[dict[str, Any]]:
-    where = ["rc.is_active = true", "rc.chunk_level = 1", "length(rc.content) >= 40"]
-    params: list[Any] = []
+    where = ["rc.is_active = true", "rc.chunk_level = 1", "length(rc.content) >= 40", "sd.tenant_id = %s"]
+    params: list[Any] = [tenant_id]
     if document_id:
         where.append("rc.source_document_id = %s")
         params.append(document_id)
@@ -570,6 +741,7 @@ def _fetch_eval_chunk_rows(
             from app_runs ar
             cross join lateral jsonb_array_elements(coalesce(ar.result_json -> 'items', '[]'::jsonb)) item
             where ar.run_type = 'end_to_end_eval'
+              and ar.tenant_id = %s
               and ar.status = 'completed'
             group by item -> 'case' ->> 'source_chunk_id'
         ) eval_history on eval_history.source_chunk_id = rc.id
@@ -589,11 +761,16 @@ def _fetch_eval_chunk_rows(
           length(rc.content) desc
         limit %s
         """,
-        tuple(params),
+        tuple([tenant_id, *params]),
     )
 
 
-def _fetch_previous_eval_questions_by_chunk_id(chunk_ids: list[str], *, limit_per_chunk: int = 10) -> dict[str, list[str]]:
+def _fetch_previous_eval_questions_by_chunk_id(
+    chunk_ids: list[str],
+    *,
+    tenant_id: str,
+    limit_per_chunk: int = 10,
+) -> dict[str, list[str]]:
     if not chunk_ids:
         return {}
     rows = fetch_all(
@@ -605,12 +782,13 @@ def _fetch_previous_eval_questions_by_chunk_id(chunk_ids: list[str], *, limit_pe
         from app_runs ar
         cross join lateral jsonb_array_elements(coalesce(ar.result_json -> 'items', '[]'::jsonb)) item
         where ar.run_type = 'end_to_end_eval'
+          and ar.tenant_id = %s
           and ar.status = 'completed'
           and item -> 'case' ->> 'source_chunk_id' = any(%s)
           and coalesce(item -> 'case' ->> 'query', '') <> ''
         order by ar.created_at desc
         """,
-        (chunk_ids,),
+        (tenant_id, chunk_ids),
     )
     questions_by_chunk_id: dict[str, list[str]] = {}
     for row in rows:
@@ -637,6 +815,7 @@ def _eval_section_context_key(row: dict[str, Any]) -> str:
 def _fetch_previous_eval_questions_by_section_key(
     chunk_rows: list[dict[str, Any]],
     *,
+    tenant_id: str,
     limit_per_section: int = 30,
 ) -> dict[str, list[str]]:
     section_keys = {
@@ -657,6 +836,7 @@ def _fetch_previous_eval_questions_by_section_key(
         from app_runs ar
         cross join lateral jsonb_array_elements(coalesce(ar.result_json -> 'items', '[]'::jsonb)) item
         where ar.run_type = 'end_to_end_eval'
+          and ar.tenant_id = %s
           and ar.status = 'completed'
           and item -> 'case' ->> 'source_document_id' = any(%s)
           and item -> 'case' ->> 'document_version_id' = any(%s)
@@ -664,6 +844,7 @@ def _fetch_previous_eval_questions_by_section_key(
         order by ar.created_at desc
         """,
         (
+            tenant_id,
             sorted({key.split("\x1f")[0] for key in section_keys}),
             sorted({key.split("\x1f")[1] for key in section_keys}),
         ),
@@ -912,6 +1093,7 @@ def _ensure_run_tables() -> None:
         """
         create table if not exists app_runs (
             id uuid primary key,
+            tenant_id text not null,
             run_type text not null,
             status text not null,
             request_json jsonb not null default '{}'::jsonb,
@@ -928,6 +1110,7 @@ def _ensure_run_tables() -> None:
         create table if not exists app_run_events (
             id bigserial primary key,
             run_id uuid not null references app_runs(id) on delete cascade,
+            tenant_id text not null,
             event_index integer not null,
             event_json jsonb not null,
             created_at timestamptz not null default now(),
@@ -937,11 +1120,16 @@ def _ensure_run_tables() -> None:
     )
 
 
-def _create_persisted_run(run_id: str, run_type: str, request_payload: dict[str, Any]) -> None:
+def _create_persisted_run(
+    run_id: str,
+    tenant_id: str,
+    run_type: str,
+    request_payload: dict[str, Any],
+) -> None:
     execute(
         """
-        insert into app_runs (id, run_type, status, request_json, progress_json, created_at, updated_at)
-        values (%s, %s, 'queued', %s::jsonb, '{}'::jsonb, now(), now())
+        insert into app_runs (id, tenant_id, run_type, status, request_json, progress_json, created_at, updated_at)
+        values (%s, %s, %s, 'queued', %s::jsonb, '{}'::jsonb, now(), now())
         on conflict (id) do update
         set run_type = excluded.run_type,
             status = excluded.status,
@@ -950,20 +1138,25 @@ def _create_persisted_run(run_id: str, run_type: str, request_payload: dict[str,
             result_json = null,
             error = null,
             updated_at = now()
+        where app_runs.tenant_id = excluded.tenant_id
         """,
-        (run_id, run_type, json_dumps(request_payload)),
+        (run_id, tenant_id, run_type, json_dumps(request_payload)),
     )
 
 
 def _update_persisted_run(
     run_id: str,
+    tenant_id: str,
     *,
     status: str | None = None,
     progress: dict[str, Any] | None = None,
     result: dict[str, Any] | None = None,
     error: str | None = None,
 ) -> None:
-    current = fetch_one("select progress_json from app_runs where id = %s", (run_id,)) or {}
+    current = fetch_one(
+        "select progress_json from app_runs where id = %s and tenant_id = %s",
+        (run_id, tenant_id),
+    ) or {}
     progress_payload = progress if progress is not None else dict(current.get("progress_json") or {})
     execute(
         """
@@ -973,7 +1166,7 @@ def _update_persisted_run(
             result_json = coalesce(%s::jsonb, result_json),
             error = coalesce(%s, error),
             updated_at = now()
-        where id = %s
+        where id = %s and tenant_id = %s
         """,
         (
             status,
@@ -981,22 +1174,23 @@ def _update_persisted_run(
             json_dumps(result) if result is not None else None,
             error,
             run_id,
+            tenant_id,
         ),
     )
 
 
-def _append_run_event(run_id: str, event_index: int, event: dict[str, Any]) -> None:
+def _append_run_event(run_id: str, tenant_id: str, event_index: int, event: dict[str, Any]) -> None:
     execute(
         """
-        insert into app_run_events (run_id, event_index, event_json, created_at)
-        values (%s, %s, %s::jsonb, now())
+        insert into app_run_events (run_id, tenant_id, event_index, event_json, created_at)
+        values (%s, %s, %s, %s::jsonb, now())
         on conflict (run_id, event_index) do nothing
         """,
-        (run_id, event_index, json_dumps(event)),
+        (run_id, tenant_id, event_index, json_dumps(event)),
     )
 
 
-def _fail_stale_running_runs() -> None:
+def _fail_stale_running_runs(tenant_id: str) -> None:
     execute(
         """
         update app_runs
@@ -1004,18 +1198,26 @@ def _fail_stale_running_runs() -> None:
             error = coalesce(error, 'Run was left running without progress and was marked failed.'),
             updated_at = now()
         where status = 'running'
+          and tenant_id = %s
           and updated_at < now() - interval '10 minutes'
-        """
+        """,
+        (tenant_id,),
     )
 
 
-def _finalize_abandoned_run(run_id: str, message: str) -> None:
-    current = fetch_one("select status from app_runs where id = %s", (run_id,))
+def _finalize_abandoned_run(run_id: str, tenant_id: str, message: str) -> None:
+    current = fetch_one(
+        "select status from app_runs where id = %s and tenant_id = %s",
+        (run_id, tenant_id),
+    )
     if current and current.get("status") == "running":
-        _update_persisted_run(run_id, status="failed", error=message)
+        _update_persisted_run(run_id, tenant_id, status="failed", error=message)
 
 
-def _load_eval_cases(payload: dict[str, Any]) -> tuple[list[str], str | None, list[RetrievalEvalCase], list[str]]:
+def _load_eval_cases(
+    payload: dict[str, Any],
+    tenant_id: str,
+) -> tuple[list[str], str | None, list[RetrievalEvalCase], list[str]]:
     corpus_ids = [str(item).strip() for item in payload.get("corpus_ids", []) if str(item).strip()]
     document_id = str(payload.get("document_id") or "").strip() or None
     max_questions = max(1, min(int(payload.get("max_questions") or 10), 50))
@@ -1023,11 +1225,20 @@ def _load_eval_cases(payload: dict[str, Any]) -> tuple[list[str], str | None, li
     use_llm_generation = bool(payload.get("use_llm_generation", True))
     if not document_id and not corpus_ids:
         raise HTTPException(status_code=400, detail="Provide corpus_ids for all-doc eval or document_id for a single-document eval.")
-    chunk_rows = _fetch_eval_chunk_rows(corpus_ids=corpus_ids, document_id=document_id, max_chunks=max_chunks)
-    previous_questions_by_chunk_id = _fetch_previous_eval_questions_by_chunk_id(
-        [str(row.get("id")) for row in chunk_rows if row.get("id")]
+    chunk_rows = _fetch_eval_chunk_rows(
+        tenant_id=tenant_id,
+        corpus_ids=corpus_ids,
+        document_id=document_id,
+        max_chunks=max_chunks,
     )
-    previous_questions_by_section_key = _fetch_previous_eval_questions_by_section_key(chunk_rows)
+    previous_questions_by_chunk_id = _fetch_previous_eval_questions_by_chunk_id(
+        [str(row.get("id")) for row in chunk_rows if row.get("id")],
+        tenant_id=tenant_id,
+    )
+    previous_questions_by_section_key = _fetch_previous_eval_questions_by_section_key(
+        chunk_rows,
+        tenant_id=tenant_id,
+    )
     cases = build_eval_cases_from_chunks(
         chunk_rows,
         max_cases=max_questions,
@@ -1039,15 +1250,40 @@ def _load_eval_cases(payload: dict[str, Any]) -> tuple[list[str], str | None, li
     return corpus_ids, document_id, cases, warnings
 
 
-def _eval_search_scope(corpus_ids: list[str], document_id: str | None) -> tuple[list[str], dict[str, Any]]:
-    filters: dict[str, Any] = {}
+def _eval_search_scope(
+    principal: Principal,
+    corpus_ids: list[str],
+    document_id: str | None,
+) -> tuple[list[str], dict[str, Any]]:
+    filters: dict[str, Any] = _tenant_scoped_filters(principal, {})
     search_corpus_ids = corpus_ids
     if document_id:
         filters["source_document_id"] = [document_id]
-        document = fetch_one("select corpus_id from source_documents where id = %s", (document_id,))
+        document = fetch_one(
+            "select corpus_id from source_documents where id = %s and tenant_id = %s",
+            (document_id, principal.tenant_id),
+        )
         if document and document.get("corpus_id"):
             search_corpus_ids = [str(document["corpus_id"])]
     return search_corpus_ids, filters
+
+
+def _authorize_eval_scope(principal: Principal, payload: dict[str, Any]) -> None:
+    corpus_ids = [str(item).strip() for item in payload.get("corpus_ids", []) if str(item).strip()]
+    document_id = str(payload.get("document_id") or "").strip()
+    if corpus_ids:
+        _authorize_corpus_scope(principal, corpus_ids)
+    if document_id:
+        document = fetch_one(
+            """
+            select tenant_id, corpus_id, visibility_scope, permissions_tags
+            from source_documents where id = %s
+            """,
+            (document_id,),
+        )
+        if not document:
+            raise HTTPException(status_code=404, detail="Document not found.")
+        _authorize_document_scope(principal, document)
 
 
 def _top_results_from_query_debug(result: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1074,10 +1310,17 @@ def _page_image_uri(
     store: ObjectStore,
     document: dict[str, Any],
     page_number: int,
+    version_id: str | None = None,
 ) -> str:
+    # Assets must remain bound to the version that produced the citation.  A
+    # document can acquire a newer current_version_id after an answer has been
+    # generated; using that value here would render a different PDF revision.
+    cited_version_id = str(version_id or document.get("version_id") or "").strip()
+    if not cited_version_id:
+        raise ValueError("A document version is required to render a source page.")
     object_name = (
         f"{document['tenant_id']}/document-assets/"
-        f"{document['id']}/{document['current_version_id']}/page-images/page-{page_number:04d}.png"
+        f"{document['id']}/{cited_version_id}/page-images/page-{page_number:04d}.png"
     )
     if not store.object_exists(settings.minio_bucket_artifacts, object_name):
         source_bucket, source_object = _parse_s3_uri(document["storage_uri"])
@@ -1126,39 +1369,52 @@ def _source_assets_for_results(
     include_page_images: bool,
     include_table_images: bool = False,
 ) -> dict[str, Any]:
-    document_ids = sorted({str(result["source_document_id"]) for result in results if result.get("source_document_id")})
-    if not document_ids:
+    result_scopes = {
+        (str(result.get("source_document_id") or ""), str(result.get("document_version_id") or ""))
+        for result in results
+        if result.get("source_document_id") and result.get("document_version_id")
+    }
+    if not result_scopes:
         return {"documents": [], "citation_pages": [], "tables": []}
-    placeholders = ",".join(["%s"] * len(document_ids))
+    document_ids = sorted({document_id for document_id, _version_id in result_scopes})
+    version_ids = sorted({version_id for _document_id, version_id in result_scopes})
+    document_placeholders = ",".join(["%s"] * len(document_ids))
+    version_placeholders = ",".join(["%s"] * len(version_ids))
     documents = fetch_all(
         f"""
         select
             sd.id,
             sd.tenant_id,
-            sd.current_version_id,
+            dv.id as version_id,
             sd.title,
             sd.source_filename,
             sd.storage_uri,
             dv.docling_artifact_uri
         from source_documents sd
-        left join document_versions dv on dv.id = sd.current_version_id
-        where sd.id in ({placeholders})
+        join document_versions dv on dv.source_document_id = sd.id
+        where sd.id in ({document_placeholders})
+          and dv.id in ({version_placeholders})
         """,
-        tuple(document_ids),
+        tuple([*document_ids, *version_ids]),
     )
-    document_by_id = {str(document["id"]): dict(document) for document in documents}
+    document_by_scope = {
+        (str(document["id"]), str(document["version_id"])): dict(document)
+        for document in documents
+    }
     store = ObjectStore()
     document_assets: dict[str, dict[str, Any]] = {}
-    image_assets_by_document: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    image_assets_by_scope: dict[tuple[str, str], dict[str, list[dict[str, Any]]]] = {}
     citation_pages: list[dict[str, Any]] = []
     table_assets: list[dict[str, Any]] = []
-    for document_id, document in document_by_id.items():
+    for scope, document in document_by_scope.items():
+        document_id, version_id = scope
         pdf_uri = str(document["storage_uri"])
         if include_page_images or include_table_images:
-            image_assets_by_document[document_id] = _artifact_image_assets(store, document)
-        document_assets[document_id] = {
+            image_assets_by_scope[scope] = _artifact_image_assets(store, document)
+        asset_key = f"{document_id}:{version_id}"
+        document_assets[asset_key] = {
             "document_id": document_id,
-            "version_id": str(document["current_version_id"]),
+            "version_id": version_id,
             "title": document["title"],
             "source_filename": document["source_filename"],
             "pdf_uri": pdf_uri,
@@ -1167,31 +1423,36 @@ def _source_assets_for_results(
         }
     for result in results:
         document_id = str(result.get("source_document_id") or "")
-        document = document_by_id.get(document_id)
+        version_id = str(result.get("document_version_id") or "")
+        scope = (document_id, version_id)
+        document = document_by_scope.get(scope)
         if not document:
             continue
         stored_page_images = {
             int(item["page"]): str(item["uri"])
-            for item in image_assets_by_document.get(document_id, {}).get("page_images", [])
+            for item in image_assets_by_scope.get(scope, {}).get("page_images", [])
             if item.get("page") is not None and item.get("uri")
         }
+        asset_key = f"{document_id}:{version_id}"
         for page_number in sorted({int(page) for page in result.get("pages", [])}):
             page_asset: dict[str, Any] = {
                 "chunk_id": result.get("chunk_id"),
                 "document_id": document_id,
-                "version_id": str(document["current_version_id"]),
+                "version_id": version_id,
                 "page": page_number,
-                "pdf_download_url": document_assets[document_id]["pdf_download_url"],
-                "pdf_uri": document_assets[document_id]["pdf_uri"],
+                "pdf_download_url": document_assets[asset_key]["pdf_download_url"],
+                "pdf_uri": document_assets[asset_key]["pdf_uri"],
             }
             if include_page_images:
-                image_uri = stored_page_images.get(page_number) or _page_image_uri(store=store, document=document, page_number=page_number)
+                image_uri = stored_page_images.get(page_number) or _page_image_uri(
+                    store=store, document=document, page_number=page_number, version_id=version_id
+                )
                 page_asset["page_image_uri"] = image_uri
                 page_asset["page_image_url"] = _presigned_s3_url(store, image_uri)
             citation_pages.append(page_asset)
         if include_table_images:
             result_pages = {int(page) for page in result.get("pages", [])}
-            for table_image in image_assets_by_document.get(document_id, {}).get("table_images", []):
+            for table_image in image_assets_by_scope.get(scope, {}).get("table_images", []):
                 if int(table_image.get("page", -1)) not in result_pages:
                     continue
                 table_uri = str(table_image.get("uri") or "")
@@ -1201,13 +1462,13 @@ def _source_assets_for_results(
                     {
                         "chunk_id": result.get("chunk_id"),
                         "document_id": document_id,
-                        "version_id": str(document["current_version_id"]),
+                        "version_id": version_id,
                         "page": int(table_image.get("page")),
                         "table_index": table_image.get("table_index"),
                         "bbox": table_image.get("bbox"),
                         "table_image_uri": table_uri,
                         "table_image_url": _presigned_s3_url(store, table_uri),
-                        "pdf_download_url": document_assets[document_id]["pdf_download_url"],
+                        "pdf_download_url": document_assets[asset_key]["pdf_download_url"],
                     }
                 )
     return {"documents": list(document_assets.values()), "citation_pages": citation_pages, "tables": table_assets}
@@ -1250,6 +1511,14 @@ async def lifespan(_: FastAPI):
     _validate_production_configuration()
     ObjectStore().ensure_buckets()
     _ensure_run_tables()
+    if os.getenv("MANUALS_RAG_RERANKER_WARMUP", "true").strip().lower() not in {"0", "false", "no", "off"}:
+        warmup_started = perf_counter()
+        try:
+            warm_reranker()
+        except Exception:
+            logger.exception("Configured reranker failed startup warmup")
+            raise
+        logger.info("Configured reranker warmed in %.1f seconds", perf_counter() - warmup_started)
     yield
 
 
@@ -1260,24 +1529,118 @@ def _validate_production_configuration() -> None:
     failures: list[str] = []
     if settings.auth_mode not in {"jwt_hs256"}:
         failures.append("AUTH_MODE must be jwt_hs256 or another implemented external provider")
-    if settings.auth_mode == "jwt_hs256" and not settings.auth_jwt_secret:
-        failures.append("AUTH_JWT_SECRET must be explicitly configured")
+    if settings.auth_mode == "jwt_hs256":
+        if len(settings.auth_jwt_secret.encode("utf-8")) < 32:
+            failures.append("AUTH_JWT_SECRET must contain at least 32 bytes")
+        if settings.auth_jwt_secret.lower() in {
+            "secret",
+            "changeme",
+            "configured-test-secret",
+        }:
+            failures.append("AUTH_JWT_SECRET must not use a known placeholder")
+        if not settings.auth_jwt_issuer.strip():
+            failures.append("AUTH_JWT_ISSUER must be explicitly configured")
+        if not settings.auth_jwt_audience.strip():
+            failures.append("AUTH_JWT_AUDIENCE must be explicitly configured")
     if settings.default_tenant_id == "local-tenant":
         failures.append("DEFAULT_TENANT_ID must be explicitly configured")
-    default_tokens = {
-        settings.local_admin_token,
-        settings.local_operator_token,
-        settings.local_end_user_token,
-        settings.local_auditor_token,
-    } & {"admin-token", "operator-token", "user-token", "auditor-token"}
-    if default_tokens:
-        failures.append("local bootstrap tokens must be replaced")
+    if settings.auth_mode == "local":
+        failures.append("local bootstrap tokens are forbidden in production")
     if settings.agentic_retrieval_enabled:
         failures.append("agentic retrieval cannot be enabled before production acceptance")
     if not settings.agent_evidence_gate_enabled:
         failures.append("agent evidence gate must remain enabled")
     if "*" in settings.cors_allowed_origins:
         failures.append("CORS_ALLOWED_ORIGINS must not contain wildcard in production")
+    if not settings.cors_allowed_origins or any(
+        origin == "null" or urlparse(origin).scheme != "https"
+        for origin in settings.cors_allowed_origins
+    ):
+        failures.append("CORS_ALLOWED_ORIGINS must contain only explicit HTTPS origins")
+    if not settings.rate_limit_enabled:
+        failures.append("RATE_LIMIT_ENABLED must remain enabled in production")
+
+    postgres = urlparse(settings.postgres_dsn)
+    postgres_sslmode = parse_qs(postgres.query).get("sslmode", [""])[0]
+    if (
+        postgres.scheme not in {"postgres", "postgresql"}
+        or not postgres.username
+        or not postgres.password
+        or len(postgres.password) < 16
+        or postgres.password.lower() in {"manuals", "postgres", "password", "changeme"}
+    ):
+        failures.append("POSTGRES_DSN must include a strong non-default credential")
+    if postgres_sslmode not in {"verify-ca", "verify-full"}:
+        failures.append("POSTGRES_DSN must require verified TLS (sslmode=verify-ca or verify-full)")
+
+    redis = urlparse(settings.redis_url)
+    if redis.scheme != "rediss" or not redis.password or len(redis.password) < 16:
+        failures.append("REDIS_URL must use rediss:// with a strong password")
+
+    qdrant = urlparse(settings.qdrant_url)
+    if qdrant.scheme != "https":
+        failures.append("QDRANT_URL must use HTTPS")
+    if len(settings.qdrant_api_key.encode("utf-8")) < 32:
+        failures.append("QDRANT_API_KEY must contain at least 32 bytes")
+
+    if not settings.minio_secure or not settings.minio_public_secure:
+        failures.append("MINIO_SECURE and MINIO_PUBLIC_SECURE must be true")
+    if (
+        settings.minio_access_key.lower() in {"minioadmin", "admin", "changeme"}
+        or len(settings.minio_access_key) < 12
+        or settings.minio_secret_key.lower() in {"minioadmin", "password", "changeme"}
+        or len(settings.minio_secret_key) < 32
+    ):
+        failures.append("MinIO credentials must be strong and non-default")
+
+    inference_urls = {
+        "OLLAMA_URL": settings.ollama_url,
+        "OLLAMA_EMBED_URL": settings.ollama_embed_url,
+        "INFERENCE_NODE_BROKER_URL": os.getenv("INFERENCE_NODE_BROKER_URL", "").strip(),
+        "INFERENCE_GATEWAY_URL": os.getenv("INFERENCE_GATEWAY_URL", "").strip(),
+    }
+    insecure_inference = [
+        name
+        for name, value in inference_urls.items()
+        if value and urlparse(value).scheme != "https"
+    ]
+    if insecure_inference:
+        failures.append(
+            "production inference endpoints must use HTTPS: " + ", ".join(insecure_inference)
+        )
+    if os.getenv("INFERENCE_GATEWAY_FALLBACK_ENABLED", "false").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        failures.append("INFERENCE_GATEWAY_FALLBACK_ENABLED must be false in production")
+    try:
+        provenance = _runtime_source_provenance()
+    except ValueError as exc:
+        failures.append(str(exc))
+    else:
+        required_release_inputs = {
+            "SOURCE_REVISION": os.getenv("SOURCE_REVISION", "").strip(),
+            "SOURCE_BRANCH": os.getenv("SOURCE_BRANCH", "").strip(),
+            "SOURCE_DIRTY": os.getenv("SOURCE_DIRTY", "").strip(),
+            "SOURCE_CONTENT_SHA256": os.getenv("SOURCE_CONTENT_SHA256", "").strip(),
+            "BUILD_ID": os.getenv("BUILD_ID", "").strip(),
+        }
+        missing_release_inputs = [
+            name for name, value in required_release_inputs.items() if not value
+        ]
+        if missing_release_inputs:
+            failures.append(
+                "release provenance must define " + ", ".join(missing_release_inputs)
+            )
+        if provenance["dirty"] is not False:
+            failures.append("SOURCE_DIRTY must be false for a production release")
+        expected_content_sha256 = required_release_inputs["SOURCE_CONTENT_SHA256"].lower()
+        if expected_content_sha256 and not re.fullmatch(r"[0-9a-f]{64}", expected_content_sha256):
+            failures.append("SOURCE_CONTENT_SHA256 must be a lowercase SHA-256 digest")
+        elif expected_content_sha256 and expected_content_sha256 != provenance["content_sha256"]:
+            failures.append("SOURCE_CONTENT_SHA256 does not match the mounted source tree")
     if failures:
         raise RuntimeError("Unsafe production configuration: " + "; ".join(failures))
 
@@ -1341,6 +1704,57 @@ async def distributed_rate_limit(request: Request, call_next):
         )
     return await call_next(request)
 
+
+_INGESTION_ACTION_PATH_RE = re.compile(r"^/documents/[^/]+/(?:ingest|reingest)$")
+
+
+def _is_ingestion_admission_request(method: str, path: str) -> bool:
+    """Identify every route that can admit upload bytes or enqueue ingestion."""
+    if method.upper() != "POST":
+        return False
+    return path == "/documents/upload" or bool(_INGESTION_ACTION_PATH_RE.fullmatch(path))
+
+
+@app.middleware("http")
+async def enforce_ingestion_admission(request: Request, call_next):
+    """Reject paused ingestion before multipart parsing or durable mutation.
+
+    An operational pause only gates new admission. Workers and jobs already in
+    flight are not inspected, cancelled, or modified here. Production fails
+    closed when the shared Redis state cannot be proven; local development
+    remains usable when Redis is intentionally absent.
+    """
+    if not _is_ingestion_admission_request(request.method, request.url.path):
+        return await call_next(request)
+    try:
+        state = get_admission_state(
+            redis_client(),
+            settings.ingestion_admission_redis_key,
+        )
+    except Exception:
+        if str(settings.app_env).lower() in {"production", "prod"}:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "detail": {
+                        "code": "INGESTION_ADMISSION_UNAVAILABLE",
+                        "message": "Ingestion admission state is unavailable.",
+                    }
+                },
+            )
+        return await call_next(request)
+    if state.paused:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "detail": {
+                    "code": "INGESTION_ADMISSION_PAUSED",
+                    "message": "Ingestion admission is temporarily paused.",
+                }
+            },
+        )
+    return await call_next(request)
+
 workflow = build_workflow()
 langgraph_agentic_retriever = build_langgraph_agentic_retriever()
 llamaindex_agentic_retriever = build_llamaindex_agentic_retriever()
@@ -1389,8 +1803,12 @@ def _set_debug_query_run(run_id: str, payload: dict[str, Any]) -> None:
         current.update(payload)
         current["updated_at"] = datetime.utcnow().isoformat() + "Z"
         debug_query_runs[run_id] = current
+    tenant_id = str(current.get("tenant_id") or "")
+    if not tenant_id:
+        raise RuntimeError("Debug run tenant identity is missing.")
     _update_persisted_run(
         run_id,
+        tenant_id,
         status=current.get("status"),
         progress=current.get("progress"),
         result=current.get("result"),
@@ -1445,46 +1863,170 @@ def health() -> dict[str, str]:
     return {"status": "ok", "time": datetime.utcnow().isoformat()}
 
 
-@app.get("/version")
-def version() -> dict[str, object]:
-    """Expose non-secret runtime provenance for deployment/evaluation matching."""
-    source_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "../.."))
-    revision = os.getenv("SOURCE_REVISION")
-    branch = os.getenv("SOURCE_BRANCH")
-    dirty: bool | None = None
+_SOURCE_ROOT = Path(__file__).resolve().parents[2]
+_SOURCE_TREE_EXCLUDED_PARTS = frozenset(
+    {
+        ".git",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        ".venv",
+        "__pycache__",
+        "dist",
+        "node_modules",
+        "test_reports",
+        "tmp_eval_docs_small",
+    }
+)
+
+
+def _deterministic_source_tree_sha256(root: Path) -> str:
+    """Hash mounted source inputs while excluding runtime/generated state."""
+    digest = hashlib.sha256()
+    for path in sorted(root.rglob("*"), key=lambda item: item.relative_to(root).as_posix()):
+        relative = path.relative_to(root)
+        if any(part in _SOURCE_TREE_EXCLUDED_PARTS for part in relative.parts):
+            continue
+        if not path.is_file() or path.is_symlink() or path.suffix == ".pyc":
+            continue
+        digest.update(relative.as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        with path.open("rb") as handle:
+            for block in iter(lambda: handle.read(1024 * 1024), b""):
+                digest.update(block)
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _source_git_output(*args: str) -> str:
     try:
-        if not revision:
-            revision = subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=source_root, text=True, timeout=1
-            ).strip()
-        if not branch:
-            branch = subprocess.check_output(
-                ["git", "branch", "--show-current"], cwd=source_root, text=True, timeout=1
-            ).strip()
-        dirty = bool(
-            subprocess.check_output(
-                ["git", "status", "--porcelain"], cwd=source_root, text=True, timeout=1
-            ).strip()
+        completed = subprocess.run(
+            ["git", *args],
+            cwd=_SOURCE_ROOT,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=2,
         )
     except (OSError, subprocess.SubprocessError):
-        pass
+        return ""
+    return completed.stdout.strip() if completed.returncode == 0 else ""
+
+
+def _source_dirty_override() -> bool | None:
+    value = os.getenv("SOURCE_DIRTY", "").strip().lower()
+    if not value:
+        return None
+    if value in {"1", "true", "yes", "on"}:
+        return True
+    if value in {"0", "false", "no", "off"}:
+        return False
+    raise ValueError("SOURCE_DIRTY must be a boolean value")
+
+
+def _runtime_source_provenance() -> dict[str, object]:
+    """Resolve one non-secret, content-addressed identity for this source tree."""
+    content_sha256 = _deterministic_source_tree_sha256(_SOURCE_ROOT)
+    git_revision = _source_git_output("rev-parse", "HEAD")
+    revision = os.getenv("SOURCE_REVISION", "").strip() or git_revision or f"tree-sha256:{content_sha256}"
+    branch = (
+        os.getenv("SOURCE_BRANCH", "").strip()
+        or _source_git_output("branch", "--show-current")
+        or "workspace-tree"
+    )
+    dirty_override = _source_dirty_override()
+    if dirty_override is not None:
+        dirty = dirty_override
+    elif git_revision:
+        dirty = bool(_source_git_output("status", "--short", "--untracked-files=all"))
+    else:
+        # A content hash identifies the exact mounted bytes, but without Git we
+        # cannot assert that those bytes correspond to a clean commit.
+        dirty = True
+    build_id = os.getenv("BUILD_ID", "").strip() or f"source-tree:{content_sha256}"
     return {
         "service": "manuals-rag-api",
         "revision": revision,
         "branch": branch,
         "dirty": dirty,
-        "build_id": os.getenv("BUILD_ID"),
+        "build_id": build_id,
+        "content_sha256": content_sha256,
+        "content_hash_kind": "source_tree_sha256",
     }
 
 
+@app.get("/version")
+def version() -> dict[str, object]:
+    """Expose non-secret runtime provenance for deployment/evaluation matching."""
+    return _runtime_source_provenance()
+
+
+_KNOWN_CORPUS_ROLES = frozenset({"admin", "operator", "end_user", "auditor"})
+_LEGACY_PRIVILEGED_CORPUS_ROLES = frozenset({"admin", "operator", "auditor"})
+
+
+def _permissions_object(value: Any, *, status_code: int) -> dict[str, Any]:
+    if value is None:
+        if status_code != 422:
+            return {}
+        raise HTTPException(status_code=status_code, detail="Invalid corpus permissions.")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=status_code, detail="Invalid corpus permissions.") from None
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=status_code, detail="Invalid corpus permissions.")
+    return dict(value)
+
+
+def _validate_corpus_permissions(value: Any) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=422, detail="Invalid corpus permissions.")
+    permissions = dict(value)
+    if "roles" not in permissions:
+        return permissions
+    roles = permissions["roles"]
+    if (
+        not isinstance(roles, list)
+        or not roles
+        or any(not isinstance(role, str) or role not in _KNOWN_CORPUS_ROLES for role in roles)
+    ):
+        raise HTTPException(status_code=422, detail="Invalid corpus permissions.")
+    return permissions
+
+
+def _allowed_corpus_roles(permissions: Any) -> frozenset[str] | None:
+    """Return allowed roles, using a privileged-only default for legacy rows."""
+    if isinstance(permissions, str):
+        try:
+            permissions = json.loads(permissions)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(permissions, dict):
+            return None
+    if permissions is None:
+        permissions = {}
+    if not isinstance(permissions, dict):
+        return None
+    if "roles" not in permissions:
+        return _LEGACY_PRIVILEGED_CORPUS_ROLES
+    roles = permissions["roles"]
+    if not isinstance(roles, list) or not roles:
+        return None
+    if any(not isinstance(role, str) or role not in _KNOWN_CORPUS_ROLES for role in roles):
+        return None
+    return frozenset(roles)
+
+
 def _authorize_corpus_scope(principal: Principal, corpus_ids: list[str]) -> None:
-    """Fail closed unless every requested corpus belongs to the principal tenant."""
+    """Fail closed unless every requested corpus belongs to and allows the principal."""
     requested = sorted({str(corpus_id).strip() for corpus_id in corpus_ids if str(corpus_id).strip()})
     if not requested:
         raise HTTPException(status_code=400, detail="At least one corpus is required.")
     try:
         rows = fetch_all(
-            "select id from corpora where tenant_id = %s and id = any(%s)",
+            "select id, permissions_json from corpora where tenant_id = %s and id = any(%s)",
             (principal.tenant_id, requested),
         )
     except Exception as exc:
@@ -1492,9 +2034,60 @@ def _authorize_corpus_scope(principal: Principal, corpus_ids: list[str]) -> None
             status_code=503,
             detail="Corpus authorization service is unavailable.",
         ) from exc
-    authorized = {str(row.get("id")) for row in rows}
-    if authorized != set(requested):
-        raise HTTPException(status_code=403, detail="Requested corpus is not authorized for this tenant.")
+    rows_by_id = {str(row.get("id")): row for row in rows}
+    authorized = set(rows_by_id) == set(requested)
+    if authorized:
+        authorized = all(
+            principal.role in (_allowed_corpus_roles(rows_by_id[corpus_id].get("permissions_json")) or ())
+            for corpus_id in requested
+        )
+    if not authorized:
+        raise HTTPException(status_code=403, detail="Requested corpus is not authorized.")
+
+
+def _assert_corpus_owned_by_tenant(corpus_id: str, tenant_id: str) -> None:
+    """Reject a globally colliding corpus identifier before it can be attached."""
+    owner = fetch_one("select tenant_id from corpora where id = %s", (corpus_id,))
+    if owner and str(owner.get("tenant_id") or "") != tenant_id:
+        raise HTTPException(status_code=409, detail="Corpus identifier is owned by another tenant.")
+
+
+def _principal_access_tags(principal: Principal) -> list[str]:
+    return sorted(
+        {
+            principal.subject,
+            principal.role,
+            f"subject:{principal.subject}",
+            f"role:{principal.role}",
+        }
+    )
+
+
+def _tenant_scoped_filters(principal: Principal, filters: dict[str, Any]) -> dict[str, Any]:
+    """Overwrite caller-controlled access keys with immutable principal scope."""
+    scoped = dict(filters)
+    scoped["tenant_id"] = principal.tenant_id
+    # Restricted/private scopes are not yet expressible in the identity model;
+    # fail closed until a signed permission-tag claim is added to Principal.
+    scoped["visibility_scope"] = ["internal", "public"]
+    scoped["_allowed_permissions_tags"] = _principal_access_tags(principal)
+    scoped["_enforce_access_policy"] = True
+    return scoped
+
+
+def _authorize_document_scope(principal: Principal, document: dict[str, Any]) -> None:
+    if str(document.get("tenant_id") or "") != principal.tenant_id:
+        raise HTTPException(status_code=403, detail="Requested corpus is not authorized.")
+    corpus_id = str(document.get("corpus_id") or "").strip()
+    if not corpus_id:
+        raise HTTPException(status_code=403, detail="Requested corpus is not authorized.")
+    _authorize_corpus_scope(principal, [corpus_id])
+    visibility_scope = str(document.get("visibility_scope") or "internal")
+    if visibility_scope not in {"internal", "public"}:
+        raise HTTPException(status_code=403, detail="Requested document is not authorized.")
+    permissions_tags = {str(item) for item in (document.get("permissions_tags") or [])}
+    if permissions_tags and permissions_tags.isdisjoint(_principal_access_tags(principal)):
+        raise HTTPException(status_code=403, detail="Requested document is not authorized.")
 
 
 @app.get("/ready")
@@ -1512,7 +2105,8 @@ def readiness() -> JSONResponse:
     except Exception:
         checks["postgres"] = "unavailable"
     try:
-        with httpx.Client(base_url=settings.qdrant_url, timeout=2.0) as client:
+        headers = {"api-key": settings.qdrant_api_key} if settings.qdrant_api_key else None
+        with httpx.Client(base_url=settings.qdrant_url, timeout=2.0, headers=headers) as client:
             response = client.get("/")
             response.raise_for_status()
         checks["qdrant"] = "ok"
@@ -1524,6 +2118,7 @@ def readiness() -> JSONResponse:
     except Exception:
         checks["redis"] = "unavailable"
     checks["reranker"] = reranker_residency_status()
+    checks["reranker_gpu"] = reranker_gpu_status()
 
     def ollama_model_status(base_url: str, model: str) -> str:
         """Check local model residency without returning model/server details."""
@@ -1543,7 +2138,15 @@ def readiness() -> JSONResponse:
     checks["embedding_model"] = ollama_model_status(settings.ollama_embed_url, settings.ollama_embed_model)
     checks["retrieval_verifier"] = ollama_model_status(settings.ollama_url, settings.ollama_retrieval_verifier_model)
     checks["answer_model"] = ollama_model_status(settings.ollama_url, settings.ollama_answer_model)
-    ready = all(value == "ok" for value in checks.values())
+    checks["evaluator_model"] = ollama_model_status(settings.ollama_url, settings.ollama_eval_model)
+    checks["question_generator"] = ollama_model_status(settings.ollama_url, settings.ollama_eval_question_model)
+    checks["question_reviewer"] = ollama_model_status(settings.ollama_url, settings.ollama_eval_question_reviewer_model)
+    checks["docling_gpu_policy"] = (
+        "ok"
+        if not settings.docling_require_gpu or settings.docling_device != "cpu"
+        else "unavailable"
+    )
+    ready = all(value in {"ok", "not_required"} for value in checks.values())
     READINESS_STATUS.set(1 if ready else 0)
     return JSONResponse(
         status_code=200 if ready else 503,
@@ -1556,13 +2159,96 @@ def metrics() -> PlainTextResponse:
     return PlainTextResponse(generate_latest().decode("utf-8"), media_type=CONTENT_TYPE_LATEST)
 
 
+def _read_ingestion_admission_or_503() -> dict[str, Any]:
+    try:
+        state = get_admission_state(
+            redis_client(),
+            settings.ingestion_admission_redis_key,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Ingestion admission state is unavailable.",
+        ) from exc
+    return state.public_dict()
+
+
+@app.get("/ingestion/admission")
+def ingestion_admission_status(
+    _principal: Principal = Depends(require_role("admin", "operator", "auditor")),
+) -> dict[str, Any]:
+    """Return validated, non-secret maintenance state to operational roles."""
+    return _read_ingestion_admission_or_503()
+
+
+def _change_ingestion_admission(
+    payload: dict[str, Any],
+    principal: Principal,
+    *,
+    paused: bool,
+) -> dict[str, Any]:
+    try:
+        state, changed = set_admission_state(
+            redis_client(),
+            settings.ingestion_admission_redis_key,
+            paused=paused,
+            actor=principal.subject,
+            reason=payload.get("reason"),
+        )
+    except AdmissionMetadataError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Ingestion admission state is unavailable.",
+        ) from exc
+    logger.info(
+        "ingestion admission changed",
+        extra={
+            "ingestion_admission_paused": state.paused,
+            "ingestion_admission_changed": changed,
+            "ingestion_admission_actor": state.actor,
+        },
+    )
+    return state.public_dict(changed=changed)
+
+
+@app.post("/ingestion/admission/pause")
+def pause_ingestion_admission(
+    payload: dict[str, Any],
+    principal: Principal = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    return _change_ingestion_admission(payload, principal, paused=True)
+
+
+@app.post("/ingestion/admission/resume")
+def resume_ingestion_admission(
+    payload: dict[str, Any],
+    principal: Principal = Depends(require_role("admin")),
+) -> dict[str, Any]:
+    return _change_ingestion_admission(payload, principal, paused=False)
+
+
 @app.post("/corpora")
 def create_corpus(
     payload: dict[str, Any],
     principal: Principal = Depends(require_role("admin", "operator")),
 ) -> dict[str, Any]:
     corpus_id = payload.get("id") or str(uuid4())
-    _upsert_corpus(corpus_id, principal.tenant_id, payload["name"], payload.get("permissions", {}))
+    permissions_patch = _validate_corpus_permissions(
+        payload["permissions"] if "permissions" in payload else {}
+    )
+    _assert_corpus_owned_by_tenant(corpus_id, principal.tenant_id)
+    existing = fetch_one(
+        "select permissions_json from corpora where id = %s and tenant_id = %s",
+        (corpus_id, principal.tenant_id),
+    )
+    if existing:
+        current_permissions = _permissions_object(existing.get("permissions_json"), status_code=409)
+        permissions = _validate_corpus_permissions({**current_permissions, **permissions_patch})
+    else:
+        permissions = permissions_patch
+    _upsert_corpus(corpus_id, principal.tenant_id, payload["name"], permissions)
     return {"id": corpus_id}
 
 
@@ -1570,9 +2256,21 @@ def create_corpus(
 def set_corpus_permissions(
     corpus_id: str,
     payload: dict[str, Any],
-    _: Principal = Depends(require_role("admin")),
+    principal: Principal = Depends(require_role("admin")),
 ) -> dict[str, str]:
-    execute("update corpora set permissions_json = %s where id = %s", (json_dumps(payload), corpus_id))
+    permissions_patch = _validate_corpus_permissions(payload)
+    existing = fetch_one(
+        "select permissions_json from corpora where id = %s and tenant_id = %s",
+        (corpus_id, principal.tenant_id),
+    )
+    if not existing:
+        raise HTTPException(status_code=404, detail="Corpus not found.")
+    current_permissions = _permissions_object(existing.get("permissions_json"), status_code=409)
+    permissions = _validate_corpus_permissions({**current_permissions, **permissions_patch})
+    execute(
+        "update corpora set permissions_json = %s where id = %s and tenant_id = %s",
+        (json_dumps(permissions), corpus_id, principal.tenant_id),
+    )
     return {"status": "updated"}
 
 
@@ -1580,20 +2278,75 @@ def set_corpus_permissions(
 async def upload_documents(
     files: list[UploadFile] = File(...),
     corpus_id: str | None = Form(None),
+    target_intent: str | None = Form(None),
     principal: Principal = Depends(require_role("admin", "operator")),
 ) -> dict[str, Any]:
+    if len(files) > settings.ingestion_max_files_per_request:
+        raise HTTPException(
+            status_code=413,
+            detail={"code": "DOCUMENT_BATCH_FILE_LIMIT", "message": "Upload contains too many documents."},
+        )
+    target_corpus_id = corpus_id or settings.default_corpus_id
+    from manuals_rag_common.ingestion_target import validate_upload_target
+
+    existing_corpus = fetch_one(
+        "select 1 from corpora where id = %s and tenant_id = %s",
+        (target_corpus_id, principal.tenant_id),
+    )
+    try:
+        validate_upload_target(
+            corpus_id=target_corpus_id,
+            target_intent=target_intent,
+            corpus_exists=bool(existing_corpus),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    # Authorization is a cheap, read-only precondition.  Check it before any
+    # untrusted parser work and before object/database mutation.
+    _assert_corpus_owned_by_tenant(target_corpus_id, principal.tenant_id)
+    admission_policy = admission_policy_from_settings(settings)
+    admitted: list[tuple[UploadFile, bytes]] = []
+    batch_bytes = 0
+    try:
+        for upload in files:
+            data = await _read_upload_bounded(upload, max_bytes=admission_policy.max_file_bytes)
+            batch_bytes += len(data)
+            if batch_bytes > settings.ingestion_max_batch_bytes:
+                raise DocumentAdmissionError(
+                    "DOCUMENT_BATCH_TOO_LARGE",
+                    "Upload batch exceeds the configured byte limit.",
+                    http_status=413,
+                )
+            validate_pdf_admission(
+                str(upload.filename or ""),
+                upload.content_type,
+                data,
+                policy=admission_policy,
+            )
+            admitted.append((upload, data))
+    except DocumentAdmissionError as exc:
+        # Starlette normally closes multipart spools after the request, but do
+        # it explicitly so rejection paths do not retain later batch members.
+        for pending_upload in files:
+            await pending_upload.close()
+        raise HTTPException(
+            status_code=exc.http_status,
+            detail={"code": exc.code, "message": exc.public_message},
+        ) from None
+
     store = ObjectStore()
     uploaded = []
-    for upload in files:
-        data = await upload.read()
+    for upload, data in admitted:
         sha = sha256_bytes(data)
-        target_corpus_id = corpus_id or settings.default_corpus_id
         _upsert_corpus(
             target_corpus_id,
             principal.tenant_id,
             _default_corpus_name(target_corpus_id),
             update_on_conflict=False,
         )
+        # Close the check/insert race: a concurrent foreign-tenant insert can
+        # make ON CONFLICT a no-op, but it must never be followed by attachment.
+        _assert_corpus_owned_by_tenant(target_corpus_id, principal.tenant_id)
         existing = fetch_one(
             """
             select sd.id as document_id, sd.current_version_id as version_id, sd.source_filename, sd.corpus_id
@@ -1605,6 +2358,11 @@ async def upload_documents(
             (principal.tenant_id, sha, target_corpus_id),
         )
         if existing:
+            if target_intent == "isolated_canary":
+                raise HTTPException(
+                    status_code=409,
+                    detail="isolated_canary requires a new source document/version; this source already exists in the target corpus",
+                )
             uploaded.append(
                 {
                     "document_id": str(existing["document_id"]),
@@ -1617,15 +2375,15 @@ async def upload_documents(
             continue
         source_document_id = str(uuid4())
         version_id = str(uuid4())
-        object_name = f"{principal.tenant_id}/{source_document_id}/{upload.filename}"
-        object_name = _storage_object_name(principal.tenant_id, sha, upload.filename)
+        filename = str(upload.filename)
+        object_name = _storage_object_name(principal.tenant_id, sha, filename)
         storage_uri = store.put_bytes(
             settings.minio_bucket_originals,
             object_name,
             data,
-            upload.content_type or "application/octet-stream",
+            "application/pdf",
         ) if not store.object_exists(settings.minio_bucket_originals, object_name) else f"s3://{settings.minio_bucket_originals}/{object_name}"
-        metadata = infer_document_metadata(upload.filename, "")
+        metadata = infer_document_metadata(filename, "")
         payload = SourceDocumentCreate(
             tenant_id=principal.tenant_id,
             corpus_id=target_corpus_id,
@@ -1634,8 +2392,8 @@ async def upload_documents(
             product_family=metadata.product_family,
             product_model=metadata.product_model,
             document_kind=metadata.document_kind,
-            source_filename=upload.filename,
-            mime_type=upload.content_type or "application/pdf",
+            source_filename=filename,
+            mime_type="application/pdf",
         )
         execute(
             """
@@ -1679,29 +2437,55 @@ async def upload_documents(
             "update source_documents set current_version_id = %s where id = %s",
             (version_id, source_document_id),
         )
-        uploaded.append({"document_id": source_document_id, "version_id": version_id, "filename": upload.filename, "duplicate": False})
+        uploaded.append({"document_id": source_document_id, "version_id": version_id, "filename": filename, "duplicate": False})
     return {"uploaded": uploaded}
 
 
 @app.post("/documents/{document_id}/ingest")
-def ingest_document(document_id: str, _: Principal = Depends(require_role("admin", "operator"))) -> dict[str, str]:
+def ingest_document(
+    document_id: str,
+    principal: Principal = Depends(require_role("admin", "operator")),
+) -> dict[str, str]:
     source = fetch_one(
         """
-        select current_version_id, source_filename, file_size_bytes, sha256, storage_uri, corpus_id
+        select current_version_id, source_filename, file_size_bytes, sha256, storage_uri,
+               tenant_id, corpus_id, visibility_scope, permissions_tags
         from source_documents where id = %s
         """,
         (document_id,),
     )
     if not source:
         raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, source)
     run_id = str(uuid4())
-    execute(
+    has_run_tenant = fetch_one(
         """
-        insert into ingestion_runs (id, source_document_id, document_version_id, status, failure_class, created_at, updated_at)
-        values (%s, %s, %s, 'queued', null, now(), now())
+        select 1 from information_schema.columns
+        where table_schema = current_schema() and table_name = 'ingestion_runs'
+          and column_name = 'tenant_id'
         """,
-        (run_id, document_id, source["current_version_id"]),
+        (),
     )
+    if has_run_tenant:
+        execute(
+            """
+            insert into ingestion_runs (
+                id, tenant_id, source_document_id, document_version_id, status, failure_class, created_at, updated_at
+            ) values (%s, %s, %s, %s, 'queued', null, now(), now())
+            """,
+            (run_id, principal.tenant_id, document_id, source["current_version_id"]),
+        )
+    else:
+        # Local databases created before tenant isolation do not have this
+        # column. The source document remains the authorization boundary.
+        execute(
+            """
+            insert into ingestion_runs (
+                id, source_document_id, document_version_id, status, failure_class, created_at, updated_at
+            ) values (%s, %s, %s, 'queued', null, now(), now())
+            """,
+            (run_id, document_id, source["current_version_id"]),
+        )
     initialize_ingestion_steps(
         run_id,
         upload_details={
@@ -1712,20 +2496,33 @@ def ingest_document(document_id: str, _: Principal = Depends(require_role("admin
             "corpus_id": source.get("corpus_id"),
         },
     )
-    enqueue("ingest_jobs", {"run_id": run_id, "document_id": document_id, "version_id": source["current_version_id"]})
+    enqueue(
+        "ingest_jobs",
+        {
+            "run_id": run_id,
+            "document_id": document_id,
+            "version_id": source["current_version_id"],
+            "tenant_id": principal.tenant_id,
+            "corpus_id": source["corpus_id"],
+        },
+    )
     return {"run_id": run_id}
 
 
 @app.post("/documents/{document_id}/reingest")
-def reingest_document(document_id: str, _: Principal = Depends(require_role("admin", "operator"))) -> dict[str, str]:
-    return ingest_document(document_id)
+def reingest_document(
+    document_id: str,
+    principal: Principal = Depends(require_role("admin", "operator")),
+) -> dict[str, str]:
+    return ingest_document(document_id, principal)
 
 
 @app.get("/documents/{document_id}")
-def get_document(document_id: str, _: Principal = Depends(require_role("end_user", "operator", "admin", "auditor"))) -> dict[str, Any]:
+def get_document(document_id: str, principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor"))) -> dict[str, Any]:
     document = fetch_one("select * from source_documents where id = %s", (document_id,))
     if not document:
         raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, document)
     return document
 
 
@@ -1734,19 +2531,22 @@ def document_source_page(
     document_id: str,
     page: int | None = None,
     source_filename: str | None = None,
-    _: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
 ) -> RedirectResponse:
     """Open the stored PDF at the page that supplied a retrieved chunk."""
     document = fetch_one(
-        "select id, tenant_id, current_version_id, storage_uri from source_documents where id = %s",
+        "select id, tenant_id, corpus_id, current_version_id, storage_uri, visibility_scope, permissions_tags from source_documents where id = %s",
         (document_id,),
     )
     if not document and source_filename:
         document = fetch_one(
-            "select id, tenant_id, current_version_id, storage_uri from source_documents where source_filename = %s order by updated_at desc limit 1",
-            (source_filename,),
+            "select id, tenant_id, corpus_id, current_version_id, storage_uri, visibility_scope, permissions_tags from source_documents where source_filename = %s and tenant_id = %s order by updated_at desc limit 1",
+            (source_filename, principal.tenant_id),
         )
-    if not document or not document.get("storage_uri"):
+    if not document:
+        raise HTTPException(status_code=404, detail="Source document not found.")
+    _authorize_document_scope(principal, document)
+    if not document.get("storage_uri"):
         raise HTTPException(status_code=404, detail="Source document not found.")
     url = _presigned_s3_url(ObjectStore(), str(document["storage_uri"]))
     if page is not None and page > 0:
@@ -1758,25 +2558,61 @@ def document_source_page(
 def document_source_page_image(
     document_id: str,
     page: int,
+    version_id: str | None = None,
     source_filename: str | None = None,
-    _: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
 ) -> StreamingResponse:
     """Render only one cited PDF page for fast provenance inspection."""
     if page < 1:
         raise HTTPException(status_code=400, detail="Page must be positive.")
-    document = fetch_one(
-        "select id, tenant_id, current_version_id, storage_uri from source_documents where id = %s",
-        (document_id,),
-    )
-    if not document and source_filename:
+    if version_id:
         document = fetch_one(
-            "select id, tenant_id, current_version_id, storage_uri from source_documents where source_filename = %s order by updated_at desc limit 1",
-            (source_filename,),
+            """
+            select sd.id, sd.tenant_id, sd.corpus_id, sd.current_version_id,
+                   dv.id as version_id, sd.storage_uri, sd.visibility_scope,
+                   sd.permissions_tags
+            from source_documents sd
+            join document_versions dv on dv.source_document_id = sd.id
+            where sd.id = %s and dv.id = %s
+            """,
+            (document_id, version_id),
         )
-    if not document or not document.get("storage_uri"):
+    else:
+        document = fetch_one(
+            "select id, tenant_id, corpus_id, current_version_id, current_version_id as version_id, storage_uri, visibility_scope, permissions_tags from source_documents where id = %s",
+            (document_id,),
+        )
+    if not document and source_filename:
+        if version_id:
+            document = fetch_one(
+                """
+                select sd.id, sd.tenant_id, sd.corpus_id, sd.current_version_id,
+                       dv.id as version_id, sd.storage_uri, sd.visibility_scope,
+                       sd.permissions_tags
+                from source_documents sd
+                join document_versions dv on dv.source_document_id = sd.id
+                where sd.source_filename = %s and sd.tenant_id = %s and dv.id = %s
+                order by sd.updated_at desc limit 1
+                """,
+                (source_filename, principal.tenant_id, version_id),
+            )
+        else:
+            document = fetch_one(
+                "select id, tenant_id, corpus_id, current_version_id, current_version_id as version_id, storage_uri, visibility_scope, permissions_tags from source_documents where source_filename = %s and tenant_id = %s order by updated_at desc limit 1",
+                (source_filename, principal.tenant_id),
+            )
+    if not document:
+        raise HTTPException(status_code=404, detail="Source document not found.")
+    _authorize_document_scope(principal, document)
+    if not document.get("storage_uri"):
         raise HTTPException(status_code=404, detail="Source document not found.")
     store = ObjectStore()
-    page_uri = _page_image_uri(store=store, document=document, page_number=page)
+    page_uri = _page_image_uri(
+        store=store,
+        document=document,
+        page_number=page,
+        version_id=str(document.get("version_id") or version_id or ""),
+    )
     bucket, object_name = _parse_s3_uri(page_uri)
     response = store.client.get_object(bucket, object_name)
     try:
@@ -1792,19 +2628,32 @@ def document_source_page_image(
 
 
 @app.get("/documents/{document_id}/versions")
-def list_versions(document_id: str, _: Principal = Depends(require_role("end_user", "operator", "admin", "auditor"))) -> list[dict[str, Any]]:
+def list_versions(document_id: str, principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor"))) -> list[dict[str, Any]]:
+    document = fetch_one(
+        "select tenant_id, corpus_id, visibility_scope, permissions_tags from source_documents where id = %s",
+        (document_id,),
+    )
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, document)
     return fetch_all("select * from document_versions where source_document_id = %s order by ingested_at desc", (document_id,))
 
 
 @app.get("/ingestion-runs/{run_id}")
-def get_ingestion_run(run_id: str, _: Principal = Depends(require_role("operator", "admin", "auditor"))) -> dict[str, Any]:
+def get_ingestion_run(
+    run_id: str,
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
+) -> dict[str, Any]:
     ensure_ingestion_step_table()
-    run = fetch_one("select * from ingestion_runs where id = %s", (run_id,))
+    run = fetch_one(
+        "select * from ingestion_runs where id = %s and tenant_id = %s",
+        (run_id, principal.tenant_id),
+    )
     if not run:
         raise HTTPException(status_code=404, detail="Run not found.")
     run["steps"] = fetch_all(
-        "select step_key, sequence, label, status, started_at, completed_at, duration_ms, detail_json, error from ingestion_run_steps where run_id = %s order by sequence",
-        (run_id,),
+        "select step_key, sequence, label, status, started_at, completed_at, duration_ms, detail_json, error from ingestion_run_steps where run_id = %s and tenant_id = %s order by sequence",
+        (run_id, principal.tenant_id),
     )
     return run
 
@@ -1816,6 +2665,7 @@ def query_documents(
 ) -> JSONResponse:
     _require_agentic_retrieval_enabled(request)
     _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     if request.retrieval_orchestrator == "baseline":
         try:
             with QUERY_DURATION.labels("full").time():
@@ -1855,8 +2705,12 @@ def query_documents(
                 retrieval_trace = result.get("retrieval_trace", {})
                 answer = (
                     _generate_agentic_answer(request.query, retrieval_results, retrieval_trace)
-                    if result.get("sufficient", retrieval_trace.get("sufficient"))
-                    else insufficient_agent_answer(request.query, retrieval_trace)
+                    if controller_gate_open(result)
+                    else insufficient_agent_answer(
+                        request.query,
+                        retrieval_trace,
+                        corpus_ids=request.corpus_ids,
+                    )
                 ).model_dump()
         except Exception:
             _record_agentic_failure(request.retrieval_orchestrator)
@@ -1878,6 +2732,139 @@ def query_documents(
     return JSONResponse(answer)
 
 
+_LIVE_TRACE_RESULT_LIMIT = 12
+_LIVE_TRACE_CONTENT_LIMIT = 6000
+
+
+def _related_agent_evidence(
+    retrieval_results: list[SearchResult],
+    cited_ids: set[str],
+    retrieval_trace: dict[str, Any],
+    *,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Keep bounded non-cited retrieval context for the next controller step.
+
+    Citation binding remains restricted to ``evidence_results``.  This second
+    channel preserves adjacent trigger conditions, settings, and corrective
+    details for the outer agent without silently promoting candidates to proof.
+    """
+    roles: dict[str, str] = dict(retrieval_trace.get("evidence_roles") or {})
+    for entry in (retrieval_trace.get("evidence_ledger") or {}).values():
+        assessment = entry.get("assessment") or {}
+        roles.update({str(k): str(v) for k, v in (assessment.get("evidence_roles") or {}).items()})
+        for chunk_id in assessment.get("supporting_chunk_ids") or []:
+            roles.setdefault(str(chunk_id), "primary_support")
+        for chunk_id in assessment.get("complementary_chunk_ids") or []:
+            roles.setdefault(str(chunk_id), "complementary_support")
+        for chunk_id in assessment.get("lead_chunk_ids") or []:
+            roles.setdefault(str(chunk_id), "lead")
+    controlled = retrieval_trace.get("controlled_ledger_view") or {}
+    for item in controlled.get("related_evidence") or []:
+        chunk_id = str(item.get("chunk_id") or "")
+        if chunk_id:
+            roles.setdefault(chunk_id, str(item.get("evidence_role") or "candidate"))
+    rows: list[dict[str, Any]] = []
+    for item in retrieval_results:
+        chunk_id = str(item.chunk_id or "")
+        if not chunk_id or chunk_id in cited_ids:
+            continue
+        role = str((item.metadata or {}).get("evidence_role") or roles.get(chunk_id) or "candidate")
+        if role in {"conflict", "out_of_scope", "rejected"}:
+            continue
+        rows.append({
+            "chunk_id": chunk_id,
+            "source_document_id": item.source_document_id,
+            "document_version_id": item.document_version_id,
+            "title": item.title,
+            "pages": list(item.pages or [])[:8],
+            "section_path": list(item.section_path or [])[:8],
+            "content_excerpt": str(item.content or "")[:1400],
+            "evidence_role": role,
+            "proof_status": "verified" if role == "primary_support" else "context_only",
+        })
+        if len(rows) >= limit:
+            break
+    return rows
+
+
+def _agent_corpus_catalog(tenant_id: str, corpus_ids: list[str]) -> list[dict[str, Any]]:
+    """Return bounded, non-secret labels for the scopes offered to the agent UI."""
+    ids = [str(value).strip() for value in corpus_ids if str(value).strip()]
+    if not ids:
+        return []
+    rows = fetch_all(
+        """
+        select corpus_id,
+               max(title) as title,
+               max(product_family) as product_family,
+               max(product_model) as product_model,
+               array_agg(distinct nullif(btrim(product_model), ''))
+                   filter (where nullif(btrim(product_model), '') is not null) as product_models,
+               max(source_filename) as source_filename,
+               count(*)::int as document_count
+        from source_documents
+        where tenant_id = %s and corpus_id = any(%s)
+        group by corpus_id
+        order by corpus_id
+        limit 16
+        """,
+        (tenant_id, ids),
+    )
+    return [
+        {
+            "corpus_id": str(row.get("corpus_id") or ""),
+            "title": str(row.get("title") or ""),
+            "product_family": str(row.get("product_family") or ""),
+            "product_model": str(row.get("product_model") or ""),
+            "product_models": [
+                str(value).strip()
+                for value in (row.get("product_models") or [])
+                if str(value).strip()
+            ],
+            "source_filename": str(row.get("source_filename") or ""),
+            "document_count": int(row.get("document_count") or 0),
+        }
+        for row in rows
+        if str(row.get("corpus_id") or "").strip()
+    ]
+
+
+def _compact_live_agent_result(result: Any) -> dict[str, Any]:
+    """Keep the UI trace useful without shipping full retrieval payloads."""
+    if not isinstance(result, dict):
+        return {"value": str(result)[:_LIVE_TRACE_CONTENT_LIMIT]}
+    metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
+    applicability = metadata.get("query_applicability")
+    return {
+        "chunk_id": result.get("chunk_id"),
+        "source_document_id": result.get("source_document_id"),
+        "title": result.get("title"),
+        "pages": result.get("pages") or [],
+        "score": result.get("score"),
+        "section_path": result.get("section_path") or [],
+        "content": str(result.get("content") or "")[:_LIVE_TRACE_CONTENT_LIMIT],
+        "metadata": {"query_applicability": applicability} if applicability is not None else {},
+    }
+
+
+def _compact_live_agent_event(event: dict[str, Any]) -> dict[str, Any]:
+    """Bound streamed trace events; answer and citation payloads stay intact."""
+    if not isinstance(event, dict):
+        return {"event": "trace_event", "value": str(event)[:_LIVE_TRACE_CONTENT_LIMIT]}
+    compact = dict(event)
+    if isinstance(compact.get("results"), list):
+        results = compact["results"]
+        compact["results"] = [
+            _compact_live_agent_result(item)
+            for item in results[:_LIVE_TRACE_RESULT_LIMIT]
+        ]
+        compact["results_truncated"] = len(results) > _LIVE_TRACE_RESULT_LIMIT
+    if isinstance(compact.get("source"), dict):
+        compact["source"] = _compact_live_agent_event(compact["source"])
+    return compact
+
+
 def _stream_agentic_query_events(request: QueryRequest):
     """Run one agent backend in a worker and expose its bounded decisions as NDJSON."""
     events: queue.Queue[dict[str, Any] | None] = queue.Queue()
@@ -1887,6 +2874,8 @@ def _stream_agentic_query_events(request: QueryRequest):
 
     def run() -> None:
         orchestrator = request.retrieval_orchestrator
+        policy_decision = _retrieval_policy_decision(request, backend=orchestrator)
+        policy_strategy = policy_decision.get("recommendation") if policy_decision.get("execution") == "enabled" else None
         try:
             if query_requires_visual_evidence(request.query):
                 answer = visual_evidence_unavailable_answer(request.query).model_dump()
@@ -1907,6 +2896,7 @@ def _stream_agentic_query_events(request: QueryRequest):
                     "query": request.query,
                     "max_hops": request.max_retrieval_hops,
                     "max_seconds": _agentic_max_seconds(request),
+                    "retrieval_policy": policy_decision,
                 }
             )
             factory = (
@@ -1922,6 +2912,7 @@ def _stream_agentic_query_events(request: QueryRequest):
                         "filters": request.filters,
                         "max_hops": request.max_retrieval_hops,
                         "max_seconds": _agentic_max_seconds(request),
+                        "requested_search_strategy": policy_strategy,
                     }
                 )
                 retrieval_results = [
@@ -1932,16 +2923,21 @@ def _stream_agentic_query_events(request: QueryRequest):
                     {
                         "event": "answer_started",
                         "evidence_count": len(retrieval_results),
-                        "synthesis_allowed": bool(result.get("sufficient", (result.get("retrieval_trace") or {}).get("sufficient"))),
+                    "synthesis_allowed": controller_gate_open(result),
                     }
                 )
                 retrieval_trace = result.get("retrieval_trace", {})
                 answer = (
                     _generate_agentic_answer(request.query, retrieval_results, retrieval_trace)
-                    if result.get("sufficient", retrieval_trace.get("sufficient"))
-                    else insufficient_agent_answer(request.query, retrieval_trace)
+                    if controller_gate_open(result)
+                    else insufficient_agent_answer(
+                        request.query,
+                        retrieval_trace,
+                        corpus_ids=request.corpus_ids,
+                    )
                 ).model_dump()
             trace = dict(result.get("retrieval_trace", {}))
+            trace["retrieval_policy"] = policy_decision
             _record_agentic_trace(orchestrator, trace)
             trace["cost"] = {**dict(trace.get("cost") or {}), **summarize_ollama_usage(usage_events), "measured": True}
             result["retrieval_trace"] = trace
@@ -1973,7 +2969,7 @@ def _stream_agentic_query_events(request: QueryRequest):
         event = events.get()
         if event is None:
             break
-        yield json.dumps(event, default=str) + "\n"
+        yield json.dumps(_compact_live_agent_event(event), default=str) + "\n"
 
 
 @app.post("/query/stream")
@@ -1985,6 +2981,7 @@ def stream_agentic_query(
     if request.retrieval_orchestrator == "baseline":
         raise HTTPException(status_code=422, detail="Live agent trace requires an agentic retrieval orchestrator.")
     _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     return StreamingResponse(
         _stream_agentic_query_events(request),
         media_type="application/x-ndjson",
@@ -1992,7 +2989,7 @@ def stream_agentic_query(
     )
 
 
-def _stream_react_agent_events(request: ReactAgentRequest):
+def _stream_react_agent_events(request: ReactAgentRequest, principal: Principal):
     """Run the conversational ReAct controller while retaining the proven RAG agent as tool one."""
     events: queue.Queue[dict[str, Any] | None] = queue.Queue()
 
@@ -2001,8 +2998,18 @@ def _stream_react_agent_events(request: ReactAgentRequest):
 
     def run() -> None:
         orchestrator = request.retrieval_orchestrator
+        policy_decision = _retrieval_policy_decision(request, backend=orchestrator)
 
-        def rag_tool(query: str, backend: str, relay) -> dict[str, Any]:
+        def rag_tool(
+            query: str,
+            backend: str,
+            relay,
+            *,
+            search_profile: str = "auto",
+            max_seconds: float | None = None,
+            model_scope_mode: str = "not_model_specific",
+            model_identifiers: list[str] | None = None,
+        ) -> dict[str, Any]:
             # Preserve the immutable compound IV4 question through the ReAct
             # tool boundary. A model-rewritten subquery can discard one torque
             # facet before the deterministic two-hop planner sees it.
@@ -2027,13 +3034,29 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                 if backend == "langgraph_agent"
                 else build_llamaindex_agentic_retriever
             )
+            selected_search_profile = search_profile
+            if selected_search_profile == "auto" and policy_decision.get("execution") == "enabled":
+                selected_search_profile = str(policy_decision.get("recommendation") or "auto")
             result = factory(event_callback=relay).invoke(
                 {
                     "query": query,
                     "corpus_ids": request.corpus_ids,
                     "filters": request.filters,
                     "max_hops": request.max_retrieval_hops,
-                    "max_seconds": _agentic_max_seconds(request),
+                    # The ReAct controller owns the total deadline.  When it
+                    # supplies a remaining budget, the nested retriever must
+                    # stop inside that budget rather than consuming the
+                    # original request limit and being killed by the wrapper.
+                    "max_seconds": (
+                        _agentic_max_seconds(request)
+                        if max_seconds is None
+                        else max(1.0, min(float(max_seconds), _agentic_max_seconds(request)))
+                    ),
+                    "requested_search_strategy": (
+                        selected_search_profile if selected_search_profile in {"hybrid", "broad", "dense", "sparse", "structural"} else None
+                    ),
+                    "model_scope_mode": model_scope_mode,
+                    "model_identifiers": list(model_identifiers or []),
                 }
             )
             retrieval_results = [
@@ -2041,22 +3064,25 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                 for item in result.get("retrieval_results", [])
             ]
             retrieval_trace = dict(result.get("retrieval_trace") or {})
+            retrieval_trace["retrieval_policy"] = policy_decision
             _record_agentic_trace(backend, retrieval_trace)
             trace_grounded_answer = _iv4_trace_grounded_answer(query, retrieval_trace)
             if trace_grounded_answer is not None and not retrieval_results:
                 trace_grounded_answer["retrieval_orchestrator"] = backend
                 trace_grounded_answer["retrieval_trace"] = retrieval_trace
                 return trace_grounded_answer
-            synthesis_allowed = bool(
-                result.get("sufficient")
-                or retrieval_trace.get("sufficient")
-                or result.get("stop_reason") == "sufficient"
-                or _deterministic_agentic_answer(query, retrieval_results) is not None
+            synthesis_allowed = controller_gate_open(result) or (
+                result.get("stop_reason") == "sufficient"
+                and not (retrieval_trace.get("verification_facets") or [])
             )
             answer = (
                 _generate_agentic_answer(query, retrieval_results, retrieval_trace)
                 if synthesis_allowed
-                else insufficient_agent_answer(query, retrieval_trace)
+                else insufficient_agent_answer(
+                    query,
+                    retrieval_trace,
+                    corpus_ids=request.corpus_ids,
+                )
             ).model_dump()
             if settings.agent_evidence_gate_enabled:
                 cited_ids = {
@@ -2069,6 +3095,15 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                     item.model_dump() for item in retrieval_results
                     if item.chunk_id in cited_ids
                 ]
+            cited_ids = {
+                str(citation.get("chunk_id") or "")
+                for citation in answer.get("citations") or []
+            }
+            answer["related_evidence"] = _related_agent_evidence(
+                retrieval_results,
+                cited_ids,
+                retrieval_trace,
+            )
             answer["retrieval_orchestrator"] = backend
             answer["retrieval_trace"] = retrieval_trace
             return answer
@@ -2092,6 +3127,12 @@ def _stream_react_agent_events(request: ReactAgentRequest):
                     history=[item.model_dump() for item in request.conversation_history],
                     memory=request.session_memory,
                     max_tool_calls=request.max_tool_calls,
+                    max_seconds=_agentic_max_seconds(request),
+                    corpus_context={
+                        "corpus_ids": request.corpus_ids,
+                        "corpus_catalog": _agent_corpus_catalog(principal.tenant_id, request.corpus_ids),
+                        "filters": request.filters,
+                    },
                     event_callback=emit,
                 )
             result["session_id"] = request.session_id
@@ -2141,7 +3182,7 @@ def _stream_react_agent_events(request: ReactAgentRequest):
             break
         if event is None:
             break
-        yield json.dumps(event, default=str) + "\n"
+        yield json.dumps(_compact_live_agent_event(event), default=str) + "\n"
 
 
 @app.post("/agent/stream")
@@ -2151,8 +3192,9 @@ def stream_react_agent(
 ) -> StreamingResponse:
     _require_agentic_retrieval_enabled(request)
     _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     return StreamingResponse(
-        _stream_react_agent_events(request),
+        _stream_react_agent_events(request, principal),
         media_type="application/x-ndjson",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
@@ -2164,6 +3206,7 @@ def search_documents(
     principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
 ) -> list[dict[str, Any]] | dict[str, Any]:
     _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     filters = build_filters(request.query, request.filters)
     try:
         results = [item.model_dump() for item in retrieve(request.query, request.corpus_ids, filters)]
@@ -2184,8 +3227,10 @@ def search_documents(
 @app.post("/explain-retrieval")
 def explain_retrieval(
     request: QueryRequest,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     filters = build_filters(request.query, request.filters)
     try:
         results = [item.model_dump() for item in retrieve(request.query, request.corpus_ids, filters)]
@@ -2204,11 +3249,12 @@ def explain_retrieval(
 @app.post("/eval/end-to-end")
 def run_end_to_end_eval(
     payload: dict[str, Any],
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    _authorize_eval_scope(principal, payload)
     run_id = str(uuid4())
-    _create_persisted_run(run_id, "end_to_end_eval", payload)
-    corpus_ids, document_id, cases, warnings = _load_eval_cases(payload)
+    _create_persisted_run(run_id, principal.tenant_id, "end_to_end_eval", payload)
+    corpus_ids, document_id, cases, warnings = _load_eval_cases(payload, principal.tenant_id)
     if not cases:
         summary = _summarize_end_to_end_eval([])
         result = {
@@ -2219,12 +3265,12 @@ def run_end_to_end_eval(
             "warnings": warnings,
             "telemetry": _build_eval_run_telemetry([], summary),
         }
-        _update_persisted_run(run_id, status="completed", result=result)
+        _update_persisted_run(run_id, principal.tenant_id, status="completed", result=result)
         return result
 
     items: list[dict[str, Any]] = []
     for case in cases:
-        search_corpus_ids, filters = _eval_search_scope(corpus_ids, document_id)
+        search_corpus_ids, filters = _eval_search_scope(principal, corpus_ids, document_id)
         search_results = [item.model_dump() for item in retrieve(case.query, search_corpus_ids, build_filters(case.query, filters))]
         retrieval_evaluation = score_search_results(case, search_results)
         answer_result = workflow.invoke({"query": case.query, "corpus_ids": search_corpus_ids, "filters": filters})
@@ -2258,17 +3304,19 @@ def run_end_to_end_eval(
         "warnings": warnings,
         "telemetry": _build_eval_run_telemetry(items, summary),
     }
-    _update_persisted_run(run_id, status="completed", result=result)
+    _update_persisted_run(run_id, principal.tenant_id, status="completed", result=result)
     return result
 
 
 def _start_end_to_end_eval_run(
     payload: dict[str, Any],
     sample_limit: int,
+    principal: Principal,
     event_queue: queue.Queue[dict[str, Any] | None] | None = None,
 ) -> str:
+    _authorize_eval_scope(principal, payload)
     run_id = str(uuid4())
-    _create_persisted_run(run_id, "end_to_end_eval", payload)
+    _create_persisted_run(run_id, principal.tenant_id, "end_to_end_eval", payload)
     bounded_sample_limit = max(5, min(sample_limit, 100))
     queued_event = {
         "run_id": run_id,
@@ -2279,8 +3327,8 @@ def _start_end_to_end_eval_run(
         },
         "sample_limit": bounded_sample_limit,
     }
-    _append_run_event(run_id, 1, queued_event)
-    _update_persisted_run(run_id, status="queued", progress=queued_event)
+    _append_run_event(run_id, principal.tenant_id, 1, queued_event)
+    _update_persisted_run(run_id, principal.tenant_id, status="queued", progress=queued_event)
 
     def publish(event: dict[str, Any] | None) -> None:
         if event_queue is None:
@@ -2299,13 +3347,13 @@ def _start_end_to_end_eval_run(
             nonlocal event_index
             event_index += 1
             event_with_run = {"run_id": run_id, **event}
-            _append_run_event(run_id, event_index, event_with_run)
+            _append_run_event(run_id, principal.tenant_id, event_index, event_with_run)
             publish(event_with_run)
             return event_with_run
 
         items: list[dict[str, Any]] = []
         try:
-            corpus_ids, document_id, cases, warnings = _load_eval_cases(payload)
+            corpus_ids, document_id, cases, warnings = _load_eval_cases(payload, principal.tenant_id)
             start_event = emit(
                 {
                     "event": "eval_started",
@@ -2314,7 +3362,7 @@ def _start_end_to_end_eval_run(
                     "warnings": warnings,
                 }
             )
-            _update_persisted_run(run_id, status="running", progress=start_event)
+            _update_persisted_run(run_id, principal.tenant_id, status="running", progress=start_event)
             if not cases:
                 summary = _summarize_end_to_end_eval([])
                 result = {
@@ -2326,11 +3374,17 @@ def _start_end_to_end_eval_run(
                     "telemetry": _build_eval_run_telemetry([], summary),
                 }
                 completed = emit({"event": "eval_completed", "result": result})
-                _update_persisted_run(run_id, status="completed", progress=completed, result=result)
+                _update_persisted_run(
+                    run_id,
+                    principal.tenant_id,
+                    status="completed",
+                    progress=completed,
+                    result=result,
+                )
                 return
 
             for question_index, case in enumerate(cases, start=1):
-                search_corpus_ids, filters = _eval_search_scope(corpus_ids, document_id)
+                search_corpus_ids, filters = _eval_search_scope(principal, corpus_ids, document_id)
                 question_started = emit(
                     {
                         "event": "eval_question_started",
@@ -2339,7 +3393,12 @@ def _start_end_to_end_eval_run(
                         "case": case.to_dict(),
                     }
                 )
-                _update_persisted_run(run_id, status="running", progress=question_started)
+                _update_persisted_run(
+                    run_id,
+                    principal.tenant_id,
+                    status="running",
+                    progress=question_started,
+                )
                 query_request = QueryRequest(
                     query=case.query,
                     corpus_ids=search_corpus_ids,
@@ -2389,7 +3448,12 @@ def _start_end_to_end_eval_run(
                         "item": item,
                     }
                 )
-                _update_persisted_run(run_id, status="running", progress=question_completed)
+                _update_persisted_run(
+                    run_id,
+                    principal.tenant_id,
+                    status="running",
+                    progress=question_completed,
+                )
 
             summary = _summarize_end_to_end_eval(items)
             result = {
@@ -2401,10 +3465,22 @@ def _start_end_to_end_eval_run(
                 "telemetry": _build_eval_run_telemetry(items, summary),
             }
             completed = emit({"event": "eval_completed", "result": result})
-            _update_persisted_run(run_id, status="completed", progress=completed, result=result)
+            _update_persisted_run(
+                run_id,
+                principal.tenant_id,
+                status="completed",
+                progress=completed,
+                result=result,
+            )
         except Exception as exc:
             failed = emit({"event": "eval_failed", "error": str(exc)})
-            _update_persisted_run(run_id, status="failed", progress=failed, error=str(exc))
+            _update_persisted_run(
+                run_id,
+                principal.tenant_id,
+                status="failed",
+                progress=failed,
+                error=str(exc),
+            )
         finally:
             publish(None)
 
@@ -2416,9 +3492,9 @@ def _start_end_to_end_eval_run(
 def start_end_to_end_eval(
     payload: dict[str, Any],
     sample_limit: int = 10,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
-    run_id = _start_end_to_end_eval_run(payload, sample_limit)
+    run_id = _start_end_to_end_eval_run(payload, sample_limit, principal)
     return {"run_id": run_id, "status": "queued"}
 
 
@@ -2426,10 +3502,10 @@ def start_end_to_end_eval(
 def stream_end_to_end_eval(
     payload: dict[str, Any],
     sample_limit: int = 10,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> StreamingResponse:
     event_queue: queue.Queue[dict[str, Any] | None] = queue.Queue(maxsize=500)
-    _start_end_to_end_eval_run(payload, sample_limit, event_queue)
+    _start_end_to_end_eval_run(payload, sample_limit, principal, event_queue)
 
     def iter_events() -> Any:
         while True:
@@ -2446,13 +3522,14 @@ def list_app_runs(
     run_type: str | None = None,
     limit: int = 25,
     include_result: bool = True,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> list[dict[str, Any]]:
-    _fail_stale_running_runs()
+    _fail_stale_running_runs(principal.tenant_id)
     params: list[Any] = []
-    where = ""
+    where_parts = ["tenant_id = %s"]
+    params.append(principal.tenant_id)
     if run_type:
-        where = "where run_type = %s"
+        where_parts.append("run_type = %s")
         params.append(run_type)
     params.append(max(1, min(limit, 100)))
     progress_select = (
@@ -2472,7 +3549,7 @@ def list_app_runs(
         f"""
         select id, run_type, status, request_json, {progress_select}, {result_select}, error, created_at, updated_at
         from app_runs
-        {where}
+        where {' and '.join(where_parts)}
         order by updated_at desc
         limit %s
         """,
@@ -2484,9 +3561,9 @@ def list_app_runs(
 def get_app_run(
     run_id: str,
     include_result: bool = True,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
-    _fail_stale_running_runs()
+    _fail_stale_running_runs(principal.tenant_id)
     progress_select = (
         "progress_json"
         if include_result
@@ -2510,9 +3587,9 @@ def get_app_run(
         f"""
         select id, run_type, status, request_json, {progress_select}, {result_select}, error, created_at, updated_at
         from app_runs
-        where id = %s
+        where id = %s and tenant_id = %s
         """,
-        (run_id,),
+        (run_id, principal.tenant_id),
     )
     if not run:
         raise HTTPException(status_code=404, detail="Run not found.")
@@ -2526,8 +3603,14 @@ def list_app_run_events(
     limit: int = 500,
     tail: bool = False,
     compact: bool = False,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> list[dict[str, Any]]:
+    owned_run = fetch_one(
+        "select id from app_runs where id = %s and tenant_id = %s",
+        (run_id, principal.tenant_id),
+    )
+    if not owned_run:
+        raise HTTPException(status_code=404, detail="Run not found.")
     bounded_limit = max(1, min(limit, 2000))
     compact_where = ""
     if compact:
@@ -2539,33 +3622,33 @@ def list_app_run_events(
             f"""
             select event_index, event_json, created_at
             from app_run_events
-            where run_id = %s and event_index > %s
+            where run_id = %s and tenant_id = %s and event_index > %s
             {compact_where}
             order by event_index desc
             limit %s
             """,
-            (run_id, after, bounded_limit),
+            (run_id, principal.tenant_id, after, bounded_limit),
         )
         return list(reversed(rows))
     return fetch_all(
         f"""
         select event_index, event_json, created_at
         from app_run_events
-        where run_id = %s and event_index > %s
+        where run_id = %s and tenant_id = %s and event_index > %s
         {compact_where}
         order by event_index asc
         limit %s
         """,
-        (run_id, after, bounded_limit),
+        (run_id, principal.tenant_id, after, bounded_limit),
     )
 
 
 @app.get("/debug/documents")
 def debug_documents(
     limit: int = 50,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> list[dict[str, Any]]:
-    return list_recent_documents(limit=max(1, min(limit, 200)))
+    return list_recent_documents(limit=max(1, min(limit, 200)), tenant_id=principal.tenant_id)
 
 
 @app.get("/debug/ingestion-status")
@@ -2574,7 +3657,7 @@ def debug_ingestion_status(
     document_id: str | None = None,
     corpus_id: str | None = None,
     status: str | None = None,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
     ensure_ingestion_step_table()
     bounded_limit = max(1, min(limit, 200))
@@ -2582,20 +3665,27 @@ def debug_ingestion_status(
         """
         select corpus_id, ingest_status, count(*)::int as count
         from source_documents
+        where tenant_id = %s
         group by corpus_id, ingest_status
         order by corpus_id, ingest_status
         """
+        , (principal.tenant_id,)
     )
     run_status = fetch_all(
         """
         select status, count(*)::int as count
-        from ingestion_runs
+        from ingestion_runs ir
+        join source_documents sd on sd.id = ir.source_document_id
+        where sd.tenant_id = %s
         group by status
         order by status
         """
+        , (principal.tenant_id,)
     )
-    run_where: list[str] = []
-    run_params: list[Any] = []
+    # Older local databases predate tenant_id on ingestion_runs. Scope through
+    # the owning source document, which is present in both schemas.
+    run_where: list[str] = ["sd.tenant_id = %s"]
+    run_params: list[Any] = [principal.tenant_id]
     if document_id:
         run_where.append("sd.id = %s")
         run_params.append(document_id)
@@ -2629,8 +3719,8 @@ def debug_ingestion_status(
         """,
         tuple([*run_params, bounded_limit]),
     )
-    document_where: list[str] = []
-    document_params: list[Any] = []
+    document_where: list[str] = ["sd.tenant_id = %s"]
+    document_params: list[Any] = [principal.tenant_id]
     if document_id:
         document_where.append("sd.id = %s")
         document_params.append(document_id)
@@ -2663,9 +3753,12 @@ def debug_ingestion_status(
         for row in fetch_all(
             """
             select source_document_id, count(*)::int as chunk_count
-            from retrieval_chunks
+            from retrieval_chunks rc
+            join source_documents sd on sd.id = rc.source_document_id
+            where sd.tenant_id = %s
             group by source_document_id
-            """
+            """,
+            (principal.tenant_id,),
         )
     }
     for row in recent_runs:
@@ -2693,12 +3786,21 @@ def debug_ingestion_status(
     for run in recent_runs:
         run["steps"] = steps_by_run.get(str(run["run_id"]), [])
         run["step_count"] = len(run["steps"])
-    redis = redis_client()
-    queues = {
-        "ingest_jobs": redis.llen("ingest_jobs"),
-        "embed_jobs": redis.llen("embed_jobs"),
-        "reindex_jobs": redis.llen("reindex_jobs"),
-    }
+    if settings.auth_mode == "local":
+        redis = redis_client()
+        queues = {
+            "ingest_jobs": redis.llen("ingest_jobs"),
+            "embed_jobs": redis.llen("embed_jobs"),
+            "reindex_jobs": redis.llen("reindex_jobs"),
+        }
+    else:
+        # These Redis queues mix tenants and expose only a global depth.  Do
+        # not leak another tenant's activity through a tenant-scoped endpoint.
+        queues = {
+            "ingest_jobs": None,
+            "embed_jobs": None,
+            "reindex_jobs": None,
+        }
     totals = {
         "documents": sum(int(row["count"]) for row in document_status),
         "runs": sum(int(row["count"]) for row in run_status),
@@ -2714,11 +3816,333 @@ def debug_ingestion_status(
     }
 
 
+@app.get("/debug/ingestion-search")
+def debug_ingestion_search(
+    q: str,
+    limit: int = 50,
+    document_id: str | None = None,
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
+) -> list[dict[str, Any]]:
+    """Search persisted document and generated ingestion components."""
+    query = str(q or "").strip()
+    if not query:
+        return []
+    bounded_limit = max(1, min(int(limit), 100))
+    pattern = f"%{query}%"
+    scope = ["sd.tenant_id = %s"]
+    params: list[Any] = [principal.tenant_id]
+    if document_id:
+        scope.append("sd.id = %s")
+        params.append(document_id)
+    where = " and ".join(scope)
+    rows = fetch_all(
+        f"""
+        with matches as (
+            select sd.id as document_id, sd.corpus_id, sd.source_filename,
+                   sd.current_version_id as version_id, dv.page_count,
+                   'document_metadata' as component, null::int as page_from,
+                   left(coalesce(dme.metadata_json::text, ''), 600) as preview,
+                   dme.extracted_at as updated_at
+            from source_documents sd
+            join document_versions dv on dv.id = sd.current_version_id
+            left join document_metadata_extractions dme
+              on dme.source_document_id = sd.id and dme.document_version_id = dv.id
+            where {where}
+              and (sd.source_filename ilike %s or coalesce(sd.title, '') ilike %s
+                   or coalesce(dme.metadata_json::text, '') ilike %s)
+            union all
+            select sd.id, sd.corpus_id, sd.source_filename, ln.document_version_id,
+                   dv.page_count, 'logical_node', ln.page_from,
+                   left(coalesce(ln.text_normalized, ln.text_raw, ''), 600), null::timestamptz
+            from logical_nodes ln
+            join document_versions dv on dv.id = ln.document_version_id
+            join source_documents sd on sd.id = dv.source_document_id
+            where {where}
+              and (ln.text_normalized ilike %s or coalesce(ln.table_json::text, '') ilike %s
+                   or coalesce(ln.section_path_json::text, '') ilike %s)
+            union all
+            select sd.id, sd.corpus_id, sd.source_filename, rc.document_version_id,
+                   dv.page_count, 'retrieval_chunk', rc.page_from,
+                   left(coalesce(rc.content, ''), 600), null::timestamptz
+            from retrieval_chunks rc
+            join document_versions dv on dv.id = rc.document_version_id
+            join source_documents sd on sd.id = rc.source_document_id
+            where {where}
+              and (rc.content ilike %s or coalesce(rc.metadata_json::text, '') ilike %s)
+        )
+        select document_id::text, corpus_id, source_filename, version_id::text,
+               page_count, component, page_from, preview, updated_at
+        from matches
+        order by updated_at desc nulls last, source_filename, page_from nulls last
+        limit %s
+        """,
+        tuple([
+            *params, pattern, pattern, pattern,
+            *params, pattern, pattern, pattern,
+            *params, pattern, pattern, bounded_limit,
+        ]),
+    )
+    return rows
+
+
+@app.get("/debug/documents/{document_id}/knowledge-graph")
+def debug_document_knowledge_graph(
+    document_id: str,
+    version_id: str | None = None,
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
+) -> dict[str, Any]:
+    """Return the persisted source-grounded graph for one document version."""
+    document = fetch_one(
+        "select id, tenant_id, corpus_id, source_filename, current_version_id from source_documents where id = %s",
+        (document_id,),
+    )
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, document)
+    selected_version = str(version_id or document["current_version_id"])
+    rows = fetch_all(
+        """
+        select metadata_json->'procedure_evidence_graph' as graph
+        from retrieval_chunks
+        where source_document_id = %s and document_version_id = %s
+          and metadata_json ? 'procedure_evidence_graph'
+        order by id
+        limit 1
+        """,
+        (document_id, selected_version),
+    )
+    graph = (rows[0].get("graph") if rows else None) or {}
+    nodes = graph.get("nodes") if isinstance(graph, dict) else []
+    edges = graph.get("edges") if isinstance(graph, dict) else []
+    return {
+        "document_id": str(document_id),
+        "version_id": selected_version,
+        "source_filename": document["source_filename"],
+        "corpus_id": document["corpus_id"],
+        "graph": graph if isinstance(graph, dict) else {},
+        "node_count": len(nodes) if isinstance(nodes, list) else 0,
+        "edge_count": len(edges) if isinstance(edges, list) else 0,
+        "available": bool(graph),
+    }
+
+
+@app.post("/debug/ingestion/{run_id}/resume-existing-index")
+def resume_existing_index_ingestion(
+    run_id: str,
+    principal: Principal = Depends(require_role("operator", "admin")),
+) -> dict[str, Any]:
+    """Queue only the guarded metadata/finalization continuation for a failed run.
+
+    The worker rechecks exact Postgres/Qdrant parity immediately before any
+    write. This endpoint does not create a run, reingest, embed, upsert dense
+    points, maintain BM25, or delete points.
+    """
+    row = fetch_one(
+        """
+        select ir.id as run_id, ir.status, ir.failure_class, ir.failure_reason,
+               ir.source_document_id, ir.document_version_id,
+               sd.tenant_id, sd.corpus_id, sd.current_version_id, sd.ingest_status,
+               sd.source_filename
+        from ingestion_runs ir
+        join source_documents sd on sd.id = ir.source_document_id
+        where ir.id = %s
+        """,
+        (run_id,),
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Ingestion run not found.")
+    if str(row["tenant_id"]) != str(principal.tenant_id):
+        raise HTTPException(status_code=404, detail="Ingestion run not found.")
+    if str(row["status"]) != "failed" or str(row.get("failure_class") or "") != "EMBED_FAILED":
+        raise HTTPException(status_code=409, detail="Only a failed embed run can be resumed.")
+    if str(row["current_version_id"]) != str(row["document_version_id"]):
+        raise HTTPException(status_code=409, detail="Run version is no longer the active document version.")
+    active = fetch_one(
+        """
+        select id from ingestion_runs
+        where source_document_id = %s and document_version_id = %s
+          and status in ('queued', 'running', 'processing', 'parsed')
+        limit 1
+        """,
+        (row["source_document_id"], row["document_version_id"]),
+    )
+    if active:
+        raise HTTPException(status_code=409, detail="A competing ingestion/embed run already owns this document version.")
+    steps = fetch_all(
+        """
+        select step_key, status, error, detail_json, started_at, completed_at
+        from ingestion_run_steps where run_id = %s order by sequence
+        """,
+        (run_id,),
+    )
+    step_by_key = {str(step["step_key"]): step for step in steps}
+    index_step = step_by_key.get("index_chunks")
+    if not index_step or str(index_step.get("status")) != "failed":
+        raise HTTPException(status_code=409, detail="The run has no failed index_chunks step to resume.")
+    if any(str(step_by_key.get(key, {}).get("status")) == "completed" for key in ("index_metadata", "complete")):
+        raise HTTPException(status_code=409, detail="Metadata/finalization already completed; refusing duplicate continuation.")
+    attempt_id = str(uuid4())
+    receipt = {
+        "receipt": "existing_index_resume_attempt_v1",
+        "attempt_id": attempt_id,
+        "run_id": str(run_id),
+        "source_document_id": str(row["source_document_id"]),
+        "document_version_id": str(row["document_version_id"]),
+        "tenant_id": str(row["tenant_id"]),
+        "corpus_id": str(row["corpus_id"]),
+        "prior_status": str(row["status"]),
+        "prior_failure_class": row.get("failure_class"),
+        "prior_failure_reason": row.get("failure_reason"),
+        "prior_steps": steps,
+        "writes_allowed": ["document_metadata_index", "ingestion_step_progress", "finalization_status"],
+        "writes_forbidden": ["dense_upsert", "embedding", "bm25_upsert", "delete", "reingest", "new_run"],
+        "parity_rechecked_by_worker": True,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    receipt_dir = Path("/workspace/manuals_rag/test_reports")
+    receipt_dir.mkdir(parents=True, exist_ok=True)
+    receipt_path = receipt_dir / f"existing_index_resume_{attempt_id}.json"
+    receipt_path.write_text(json.dumps(receipt, indent=2, default=str) + "\n", encoding="utf-8")
+    enqueue(
+        "embed_jobs",
+        {
+            "run_id": str(run_id),
+            "document_id": str(row["source_document_id"]),
+            "version_id": str(row["document_version_id"]),
+            "tenant_id": str(row["tenant_id"]),
+            "corpus_id": str(row["corpus_id"]),
+            "resume_existing_index": True,
+            "recovery_attempt_id": attempt_id,
+        },
+    )
+    return {
+        "run_id": str(run_id),
+        "attempt_id": attempt_id,
+        "status": "queued",
+        "receipt": str(receipt_path),
+        "scope": {"document_id": str(row["source_document_id"]), "version_id": str(row["document_version_id"]), "corpus_id": str(row["corpus_id"])},
+    }
+
+
+@app.post("/debug/ingestion/{run_id}/replay-retained-artifact")
+def replay_retained_ingestion_artifact(
+    run_id: str,
+    principal: Principal = Depends(require_role("operator", "admin")),
+) -> dict[str, Any]:
+    """Queue one insert-only replay from a completed retained parser artifact.
+
+    This is the recovery path for a parse-complete/metadata-failed run. It
+    creates a new visible recovery run, preserves the original failure, and
+    refuses a target with existing nodes/chunks or another active run.
+    """
+    row = fetch_one(
+        """
+        select ir.id as source_run_id, ir.status as source_run_status,
+               ir.failure_class, ir.failure_reason, ir.source_document_id,
+               ir.document_version_id, sd.tenant_id, sd.corpus_id,
+               sd.current_version_id, sd.source_filename, sd.storage_uri,
+               sd.sha256, sd.file_size_bytes, sd.title, sd.language,
+               sd.visibility_scope, sd.permissions_tags, dv.docling_artifact_uri,
+               dv.page_count, dv.parse_profile,
+               (select count(*) from logical_nodes where document_version_id = ir.document_version_id)::int as node_count,
+               (select count(*) from retrieval_chunks where document_version_id = ir.document_version_id)::int as chunk_count,
+               exists(select 1 from document_metadata_extractions dme where dme.source_document_id = ir.source_document_id and dme.document_version_id = ir.document_version_id) as metadata_exists
+        from ingestion_runs ir
+        join source_documents sd on sd.id = ir.source_document_id
+        join document_versions dv on dv.id = ir.document_version_id
+        where ir.id = %s
+        """,
+        (run_id,),
+    )
+    if not row or str(row["tenant_id"]) != str(principal.tenant_id):
+        raise HTTPException(status_code=404, detail="Ingestion run not found.")
+    if str(row["source_run_status"]) != "failed" or str(row.get("failure_class") or "") != "PARSE_FAILED":
+        raise HTTPException(status_code=409, detail="Retained-artifact replay requires a preserved failed parse run.")
+    if str(row["current_version_id"]) != str(row["document_version_id"]):
+        raise HTTPException(status_code=409, detail="Replay refuses a non-current document version.")
+    if not row.get("docling_artifact_uri") or int(row.get("page_count") or 0) <= 0:
+        raise HTTPException(status_code=409, detail="No completed retained parser artifact is recorded.")
+    if int(row.get("node_count") or 0) or int(row.get("chunk_count") or 0):
+        raise HTTPException(status_code=409, detail="Replay is insert-only and refuses an existing node/chunk target.")
+    if not row.get("metadata_exists"):
+        raise HTTPException(status_code=409, detail="Metadata recovery must complete before artifact replay.")
+    active = fetch_one(
+        """
+        select id from ingestion_runs
+        where source_document_id = %s and document_version_id = %s
+          and status in ('queued','running','processing','parsed')
+        limit 1
+        """,
+        (row["source_document_id"], row["document_version_id"]),
+    )
+    if active:
+        raise HTTPException(status_code=409, detail="Another ingestion/recovery run already owns this document version.")
+    recovery_run_id = str(uuid4())
+    has_run_tenant = fetch_one(
+        """
+        select 1 from information_schema.columns
+        where table_schema = current_schema() and table_name = 'ingestion_runs'
+          and column_name = 'tenant_id'
+        """,
+        (),
+    )
+    if has_run_tenant:
+        execute(
+            """
+            insert into ingestion_runs (id, tenant_id, source_document_id, document_version_id, status, failure_class, created_at, updated_at)
+            values (%s, %s, %s, %s, 'queued', null, now(), now())
+            """,
+            (recovery_run_id, row["tenant_id"], row["source_document_id"], row["document_version_id"]),
+        )
+    else:
+        execute(
+            """
+            insert into ingestion_runs (id, source_document_id, document_version_id, status, failure_class, created_at, updated_at)
+            values (%s, %s, %s, 'queued', null, now(), now())
+            """,
+            (recovery_run_id, row["source_document_id"], row["document_version_id"]),
+        )
+    initialize_ingestion_steps(
+        recovery_run_id,
+        upload_details={
+            "filename": row["source_filename"], "size_bytes": row["file_size_bytes"],
+            "sha256": row["sha256"], "storage_uri": row["storage_uri"],
+            "corpus_id": row["corpus_id"], "replay_of_run_id": str(run_id),
+            "artifact_uri": row["docling_artifact_uri"], "mode": "retained_artifact_insert_only",
+        },
+    )
+    enqueue(
+        "ingest_jobs",
+        {
+            "run_id": recovery_run_id,
+            "document_id": row["source_document_id"],
+            "version_id": row["document_version_id"],
+            "tenant_id": row["tenant_id"],
+            "corpus_id": row["corpus_id"],
+            "artifact_replay": True,
+            "source_run_id": str(run_id),
+            "artifact_uri": row["docling_artifact_uri"],
+        },
+    )
+    return {
+        "run_id": recovery_run_id,
+        "status": "queued",
+        "mode": "retained_artifact_insert_only",
+        "source_run_id": str(run_id),
+        "scope": {"document_id": str(row["source_document_id"]), "version_id": str(row["document_version_id"]), "corpus_id": str(row["corpus_id"])},
+    }
+
+
 @app.get("/debug/ollama-calls")
 def debug_ollama_calls(
     limit: int = 50,
     _: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> list[dict[str, Any]]:
+    if settings.auth_mode != "local":
+        raise HTTPException(
+            status_code=403,
+            detail="Process-global model call history is unavailable in multi-tenant mode.",
+        )
     return recent_ollama_calls(limit=max(1, min(limit, 200)))
 
 
@@ -2797,8 +4221,15 @@ def debug_model_prompt(
 def debug_document_snapshot(
     document_id: str,
     sample_limit: int = 25,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    document = fetch_one(
+        "select tenant_id, corpus_id, visibility_scope, permissions_tags from source_documents where id = %s",
+        (document_id,),
+    )
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, document)
     snapshot = build_document_debug_snapshot(document_id, sample_limit=max(1, min(sample_limit, 200)))
     if not snapshot:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -2809,8 +4240,15 @@ def debug_document_snapshot(
 def debug_document_metadata_snapshot(
     document_id: str,
     page: int | None = None,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    document = fetch_one(
+        "select tenant_id, corpus_id, visibility_scope, permissions_tags from source_documents where id = %s",
+        (document_id,),
+    )
+    if not document:
+        raise HTTPException(status_code=404, detail="Document not found.")
+    _authorize_document_scope(principal, document)
     snapshot = build_document_metadata_snapshot(document_id, page=page)
     if not snapshot:
         raise HTTPException(status_code=404, detail="Document not found.")
@@ -2821,8 +4259,10 @@ def debug_document_metadata_snapshot(
 def debug_query_pipeline(
     request: QueryRequest,
     sample_limit: int = 10,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     return execute_query_debug_run(request, sample_limit=max(1, min(sample_limit, 100)))
 
 
@@ -2830,8 +4270,10 @@ def debug_query_pipeline(
 def debug_query_pipeline_stream(
     request: QueryRequest,
     sample_limit: int = 10,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> StreamingResponse:
+    _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     bounded_sample_limit = max(1, min(sample_limit, 100))
 
     def iter_events() -> Any:
@@ -2845,12 +4287,15 @@ def debug_query_pipeline_stream(
 def create_debug_query_run(
     request: QueryRequest,
     sample_limit: int = 10,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
+    _authorize_corpus_scope(principal, request.corpus_ids)
+    request = request.model_copy(update={"filters": _tenant_scoped_filters(principal, request.filters)})
     bounded_sample_limit = max(1, min(sample_limit, 100))
     run_id = str(uuid4())
     _create_persisted_run(
         run_id,
+        principal.tenant_id,
         "query_debug",
         {
             "query": request.query,
@@ -2863,6 +4308,7 @@ def create_debug_query_run(
         run_id,
         {
             "run_id": run_id,
+            "tenant_id": principal.tenant_id,
             "status": "queued",
             "progress": {
                 "current_step": None,
@@ -2885,12 +4331,17 @@ def create_debug_query_run(
 @app.get("/debug/query-runs/{run_id}")
 def get_debug_query_run(
     run_id: str,
-    _: Principal = Depends(require_role("operator", "admin", "auditor")),
+    principal: Principal = Depends(require_role("operator", "admin", "auditor")),
 ) -> dict[str, Any]:
     with debug_query_runs_lock:
         payload = debug_query_runs.get(run_id)
+    if payload and payload.get("tenant_id") != principal.tenant_id:
+        payload = None
     if not payload:
-        persisted = fetch_one("select * from app_runs where id = %s and run_type = 'query_debug'", (run_id,))
+        persisted = fetch_one(
+            "select * from app_runs where id = %s and tenant_id = %s and run_type = 'query_debug'",
+            (run_id, principal.tenant_id),
+        )
         if not persisted:
             raise HTTPException(status_code=404, detail="Debug query run not found.")
         return {
@@ -2906,9 +4357,27 @@ def get_debug_query_run(
 
 
 @app.post("/feedback")
-def store_feedback(payload: dict[str, Any], _: Principal = Depends(require_role("end_user", "operator", "admin", "auditor"))) -> dict[str, str]:
+def store_feedback(
+    payload: dict[str, Any],
+    principal: Principal = Depends(require_role("end_user", "operator", "admin", "auditor")),
+) -> dict[str, str]:
+    run_id = str(payload.get("run_id") or "").strip()
+    if run_id and not fetch_one(
+        "select id from app_runs where id = %s and tenant_id = %s",
+        (run_id, principal.tenant_id),
+    ):
+        raise HTTPException(status_code=403, detail="Feedback target is not authorized.")
+    document_id = str(payload.get("document_id") or "").strip()
+    if document_id:
+        document = fetch_one(
+            "select tenant_id, corpus_id, visibility_scope, permissions_tags from source_documents where id = %s",
+            (document_id,),
+        )
+        if not document:
+            raise HTTPException(status_code=403, detail="Feedback target is not authorized.")
+        _authorize_document_scope(principal, document)
     execute(
-        "insert into feedback (id, payload_json, created_at) values (%s, %s::jsonb, now())",
-        (str(uuid4()), json.dumps(payload)),
+        "insert into feedback (id, tenant_id, payload_json, created_at) values (%s, %s, %s::jsonb, now())",
+        (str(uuid4()), principal.tenant_id, json.dumps(payload)),
     )
     return {"status": "stored"}

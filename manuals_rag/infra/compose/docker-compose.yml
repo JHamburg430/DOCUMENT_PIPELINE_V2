@@ -1,3 +1,7 @@
+# LOCAL DEVELOPMENT ONLY.
+# This stack intentionally keeps convenient bootstrap credentials. Every
+# published port is loopback-bound; use docker-compose.production.yml for a
+# fail-closed production deployment.
 services:
   api:
     build:
@@ -7,31 +11,69 @@ services:
     command: >
       python -m uvicorn apps.api.main:app --host 0.0.0.0 --port 8600
     environment:
+      APP_ENV: ${APP_ENV:-local}
+      # Non-secret release identity. Production must supply all five values;
+      # SOURCE_CONTENT_SHA256 is checked against the mounted source tree.
+      SOURCE_REVISION: ${SOURCE_REVISION:-}
+      SOURCE_BRANCH: ${SOURCE_BRANCH:-}
+      SOURCE_DIRTY: ${SOURCE_DIRTY:-}
+      SOURCE_CONTENT_SHA256: ${SOURCE_CONTENT_SHA256:-}
+      BUILD_ID: ${BUILD_ID:-}
       PYTHONPATH: /workspace/manuals_rag/packages/common/src:/workspace/manuals_rag/packages/schemas/src:/workspace/manuals_rag/packages/parsers/src:/workspace/manuals_rag/packages/normalizers/src:/workspace/manuals_rag/packages/chunking/src:/workspace/manuals_rag/packages/retrieval/src:/workspace/manuals_rag/packages/answering/src:/workspace/manuals_rag/packages/permissions/src:/workspace/manuals_rag/packages/observability/src:/workspace/manuals_rag/packages/evals/src:/workspace/manuals_rag/apps
-      POSTGRES_DSN: postgresql://manuals:manuals@postgres:5432/manuals_rag
-      REDIS_URL: redis://redis:6379/0
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://manuals:manuals@postgres:5432/manuals_rag}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       QDRANT_URL: http://qdrant:6333
+      INDEXED_BM25_ENABLED: ${INDEXED_BM25_ENABLED:-true}
+      INDEXED_BM25_QUERY_ENABLED: ${INDEXED_BM25_QUERY_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
+      INDEXED_BM25_MAINTENANCE_ENABLED: ${INDEXED_BM25_MAINTENANCE_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
       RETRIEVAL_BRANCH_MAX_WORKERS: ${RETRIEVAL_BRANCH_MAX_WORKERS:-4}
       RETRIEVAL_QDRANT_MAX_CONCURRENCY: ${RETRIEVAL_QDRANT_MAX_CONCURRENCY:-2}
       AGENTIC_HOP_MAX_CONCURRENCY: ${AGENTIC_HOP_MAX_CONCURRENCY:-2}
       AGENTIC_VERIFIER_MAX_CONCURRENCY: ${AGENTIC_VERIFIER_MAX_CONCURRENCY:-2}
       MINIO_ENDPOINT: minio:9000
       MINIO_PUBLIC_ENDPOINT: 127.0.0.1:9000
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
       MINIO_SECURE: "false"
       MINIO_PUBLIC_SECURE: "false"
+      INGESTION_MAX_FILE_BYTES: ${INGESTION_MAX_FILE_BYTES:-104857600}
+      INGESTION_MAX_BATCH_BYTES: ${INGESTION_MAX_BATCH_BYTES:-262144000}
+      INGESTION_MAX_FILES_PER_REQUEST: ${INGESTION_MAX_FILES_PER_REQUEST:-10}
+      INGESTION_MAX_PAGES: ${INGESTION_MAX_PAGES:-2000}
+      INGESTION_MAX_PDF_OBJECTS: ${INGESTION_MAX_PDF_OBJECTS:-250000}
+      INGESTION_MAX_PAGE_DIMENSION_POINTS: ${INGESTION_MAX_PAGE_DIMENSION_POINTS:-20000}
+      INGESTION_MAX_PAGE_AREA_POINTS: ${INGESTION_MAX_PAGE_AREA_POINTS:-100000000}
+      INGESTION_MAX_IMAGES_PER_PAGE: ${INGESTION_MAX_IMAGES_PER_PAGE:-1000}
+      INGESTION_MAX_TOTAL_IMAGES: ${INGESTION_MAX_TOTAL_IMAGES:-25000}
+      PARSER_TIMEOUT_SECONDS: ${PARSER_TIMEOUT_SECONDS:-900}
+      PARSER_CPU_SECONDS: ${PARSER_CPU_SECONDS:-840}
+      PARSER_MEMORY_BYTES: ${PARSER_MEMORY_BYTES:-68719476736}
+      PARSER_MAX_OPEN_FILES: ${PARSER_MAX_OPEN_FILES:-256}
+      PARSER_MAX_OUTPUT_BYTES: ${PARSER_MAX_OUTPUT_BYTES:-536870912}
+      PARSER_MAX_PROCESSES: ${PARSER_MAX_PROCESSES:-64}
+      PARSER_TEMP_ROOT: ${PARSER_TEMP_ROOT:-}
+      PARSER_DENY_NETWORK: ${PARSER_DENY_NETWORK:-true}
+      PARSER_REQUIRE_KERNEL_NETWORK_ISOLATION: ${PARSER_REQUIRE_KERNEL_NETWORK_ISOLATION:-false}
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11437}
       OLLAMA_EMBED_URL: ${OLLAMA_EMBED_URL:-http://host.docker.internal:11437}
       OLLAMA_EMBED_MODEL: qwen3-embedding:0.6b
       OLLAMA_METADATA_MODEL: qwen3.5:9b
       OLLAMA_EVENT_FILE: /workspace/manuals_rag/test_reports/ollama_events.jsonl
+      INFERENCE_ROUTING_EVENT_FILE: ${INFERENCE_ROUTING_EVENT_FILE:-/workspace/manuals_rag/test_reports/inference_routing_events.jsonl}
       # RAG submits through the connected local PROVIS node. The node holds
       # the enrolled gateway identity; this service does not receive gateway
       # or application credentials.
-      INFERENCE_NODE_BROKER_URL: ${INFERENCE_NODE_BROKER_URL:-http://host.docker.internal:8767}
+      # Keep model calls on the enrolled local PROVIS node; do not allow a
+      # shell-level host override to bypass the node bridge.
+      INFERENCE_NODE_BROKER_URL: http://provis-node.docker.internal:8767
+      INFERENCE_NODE_BROKER_PROTOCOL: ${INFERENCE_NODE_BROKER_PROTOCOL:-openai}
+      INFERENCE_EMBEDDINGS_VIA_GATEWAY: ${INFERENCE_EMBEDDINGS_VIA_GATEWAY:-true}
       INFERENCE_GATEWAY_URL: ${INFERENCE_GATEWAY_URL:-}
-      INFERENCE_GATEWAY_FALLBACK_ENABLED: ${INFERENCE_GATEWAY_FALLBACK_ENABLED:-true}
+      # The local evaluation stack uses the host Ollama models while the
+      # enrolled gateway/node is unavailable. Production Compose keeps this
+      # fail-closed; this bounded fallback is only for local development and
+      # UI-backed evaluation runs.
+      INFERENCE_GATEWAY_FALLBACK_ENABLED: "true"
       INFERENCE_GATEWAY_TOKEN: ${INFERENCE_GATEWAY_TOKEN:-}
       INFERENCE_APPLICATION: ${INFERENCE_APPLICATION:-manuals_rag}
       INFERENCE_APPLICATION_TOKEN: ${INFERENCE_APPLICATION_TOKEN:-}
@@ -49,7 +91,7 @@ services:
       # Fail closed in container deployments unless an operator explicitly
       # opts out for a bounded local diagnostic.
       AGENT_EVIDENCE_GATE_ENABLED: ${AGENT_EVIDENCE_GATE_ENABLED:-true}
-      AGENTIC_RETRIEVAL_MAX_SECONDS: ${AGENTIC_RETRIEVAL_MAX_SECONDS:-180}
+      AGENTIC_RETRIEVAL_MAX_SECONDS: ${AGENTIC_RETRIEVAL_MAX_SECONDS:-600}
       AGENTIC_RETRIEVAL_PLANNER_TIMEOUT_SECONDS: ${AGENTIC_RETRIEVAL_PLANNER_TIMEOUT_SECONDS:-45}
       AGENTIC_RETRIEVAL_VERIFIER_TIMEOUT_SECONDS: ${AGENTIC_RETRIEVAL_VERIFIER_TIMEOUT_SECONDS:-90}
       AGENTIC_RETRIEVAL_RESULT_LIMIT: ${AGENTIC_RETRIEVAL_RESULT_LIMIT:-10}
@@ -57,24 +99,28 @@ services:
       OLLAMA_RETRIEVAL_VERIFIER_NUM_BATCH: ${OLLAMA_RETRIEVAL_VERIFIER_NUM_BATCH:-64}
       OLLAMA_ANSWER_MODEL: ${OLLAMA_ANSWER_MODEL:-qwen3.5:9b}
       OLLAMA_ANSWER_NUM_PREDICT: ${OLLAMA_ANSWER_NUM_PREDICT:-1024}
-      LOCAL_ADMIN_TOKEN: admin-token
-      LOCAL_OPERATOR_TOKEN: operator-token
-      LOCAL_END_USER_TOKEN: user-token
-      LOCAL_AUDITOR_TOKEN: auditor-token
+      ANSWER_EVIDENCE_MAX_CONCURRENCY: ${ANSWER_EVIDENCE_MAX_CONCURRENCY:-3}
+      LOCAL_ADMIN_TOKEN: ${LOCAL_ADMIN_TOKEN:-admin-token}
+      LOCAL_OPERATOR_TOKEN: ${LOCAL_OPERATOR_TOKEN:-operator-token}
+      LOCAL_END_USER_TOKEN: ${LOCAL_END_USER_TOKEN:-user-token}
+      LOCAL_AUDITOR_TOKEN: ${LOCAL_AUDITOR_TOKEN:-auditor-token}
       DEFAULT_CORPUS_ID: manuals_vendor_keyence
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       HAYSTACK_RERANK_MODEL: /models/Qwen3-Reranker-0.6B/snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473
-      HAYSTACK_RERANK_DEVICE: cuda:0
+      HAYSTACK_RERANK_DEVICE: ${HAYSTACK_RERANK_DEVICE:-cuda:1}
+      HAYSTACK_RERANK_REQUIRE_GPU: "true"
+      HAYSTACK_RERANK_BATCH_SIZE: ${HAYSTACK_RERANK_BATCH_SIZE:-4}
       HF_HUB_OFFLINE: "1"
     volumes:
       - ../..:/workspace/manuals_rag
       - /home/john/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B:/models/Qwen3-Reranker-0.6B:ro
     ports:
-      - "8600:8600"
+      - "127.0.0.1:${API_PORT:-8600}:8600"
     gpus: all
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
     depends_on:
       postgres:
         condition: service_healthy
@@ -94,13 +140,16 @@ services:
       python apps/worker_ingest/main.py
     environment: &shared_env
       PYTHONPATH: /workspace/manuals_rag/packages/common/src:/workspace/manuals_rag/packages/schemas/src:/workspace/manuals_rag/packages/parsers/src:/workspace/manuals_rag/packages/normalizers/src:/workspace/manuals_rag/packages/chunking/src:/workspace/manuals_rag/packages/retrieval/src:/workspace/manuals_rag/packages/answering/src:/workspace/manuals_rag/packages/permissions/src:/workspace/manuals_rag/packages/observability/src:/workspace/manuals_rag/packages/evals/src:/workspace/manuals_rag/apps
-      POSTGRES_DSN: postgresql://manuals:manuals@postgres:5432/manuals_rag
-      REDIS_URL: redis://redis:6379/0
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://manuals:manuals@postgres:5432/manuals_rag}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
       QDRANT_URL: http://qdrant:6333
+      INDEXED_BM25_ENABLED: ${INDEXED_BM25_ENABLED:-true}
+      INDEXED_BM25_QUERY_ENABLED: ${INDEXED_BM25_QUERY_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
+      INDEXED_BM25_MAINTENANCE_ENABLED: ${INDEXED_BM25_MAINTENANCE_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
       MINIO_ENDPOINT: minio:9000
       MINIO_PUBLIC_ENDPOINT: 127.0.0.1:9000
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin}
       MINIO_SECURE: "false"
       MINIO_PUBLIC_SECURE: "false"
       OLLAMA_URL: ${OLLAMA_URL:-http://host.docker.internal:11437}
@@ -108,9 +157,12 @@ services:
       OLLAMA_EMBED_MODEL: qwen3-embedding:0.6b
       OLLAMA_METADATA_MODEL: qwen3.5:9b
       OLLAMA_EVENT_FILE: /workspace/manuals_rag/test_reports/ollama_events.jsonl
-      INFERENCE_NODE_BROKER_URL: ${INFERENCE_NODE_BROKER_URL:-http://host.docker.internal:8767}
+      INFERENCE_ROUTING_EVENT_FILE: ${INFERENCE_ROUTING_EVENT_FILE:-/workspace/manuals_rag/test_reports/inference_routing_events.jsonl}
+      INFERENCE_NODE_BROKER_URL: http://provis-node.docker.internal:8767
+      INFERENCE_NODE_BROKER_PROTOCOL: ${INFERENCE_NODE_BROKER_PROTOCOL:-openai}
+      INFERENCE_EMBEDDINGS_VIA_GATEWAY: ${INFERENCE_EMBEDDINGS_VIA_GATEWAY:-true}
       INFERENCE_GATEWAY_URL: ${INFERENCE_GATEWAY_URL:-}
-      INFERENCE_GATEWAY_FALLBACK_ENABLED: ${INFERENCE_GATEWAY_FALLBACK_ENABLED:-true}
+      INFERENCE_GATEWAY_FALLBACK_ENABLED: "true"
       INFERENCE_GATEWAY_TOKEN: ${INFERENCE_GATEWAY_TOKEN:-}
       INFERENCE_APPLICATION: ${INFERENCE_APPLICATION:-manuals_rag}
       INFERENCE_APPLICATION_TOKEN: ${INFERENCE_APPLICATION_TOKEN:-}
@@ -126,6 +178,9 @@ services:
       OLLAMA_ANSWER_MODEL: ${OLLAMA_ANSWER_MODEL:-qwen3.5:9b}
       OLLAMA_ANSWER_NUM_PREDICT: ${OLLAMA_ANSWER_NUM_PREDICT:-1024}
       DEFAULT_CORPUS_ID: manuals_vendor_keyence
+      DOCLING_ARTIFACTS_PATH: /models/docling
+      DOCLING_REQUIRE_GPU: "${DOCLING_REQUIRE_GPU:-true}"
+      DOCLING_ALLOW_FALLBACK: "${DOCLING_ALLOW_FALLBACK:-false}"
       DOCLING_DEVICE: cuda
       DOCLING_ENABLE_TABLE_STRUCTURE: "true"
       DOCLING_ENABLE_OCR: "${DOCLING_ENABLE_OCR:-false}"
@@ -134,11 +189,14 @@ services:
       NVIDIA_VISIBLE_DEVICES: all
       NVIDIA_DRIVER_CAPABILITIES: compute,utility
       HAYSTACK_RERANK_MODEL: /models/Qwen3-Reranker-0.6B/snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473
-      HAYSTACK_RERANK_DEVICE: cuda:0
+      HAYSTACK_RERANK_DEVICE: ${HAYSTACK_RERANK_DEVICE:-cuda:1}
+      HAYSTACK_RERANK_REQUIRE_GPU: "true"
+      HAYSTACK_RERANK_BATCH_SIZE: ${HAYSTACK_RERANK_BATCH_SIZE:-4}
       HF_HUB_OFFLINE: "1"
     volumes:
       - ../..:/workspace/manuals_rag
       - /home/john/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B:/models/Qwen3-Reranker-0.6B:ro
+      - ${DOCLING_ARTIFACTS_DIR:-/home/john/models/docling}:/models/docling:ro
     gpus: all
     depends_on:
       postgres:
@@ -149,6 +207,7 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   worker-embed:
     build:
@@ -170,6 +229,7 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   worker-reindex:
     build:
@@ -187,8 +247,10 @@ services:
         condition: service_started
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
 
   ui:
+    restart: unless-stopped
     build:
       context: ../..
       dockerfile: infra/docker/python-service.Dockerfile
@@ -196,32 +258,74 @@ services:
     command: >
       python apps/ui/server.py
     environment:
+      SOURCE_REVISION: ${SOURCE_REVISION:-}
+      SOURCE_BRANCH: ${SOURCE_BRANCH:-}
+      SOURCE_DIRTY: ${SOURCE_DIRTY:-}
+      SOURCE_CONTENT_SHA256: ${SOURCE_CONTENT_SHA256:-}
+      BUILD_ID: ${BUILD_ID:-}
       PYTHONPATH: /workspace/manuals_rag/packages/common/src:/workspace/manuals_rag/packages/schemas/src:/workspace/manuals_rag/packages/parsers/src:/workspace/manuals_rag/packages/normalizers/src:/workspace/manuals_rag/packages/chunking/src:/workspace/manuals_rag/packages/retrieval/src:/workspace/manuals_rag/packages/answering/src:/workspace/manuals_rag/packages/permissions/src:/workspace/manuals_rag/packages/observability/src:/workspace/manuals_rag/packages/evals/src:/workspace/manuals_rag/apps
       MANUALS_RAG_API_BASE: http://api:8600
-      MANUALS_RAG_AUTH_TOKEN: admin-token
+      # Local-development credentials only. The browser never receives the
+      # API token; the UI exchanges an HS256 bearer JWT for an HttpOnly
+      # session and uses the API token only on the server side.
+      MANUALS_RAG_UI_API_TOKEN: ${MANUALS_RAG_UI_API_TOKEN:-admin-token}
+      MANUALS_RAG_UI_JWT_SECRET: ${MANUALS_RAG_UI_JWT_SECRET:-local-development-only-ui-jwt-secret-change-me}
+      # This is the internal development/evaluation console. It bypasses the
+      # browser sign-in gate only in the local Compose stack; the production
+      # Compose file explicitly keeps debug mode disabled.
+      MANUALS_RAG_UI_DEBUG_MODE: "true"
+      MANUALS_RAG_UI_UNSAFE_LOCAL: "false"
+      MANUALS_RAG_UI_BIND_HOST: 0.0.0.0
       MANUALS_RAG_DEFAULT_CORPUS: manuals_vendor_keyence
+      INDEXED_BM25_ENABLED: ${INDEXED_BM25_ENABLED:-true}
+      INDEXED_BM25_QUERY_ENABLED: ${INDEXED_BM25_QUERY_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
+      INDEXED_BM25_MAINTENANCE_ENABLED: ${INDEXED_BM25_MAINTENANCE_ENABLED:-${INDEXED_BM25_ENABLED:-true}}
       AGENTIC_RETRIEVAL_ENABLED: ${AGENTIC_RETRIEVAL_ENABLED:-true}
+      PIPELINE_COMPONENT_CASE_CONCURRENCY: ${PIPELINE_COMPONENT_CASE_CONCURRENCY:-2}
       OLLAMA_URL: http://host.docker.internal:11437
+      OLLAMA_EMBED_URL: http://host.docker.internal:11437
+      OLLAMA_EVENT_FILE: /workspace/manuals_rag/test_reports/ollama_events.jsonl
+      INFERENCE_ROUTING_EVENT_FILE: ${INFERENCE_ROUTING_EVENT_FILE:-/workspace/manuals_rag/test_reports/inference_routing_events.jsonl}
       OLLAMA_ANSWER_MODEL: qwen3.5:9b
       OLLAMA_EVAL_MODEL: qwen3.5:9b
+      INFERENCE_NODE_BROKER_URL: http://provis-node.docker.internal:8767
+      INFERENCE_NODE_BROKER_PROTOCOL: ${INFERENCE_NODE_BROKER_PROTOCOL:-openai}
+      INFERENCE_EMBEDDINGS_VIA_GATEWAY: ${INFERENCE_EMBEDDINGS_VIA_GATEWAY:-true}
+      INFERENCE_GATEWAY_FALLBACK_ENABLED: "true"
+      INFERENCE_APPLICATION: ${INFERENCE_APPLICATION:-manuals_rag}
+      NVIDIA_VISIBLE_DEVICES: all
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility
+      HAYSTACK_RERANK_MODEL: /models/Qwen3-Reranker-0.6B/snapshots/e61197ed45024b0ed8a2d74b80b4d909f1255473
+      HAYSTACK_RERANK_DEVICE: ${HAYSTACK_RERANK_DEVICE:-cuda:1}
+      HAYSTACK_RERANK_REQUIRE_GPU: "true"
+      HAYSTACK_RERANK_BATCH_SIZE: ${HAYSTACK_RERANK_BATCH_SIZE:-4}
+      HF_HUB_OFFLINE: "1"
     volumes:
       - ../..:/workspace/manuals_rag
+      - /home/john/.cache/huggingface/hub/models--Qwen--Qwen3-Reranker-0.6B:/models/Qwen3-Reranker-0.6B:ro
     ports:
-      - "8601:8601"
+      # Development/evaluation console: expose the UI on the host so the
+      # Tailscale address can reach the current source-backed deployment.
+      # Production compose keeps its own explicit ingress binding.
+      # Tailscale Serve terminates HTTPS on 8448 and forwards to loopback;
+      # keep the raw UI port local instead of hairpinning through the tailnet IP.
+      - "${MANUALS_RAG_UI_BIND_ADDRESS:-127.0.0.1}:${MANUALS_RAG_UI_BIND_PORT:-8612}:8601"
+    gpus: all
     extra_hosts:
       - "host.docker.internal:host-gateway"
+      - "provis-node.docker.internal:172.28.0.1"
     depends_on:
       api:
         condition: service_started
 
   postgres:
-    image: postgres:16-alpine
+    image: ${POSTGRES_IMAGE:-postgres:16-alpine}
     environment:
       POSTGRES_DB: manuals_rag
       POSTGRES_USER: manuals
-      POSTGRES_PASSWORD: manuals
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-manuals}
     ports:
-      - "5433:5432"
+      - "127.0.0.1:${POSTGRES_HOST_PORT:-5433}:5432"
     volumes:
       - manuals_pgdata:/var/lib/postgresql/data
       - ../migrations/init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
@@ -232,56 +336,91 @@ services:
       retries: 10
 
   redis:
-    image: redis:7-alpine
+    image: ${REDIS_IMAGE:-redis:7-alpine}
+    command:
+      - redis-server
+      - --save
+      - "60 1"
+      - --dbfilename
+      - dump.rdb
+      - --dir
+      - /data
     ports:
-      - "6379:6379"
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"
+    volumes:
+      - manuals_redis:/data
 
   minio:
-    image: minio/minio:latest
+    image: ${MINIO_IMAGE:-minio/minio:latest}
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: minioadmin
-      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:${MINIO_API_HOST_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_HOST_PORT:-9001}:9001"
     volumes:
       - manuals_minio:/data
 
   qdrant:
-    image: qdrant/qdrant:latest
+    image: ${QDRANT_IMAGE:-qdrant/qdrant:latest}
     ports:
-      - "6333:6333"
-      - "6334:6334"
+      - "127.0.0.1:${QDRANT_HTTP_HOST_PORT:-6333}:6333"
+      - "127.0.0.1:${QDRANT_GRPC_HOST_PORT:-6334}:6334"
     volumes:
       - manuals_qdrant:/qdrant/storage
 
   prometheus:
-    image: prom/prometheus:latest
-    command: --config.file=/etc/prometheus/prometheus.yml
+    image: ${PROMETHEUS_IMAGE:-prom/prometheus:latest}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
     volumes:
       - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - manuals_prometheus:/prometheus
     ports:
-      - "9090:9090"
+      - "127.0.0.1:${PROMETHEUS_HOST_PORT:-9090}:9090"
     depends_on:
       api:
         condition: service_started
+      alertmanager:
+        condition: service_started
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:-prom/alertmanager:latest}
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=:9093
+    volumes:
+      - ../alertmanager/alertmanager.local.yml:/etc/alertmanager/alertmanager.yml:ro
+      - manuals_alertmanager:/alertmanager
+    ports:
+      - "127.0.0.1:${ALERTMANAGER_HOST_PORT:-9093}:9093"
 
   grafana:
-    image: grafana/grafana:latest
+    image: ${GRAFANA_IMAGE:-grafana/grafana:latest}
     environment:
       GF_SECURITY_ADMIN_USER: admin
-      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
     volumes:
       - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - manuals_grafana:/var/lib/grafana
     ports:
-      - "3000:3000"
+      - "127.0.0.1:${GRAFANA_HOST_PORT:-3000}:3000"
     depends_on:
       prometheus:
         condition: service_started
 
 volumes:
   manuals_pgdata:
+  manuals_redis:
+    name: ${MANUALS_REDIS_VOLUME_NAME:?Set the reconciled Redis volume name}
   manuals_minio:
   manuals_qdrant:
+  manuals_prometheus:
+    name: ${MANUALS_PROMETHEUS_VOLUME_NAME:?Set the reconciled Prometheus volume name}
+  manuals_alertmanager:
+  manuals_grafana:
+    name: ${MANUALS_GRAFANA_VOLUME_NAME:?Set the reconciled Grafana volume name}

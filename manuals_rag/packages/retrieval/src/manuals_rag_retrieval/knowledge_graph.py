@@ -82,11 +82,13 @@ def rerank_metadata_hits(query: str, hits: list[dict[str, Any]]) -> list[dict[st
 
     ranked: list[dict[str, Any]] = []
     for index in sorted(range(len(hits)), key=lambda item: scores[item], reverse=True):
+        prior_stage = str(hits[index].get("retrieval_stage") or "")
         ranked.append(
             {
                 **hits[index],
                 "knowledge_graph_score": round(scores[index], 6),
                 "retrieval_stage": "metadata_knowledge_graph",
+                "metadata_retrieval_stage": prior_stage,
             }
         )
     return ranked

@@ -123,3 +123,38 @@ def test_dense_query_vector_circuits_repeated_embedding_failures(monkeypatch):
             raise AssertionError("embedding failure should remain fail-closed")
 
     assert calls == ["embed"]
+
+
+def test_qdrant_vector_query_retries_transient_timeout(monkeypatch):
+    from dataclasses import replace
+    from qdrant_client.http.exceptions import ResponseHandlingException
+    import httpx
+
+    class TimeoutClient:
+        def __init__(self):
+            self.calls = 0
+
+        def query_points(self, **_kwargs):
+            self.calls += 1
+            if self.calls == 1:
+                raise ResponseHandlingException(httpx.ReadTimeout("qdrant response timed out"))
+            return type("Response", (), {"points": [type("Point", (), {"id": "point-1"})()]})()
+
+    monkeypatch.setattr(
+        qdrant_store,
+        "settings",
+        replace(qdrant_store.settings, qdrant_query_retries=1, qdrant_query_retry_backoff_seconds=0.0),
+    )
+    store = object.__new__(qdrant_store.QdrantStore)
+    store.client = TimeoutClient()
+
+    points = store._query_vector(
+        collection_name="manuals_test",
+        vector_name="dense",
+        vector=[0.1, 0.2],
+        query_filter=None,
+        limit=3,
+    )
+
+    assert [point.id for point in points] == ["point-1"]
+    assert store.client.calls == 2

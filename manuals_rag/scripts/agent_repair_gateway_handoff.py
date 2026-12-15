@@ -22,6 +22,16 @@ REPO = Path(__file__).resolve().parents[2]
 DSN = os.environ.get("MANUALS_RAG_GATEWAY_REPAIR_DSN", "postgresql://manuals:manuals@127.0.0.1:5433/manuals_rag")
 
 
+def _gateway_json(stdout: str) -> dict:
+    if not stdout.strip():
+        return {}
+    try:
+        value = json.loads(stdout)
+    except ValueError:
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def deliver_one() -> bool:
     with psycopg.connect(DSN, row_factory=dict_row) as conn:
         with conn.transaction():
@@ -52,9 +62,14 @@ def deliver_one() -> bool:
                 described = subprocess.run(
                     ["openclaw", "gateway", "call", "sessions.describe", "--json",
                      "--timeout", "30000", "--params", json.dumps({"key": key})],
-                    capture_output=True, text=True, timeout=40, check=True,
+                    capture_output=True, text=True, timeout=40, check=False,
                 )
-                if not json.loads(described.stdout).get("session"):
+                # The Gateway CLI uses exit 1 for a normal "session does not
+                # exist" response. Treat that as the create-session branch;
+                # create/send will still surface real authentication or
+                # connectivity failures with their stdout/stderr below.
+                described_payload = _gateway_json(described.stdout)
+                if not described_payload.get("session"):
                     command = ["openclaw", "gateway", "call", "sessions.create", "--json",
                                "--timeout", "240000", "--params", json.dumps(params)]
                     result = subprocess.run(command, capture_output=True, text=True, timeout=250, check=True)
@@ -74,7 +89,8 @@ def deliver_one() -> bool:
                 if delivery.get("status") not in {"started", "queued", "accepted"} and not delivery.get("runId"):
                     raise RuntimeError(str(delivery.get("error") or "Gateway did not accept the case message"))
             except subprocess.CalledProcessError as exc:
-                detail = f"Gateway CLI exited {exc.returncode}: {(exc.stderr or '').strip()[:350]}"
+                diagnostic = (exc.stderr or exc.stdout or "no diagnostic output").strip()[:350]
+                detail = f"Gateway CLI exited {exc.returncode}: {diagnostic}"
                 conn.execute(
                     """update agent_repair_cases set gateway_handoff_status = 'failed',
                        gateway_handoff_error = %s, updated_at = now() where request_id = %s""",

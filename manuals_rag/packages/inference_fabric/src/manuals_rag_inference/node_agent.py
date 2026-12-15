@@ -19,7 +19,7 @@ from urllib.request import Request, urlopen
 from urllib.error import HTTPError
 
 from .control import ControlPolicy, verify_command
-from .gateway import heartbeat_signature, node_request_signature
+from .gateway import heartbeat_signature, node_request_signature, normalize_inference_operation
 from .models import GpuSnapshot, LoadedModel, NodeSnapshot
 from .streaming import NDJSONResponse, relay_ndjson, watch_disconnect
 
@@ -299,9 +299,10 @@ class OllamaNode:
             if request_id in self._seen_inference_requests:
                 raise PermissionError("duplicate node inference request")
             self._seen_inference_requests[request_id] = issued_at
-        operation = str(unsigned.get("operation") or "")
-        if operation not in {"chat", "generate", "embeddings"}:
-            raise PermissionError("unsupported node inference operation")
+        try:
+            operation = normalize_inference_operation(str(unsigned.get("operation") or ""))
+        except ValueError as error:
+            raise PermissionError("unsupported node inference operation") from error
         payload = unsigned.get("payload")
         if not isinstance(payload, dict):
             raise ValueError("node inference payload must be an object")
@@ -443,7 +444,15 @@ class OllamaNode:
                 context_tokens = int(command.get("context_tokens") or 4096)
                 if not 512 <= context_tokens <= 1_000_000:
                     raise ModelPreparationError("invalid_warm_context")
-                reply = _json_request(f"{self.endpoint}/api/generate", method="POST", body={"model": model, "prompt": "", "stream": False, "keep_alive": 120, "options": {"num_predict": 0, "num_ctx": context_tokens}}, timeout=max(.001, deadline - time.monotonic()))
+                try:
+                    model_info = _json_request(f"{self.endpoint}/api/show", method="POST", body={"model": model}, timeout=min(3, max(.001, deadline - time.monotonic())))
+                except Exception:
+                    model_info = {}
+                capabilities = {str(value).strip().lower() for value in (model_info.get("capabilities") or [])}
+                if "embedding" in capabilities or "embeddings" in capabilities or "embed" in model.casefold():
+                    reply = _json_request(f"{self.endpoint}/api/embed", method="POST", body={"model": model, "input": ["warmup"], "keep_alive": 120}, timeout=max(.001, deadline - time.monotonic()))
+                else:
+                    reply = _json_request(f"{self.endpoint}/api/generate", method="POST", body={"model": model, "prompt": "", "stream": False, "keep_alive": 120, "options": {"num_predict": 0, "num_ctx": context_tokens}}, timeout=max(.001, deadline - time.monotonic()))
                 if reply.get("error"):
                     raise ModelPreparationError(_model_error_category(str(reply["error"])))
                 while time.monotonic() < deadline:

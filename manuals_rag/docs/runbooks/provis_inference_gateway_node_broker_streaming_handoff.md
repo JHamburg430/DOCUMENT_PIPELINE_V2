@@ -141,7 +141,10 @@ data: [DONE]
 ```
 
 For `/completions`, emit `text` deltas. Embeddings remain non-streaming and
-must return `400` if `stream=true`. Honor standard `max_tokens`, temperature,
+must return `400` if `stream=true`. The authoritative gateway model catalog
+must also include an embedding entry (for example
+`qwen3-embedding:0.6b` with capability `embeddings`) before the node's
+`/v1/embeddings` route can be admitted. Honor standard `max_tokens`, temperature,
 top-p, seed, and context options where supported.
 
 Do not label a buffered response as streaming. The node now rejects streaming

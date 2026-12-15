@@ -9,6 +9,7 @@ from typing import Any
 from uuid import uuid4
 
 import httpx
+import fitz
 
 from manuals_rag_chunking.hierarchical import build_chunks
 from manuals_rag_evals.retrieval_quality import content_quality_flags
@@ -45,6 +46,123 @@ class PipelineHealthReport:
     failed: int
     skipped: int
     stage_results: list[StageCheckResult]
+
+
+def classify_fixture_information(pdf_path: Path, parsed: Any) -> dict[str, Any]:
+    """Classify source readability without treating an extraction failure as valid.
+
+    This is deliberately conservative.  Encryption is reported separately from
+    low information because a PDF can be encrypted yet still expose a useful
+    text layer, while an unencrypted image-only PDF needs OCR/reparse instead.
+    The classification is diagnostic; it never admits a document to retrieval.
+    """
+    with fitz.open(stream=pdf_path.read_bytes(), filetype="pdf") as document:
+        encrypted = bool(document.is_encrypted)
+    extracted_chars = sum(
+        len(str(getattr(node, "text_normalized", "") or getattr(node, "text_raw", "") or "").strip())
+        for node in getattr(parsed, "logical_nodes", [])
+    )
+    low_information = not getattr(parsed, "logical_nodes", []) or extracted_chars < 1000
+    if encrypted and low_information:
+        classification = "encrypted_low_information"
+    elif encrypted:
+        classification = "encrypted"
+    elif low_information:
+        classification = "low_information"
+    else:
+        classification = "valid"
+    return {
+        "classification": classification,
+        "encrypted": encrypted,
+        "low_information": low_information,
+        "extracted_chars": extracted_chars,
+        "page_count": int(getattr(parsed, "page_count", 0) or 0),
+        "logical_node_count": len(getattr(parsed, "logical_nodes", []) or []),
+    }
+
+
+def check_materialization_stage(pdf_path: Path, parsed: Any, normalized: list[Any], chunks: list[Any]) -> StageCheckResult:
+    """Enforce the source-to-retrieval admission contract before indexing.
+
+    Zero chunks always fail closed.  A low-information/encrypted fixture is
+    expected to be rejected, but it is never counted as a healthy valid corpus.
+    """
+    start = time.perf_counter()
+    try:
+        classification = classify_fixture_information(pdf_path, parsed)
+        if not chunks:
+            return _result(
+                "retrieval_materialization",
+                start,
+                status="fail",
+                details={**classification, "admitted_to_retrieval": False, "normalized_node_count": len(normalized)},
+                error="INGESTION_NO_RETRIEVAL_CHUNKS: source produced no answer-bearing retrieval chunks.",
+            )
+        invalid = [
+            chunk
+            for chunk in chunks
+            if not str(getattr(chunk, "content", "") or "").strip()
+            or int(getattr(chunk, "page_from", 0) or 0) < 1
+            or int(getattr(chunk, "page_to", 0) or 0) < int(getattr(chunk, "page_from", 0) or 0)
+            or int(getattr(chunk, "page_to", 0) or 0) > classification["page_count"]
+        ]
+        if invalid:
+            return _result(
+                "retrieval_materialization",
+                start,
+                status="fail",
+                details={**classification, "admitted_to_retrieval": False, "invalid_chunk_count": len(invalid)},
+                error="INGESTION_INVALID_RETRIEVAL_CHUNKS: chunk content or page provenance is invalid.",
+            )
+        if classification["classification"] != "valid":
+            return _result(
+                "retrieval_materialization",
+                start,
+                status="fail",
+                details={**classification, "admitted_to_retrieval": False, "chunk_count": len(chunks)},
+                error="INGESTION_SOURCE_NOT_RETRIEVAL_READY: encrypted or low-information source requires repair.",
+            )
+        node_ids = {str(getattr(node, "id", "")) for node in normalized}
+        dangling = [
+            chunk
+            for chunk in chunks
+            if {
+                str(value)
+                for value in (getattr(chunk, "logical_node_ids_json", []) or [])
+                if str(value)
+            }
+            - node_ids
+        ]
+        if dangling:
+            return _result(
+                "retrieval_materialization",
+                start,
+                status="fail",
+                details={**classification, "admitted_to_retrieval": False, "dangling_reference_chunk_count": len(dangling)},
+                error="INGESTION_DANGLING_NODE_REFERENCES: chunk provenance references unpersisted logical nodes.",
+            )
+        unlinked = [
+            chunk
+            for chunk in chunks
+            if not ({str(value) for value in (getattr(chunk, "logical_node_ids_json", []) or [])} & node_ids)
+            and not str(getattr(chunk, "section_path_text", "") or "").strip()
+        ]
+        if unlinked:
+            return _result(
+                "retrieval_materialization",
+                start,
+                status="fail",
+                details={**classification, "admitted_to_retrieval": False, "unlinked_chunk_count": len(unlinked)},
+                error="INGESTION_UNLINKED_RETRIEVAL_CHUNKS: chunk provenance is missing.",
+            )
+        return _result(
+            "retrieval_materialization",
+            start,
+            status="pass",
+            details={**classification, "admitted_to_retrieval": True, "chunk_count": len(chunks)},
+        )
+    except Exception as exc:
+        return _result("retrieval_materialization", start, status="fail", error=str(exc))
 
 
 def _result(name: str, start: float, *, status: str, details: dict[str, Any] | None = None, error: str | None = None) -> StageCheckResult:
@@ -223,7 +341,12 @@ def check_fragmentation_stage(parsed: Any, normalized: list[Any], chunks: list[A
         if parsed.page_count > 1 and len(distinct_chunk_pages) <= 1:
             status = "fail"
             error = "Retrieval chunks collapse onto a single page."
-        elif avg_chunks_per_page > 40 or max_chunks_per_page > 150:
+        # Structured table-heavy manuals can legitimately exceed the old
+        # 150-chunk page ceiling while retaining bounded, page-grounded
+        # records.  Keep the guard finite and aligned with the real corpus
+        # contract; the separate materialization/quality checks still reject
+        # empty or low-information chunks.
+        elif avg_chunks_per_page > 40 or max_chunks_per_page > 200:
             status = "fail"
             error = "Chunk density exceeds the structural health ceiling."
         elif parsed.page_count > 1 and short_fragment_ratio > 0.45:
@@ -252,6 +375,14 @@ def check_fragmentation_stage(parsed: Any, normalized: list[Any], chunks: list[A
 def check_chunk_quality_stage(chunks: list[Any]) -> StageCheckResult:
     start = time.perf_counter()
     try:
+        if not chunks:
+            return _result(
+                "chunk_quality",
+                start,
+                status="fail",
+                details={"chunk_count": 0, "admitted_to_retrieval": False},
+                error="INGESTION_NO_RETRIEVAL_CHUNKS: quality cannot pass an empty retrieval corpus.",
+            )
         flags = [
             content_quality_flags(
                 content=str(chunk.content),
@@ -467,7 +598,15 @@ def check_live_api_stage(pdf_path: Path, *, api_base: str = "http://127.0.0.1:86
     corpus_id = f"pipeline_health_{uuid4().hex[:12]}"
     try:
         with httpx.Client(base_url=api_base, timeout=180.0) as client:
-            client.post("/corpora", headers=admin_headers, json={"id": corpus_id, "name": corpus_id}).raise_for_status()
+            client.post(
+                "/corpora",
+                headers=admin_headers,
+                json={
+                    "id": corpus_id,
+                    "name": corpus_id,
+                    "permissions": {"roles": ["admin", "operator", "end_user", "auditor"]},
+                },
+            ).raise_for_status()
             with pdf_path.open("rb") as handle:
                 upload = client.post(
                     "/documents/upload",
@@ -578,6 +717,7 @@ def run_pipeline_health_checks(pdf_path: Path, *, api_base: str = "http://127.0.
         return _build_report(pdf_path, stage_results)
     stage_results.append(check_fragmentation_stage(parsed, normalized, chunks))
     stage_results.append(check_chunk_quality_stage(chunks))
+    stage_results.append(check_materialization_stage(pdf_path, parsed, normalized, chunks))
 
     stage_results.append(check_embedding_stage(chunks))
     stage_results.append(check_query_analysis_stage())

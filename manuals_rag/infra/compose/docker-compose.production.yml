@@ -1,0 +1,478 @@
+# PRODUCTION ONLY. This file is intentionally standalone; never merge it with
+# docker-compose.yml, whose bootstrap credentials are for loopback development.
+# All image variables must be immutable name@sha256 references promoted by the
+# release pipeline. Secrets are mounted from SECRETS_DIR, never defaulted here.
+
+x-app-environment: &app-environment
+  APP_ENV: production
+  PYTHONPATH: /workspace/manuals_rag/packages/common/src:/workspace/manuals_rag/packages/schemas/src:/workspace/manuals_rag/packages/parsers/src:/workspace/manuals_rag/packages/normalizers/src:/workspace/manuals_rag/packages/chunking/src:/workspace/manuals_rag/packages/retrieval/src:/workspace/manuals_rag/packages/answering/src:/workspace/manuals_rag/packages/permissions/src:/workspace/manuals_rag/packages/observability/src:/workspace/manuals_rag/packages/evals/src:/workspace/manuals_rag/apps
+  POSTGRES_DSN_FILE: /run/secrets/postgres_dsn
+  REDIS_URL_FILE: /run/secrets/redis_url
+  QDRANT_URL: https://qdrant:6333
+  QDRANT_API_KEY_FILE: /run/secrets/qdrant_api_key
+  MINIO_ENDPOINT: minio:9000
+  MINIO_PUBLIC_ENDPOINT: ${MINIO_PUBLIC_ENDPOINT:?Set the externally reachable TLS MinIO endpoint}
+  MINIO_ACCESS_KEY_FILE: /run/secrets/minio_access_key
+  MINIO_SECRET_KEY_FILE: /run/secrets/minio_secret_key
+  MINIO_SECURE: "true"
+  MINIO_PUBLIC_SECURE: "true"
+  INGESTION_MAX_FILE_BYTES: ${INGESTION_MAX_FILE_BYTES:-104857600}
+  INGESTION_MAX_BATCH_BYTES: ${INGESTION_MAX_BATCH_BYTES:-262144000}
+  INGESTION_MAX_FILES_PER_REQUEST: ${INGESTION_MAX_FILES_PER_REQUEST:-10}
+  INGESTION_MAX_PAGES: ${INGESTION_MAX_PAGES:-2000}
+  INGESTION_MAX_PDF_OBJECTS: ${INGESTION_MAX_PDF_OBJECTS:-250000}
+  INGESTION_MAX_PAGE_DIMENSION_POINTS: ${INGESTION_MAX_PAGE_DIMENSION_POINTS:-20000}
+  INGESTION_MAX_PAGE_AREA_POINTS: ${INGESTION_MAX_PAGE_AREA_POINTS:-100000000}
+  INGESTION_MAX_IMAGES_PER_PAGE: ${INGESTION_MAX_IMAGES_PER_PAGE:-1000}
+  INGESTION_MAX_TOTAL_IMAGES: ${INGESTION_MAX_TOTAL_IMAGES:-25000}
+  PARSER_TIMEOUT_SECONDS: ${PARSER_TIMEOUT_SECONDS:-900}
+  PARSER_CPU_SECONDS: ${PARSER_CPU_SECONDS:-840}
+  PARSER_MEMORY_BYTES: ${PARSER_MEMORY_BYTES:-68719476736}
+  PARSER_MAX_OPEN_FILES: ${PARSER_MAX_OPEN_FILES:-256}
+  PARSER_MAX_OUTPUT_BYTES: ${PARSER_MAX_OUTPUT_BYTES:-536870912}
+  PARSER_MAX_PROCESSES: ${PARSER_MAX_PROCESSES:-64}
+  PARSER_TEMP_ROOT: ${PARSER_TEMP_ROOT:-}
+  PARSER_DENY_NETWORK: "true"
+  PARSER_REQUIRE_KERNEL_NETWORK_ISOLATION: ${PARSER_REQUIRE_KERNEL_NETWORK_ISOLATION:-false}
+  DOCLING_ARTIFACTS_PATH: /models/docling
+  DOCLING_REQUIRE_GPU: "true"
+  DOCLING_ALLOW_FALLBACK: "false"
+  DOCLING_DEVICE: cuda
+  AUTH_MODE: jwt_hs256
+  AUTH_JWT_SECRET_FILE: /run/secrets/auth_jwt_secret
+  AUTH_JWT_ISSUER: ${AUTH_JWT_ISSUER:?Set the production JWT issuer}
+  AUTH_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:?Set the production JWT audience}
+  CORS_ALLOWED_ORIGINS: ${CORS_ALLOWED_ORIGINS:?Set explicit HTTPS UI origins}
+  RATE_LIMIT_ENABLED: "true"
+  RATE_LIMIT_REQUESTS: ${RATE_LIMIT_REQUESTS:-120}
+  RATE_LIMIT_WINDOW_SECONDS: ${RATE_LIMIT_WINDOW_SECONDS:-60}
+  DEFAULT_TENANT_ID: ${DEFAULT_TENANT_ID:?Set a non-local tenant identifier}
+  DEFAULT_CORPUS_ID: ${DEFAULT_CORPUS_ID:-manuals_vendor_keyence}
+  AGENT_EVIDENCE_GATE_ENABLED: "true"
+  AGENTIC_RETRIEVAL_ENABLED: ${AGENTIC_RETRIEVAL_ENABLED:-false}
+  INDEXED_BM25_ENABLED: ${INDEXED_BM25_ENABLED:-false}
+  INDEXED_BM25_QUERY_ENABLED: ${INDEXED_BM25_QUERY_ENABLED:-false}
+  INDEXED_BM25_MAINTENANCE_ENABLED: ${INDEXED_BM25_MAINTENANCE_ENABLED:-false}
+  OLLAMA_URL: ${OLLAMA_URL:?Set an HTTPS inference endpoint}
+  OLLAMA_EMBED_URL: ${OLLAMA_EMBED_URL:?Set an HTTPS embedding endpoint}
+  INFERENCE_NODE_BROKER_URL: ${INFERENCE_NODE_BROKER_URL:-}
+  INFERENCE_NODE_BROKER_PROTOCOL: ${INFERENCE_NODE_BROKER_PROTOCOL:-openai}
+  INFERENCE_GATEWAY_URL: ${INFERENCE_GATEWAY_URL:-}
+  INFERENCE_GATEWAY_FALLBACK_ENABLED: "false"
+  INFERENCE_ALLOW_MODEL_PULL: "false"
+  INFERENCE_ALLOW_MODEL_EVICTION: "false"
+  ANSWER_EVIDENCE_MAX_CONCURRENCY: ${ANSWER_EVIDENCE_MAX_CONCURRENCY:-3}
+  PIPELINE_COMPONENT_CASE_CONCURRENCY: ${PIPELINE_COMPONENT_CASE_CONCURRENCY:-2}
+  HAYSTACK_RERANK_MODEL: /models/Qwen3-Reranker-0.6B
+  HAYSTACK_RERANK_DEVICE: cuda:0
+  HAYSTACK_RERANK_REQUIRE_GPU: "true"
+  HAYSTACK_RERANK_BATCH_SIZE: ${HAYSTACK_RERANK_BATCH_SIZE:-4}
+  HF_HUB_OFFLINE: "1"
+  SSL_CERT_FILE: /run/tls/ca.crt
+
+x-app-service: &app-service
+  image: ${MANUALS_RAG_IMAGE:?Set the immutable Manuals RAG image reference}
+  working_dir: /workspace/manuals_rag
+  user: "10001:10001"
+  init: true
+  read_only: true
+  security_opt:
+    - no-new-privileges:true
+  cap_drop:
+    - ALL
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=2g,uid=10001,gid=10001
+  restart: unless-stopped
+  environment: *app-environment
+  secrets:
+    - postgres_dsn
+    - redis_url
+    - qdrant_api_key
+    - minio_access_key
+    - minio_secret_key
+    - auth_jwt_secret
+  volumes:
+    - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/ca.crt:ro
+    - ${RERANK_MODEL_DIR:?Set the immutable reranker model directory}:/models/Qwen3-Reranker-0.6B:ro
+    - ${DOCLING_ARTIFACTS_DIR:?Set the immutable Docling artifact directory}:/models/docling:ro
+  networks:
+    - data
+    - egress
+  deploy:
+    resources:
+      limits:
+        cpus: "8.0"
+        memory: 24G
+
+services:
+  api:
+    <<: *app-service
+    command: ["python", "-m", "uvicorn", "apps.api.main:app", "--host", "0.0.0.0", "--port", "8600", "--no-server-header"]
+    environment:
+      <<: *app-environment
+      SOURCE_REVISION: ${SOURCE_REVISION:?Set the release revision}
+      SOURCE_BRANCH: ${SOURCE_BRANCH:?Set the release branch}
+      SOURCE_DIRTY: "false"
+      SOURCE_CONTENT_SHA256: ${SOURCE_CONTENT_SHA256:?Set the release source SHA-256}
+      BUILD_ID: ${BUILD_ID:?Set the release build identifier}
+    ports:
+      - "${INGRESS_BIND_ADDRESS:-127.0.0.1}:${API_HOST_PORT:-8600}:8600"
+    networks:
+      - edge
+      - data
+      - metrics
+      - egress
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    gpus: all
+
+  ui:
+    <<: *app-service
+    command:
+      - /bin/sh
+      - -ec
+      - >-
+        export MANUALS_RAG_UI_JWT_SECRET="$$(cat /run/secrets/auth_jwt_secret)";
+        export MANUALS_RAG_UI_API_TOKEN="$$(cat /run/secrets/ui_api_token)";
+        exec python apps/ui/server.py
+    environment:
+      <<: *app-environment
+      MANUALS_RAG_API_BASE: http://api:8600
+      MANUALS_RAG_UI_BIND_HOST: 0.0.0.0
+      MANUALS_RAG_UI_BIND_PORT: "8601"
+      MANUALS_RAG_UI_JWT_ISSUER: ${AUTH_JWT_ISSUER:?Set the production JWT issuer}
+      MANUALS_RAG_UI_JWT_AUDIENCE: ${AUTH_JWT_AUDIENCE:?Set the production JWT audience}
+      MANUALS_RAG_UI_UNSAFE_LOCAL: "false"
+      MANUALS_RAG_UI_DEBUG_MODE: "false"
+      SOURCE_REVISION: ${SOURCE_REVISION:?Set the release revision}
+      SOURCE_BRANCH: ${SOURCE_BRANCH:?Set the release branch}
+      SOURCE_DIRTY: "false"
+      SOURCE_CONTENT_SHA256: ${SOURCE_CONTENT_SHA256:?Set the release source SHA-256}
+      BUILD_ID: ${BUILD_ID:?Set the release build identifier}
+    ports:
+      - "${INGRESS_BIND_ADDRESS:-127.0.0.1}:${UI_HOST_PORT:-8601}:8601"
+    volumes:
+      - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/ca.crt:ro
+      - ${RERANK_MODEL_DIR:?Set the immutable reranker model directory}:/models/Qwen3-Reranker-0.6B:ro
+      - manuals_reports:/workspace/manuals_rag/test_reports
+    secrets:
+      - postgres_dsn
+      - redis_url
+      - qdrant_api_key
+      - minio_access_key
+      - minio_secret_key
+      - auth_jwt_secret
+      - ui_api_token
+    networks:
+      - edge
+      - data
+      - egress
+    depends_on:
+      api:
+        condition: service_started
+    gpus: all
+
+  worker-ingest:
+    <<: *app-service
+    command: ["python", "apps/worker_ingest/main.py"]
+    gpus: all
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+
+  worker-embed:
+    <<: *app-service
+    command: ["python", "apps/worker_embed/main.py"]
+    gpus: all
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      qdrant:
+        condition: service_healthy
+
+  worker-reindex:
+    <<: *app-service
+    command: ["python", "apps/worker_reindex/main.py"]
+    gpus: all
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  postgres:
+    image: ${POSTGRES_IMAGE:?Set a digest-pinned PostgreSQL image}
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-manuals_rag}
+      POSTGRES_USER: ${POSTGRES_USER:-manuals}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    command:
+      - postgres
+      - -c
+      - ssl=on
+      - -c
+      - ssl_cert_file=/run/tls/postgres.crt
+      - -c
+      - ssl_key_file=/run/tls/postgres.key
+      - -c
+      - ssl_ca_file=/run/tls/ca.crt
+      - -c
+      - password_encryption=scram-sha-256
+    secrets:
+      - postgres_password
+    volumes:
+      - manuals_pgdata:/var/lib/postgresql/data
+      - ../migrations/init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/ca.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/postgres.crt:/run/tls/postgres.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/postgres.key:/run/tls/postgres.key:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "4.0", memory: 8G}
+
+  redis:
+    image: ${REDIS_IMAGE:?Set a digest-pinned Redis image}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        exec redis-server --port 0 --tls-port 6379
+        --tls-cert-file /run/tls/redis.crt --tls-key-file /run/tls/redis.key
+        --tls-ca-cert-file /run/tls/ca.crt --tls-auth-clients no
+        --requirepass "$$(cat /run/secrets/redis_password)"
+        --save 60 1 --dbfilename dump.rdb --dir /data
+    secrets:
+      - redis_password
+    volumes:
+      - manuals_redis:/data
+      - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/ca.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/redis.crt:/run/tls/redis.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/redis.key:/run/tls/redis.key:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --tls --cacert /run/tls/ca.crt -a \"$$(cat /run/secrets/redis_password)\" ping | grep PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 4G}
+
+  minio:
+    image: ${MINIO_IMAGE:?Set a digest-pinned MinIO image}
+    command: ["server", "/data", "--certs-dir", "/run/tls/minio", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER_FILE: /run/secrets/minio_access_key
+      MINIO_ROOT_PASSWORD_FILE: /run/secrets/minio_secret_key
+    secrets:
+      - minio_access_key
+      - minio_secret_key
+    volumes:
+      - manuals_minio:/data
+      - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/minio/CAs/ca.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/minio.crt:/run/tls/minio/public.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/minio.key:/run/tls/minio/private.key:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "4.0", memory: 8G}
+
+  qdrant:
+    image: ${QDRANT_IMAGE:?Set a digest-pinned Qdrant image}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - >-
+        export QDRANT__SERVICE__API_KEY="$$(cat /run/secrets/qdrant_api_key)";
+        exec /qdrant/qdrant
+    environment:
+      QDRANT__SERVICE__ENABLE_TLS: "true"
+      QDRANT__TLS__CERT: /run/tls/qdrant.crt
+      QDRANT__TLS__KEY: /run/tls/qdrant.key
+      QDRANT__TLS__CA_CERT: /run/tls/ca.crt
+    secrets:
+      - qdrant_api_key
+    volumes:
+      - manuals_qdrant:/qdrant/storage
+      - ${TLS_DIR:?Set the audited TLS material directory}/ca.crt:/run/tls/ca.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/qdrant.crt:/run/tls/qdrant.crt:ro
+      - ${TLS_DIR:?Set the audited TLS material directory}/qdrant.key:/run/tls/qdrant.key:ro
+    networks:
+      - data
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -q -O- https://127.0.0.1:6333/healthz >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "4.0", memory: 12G}
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:?Set a digest-pinned Prometheus image}
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--storage.tsdb.path=/prometheus"]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    volumes:
+      - ../prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - manuals_prometheus:/prometheus
+    networks:
+      - metrics
+    depends_on:
+      api:
+        condition: service_started
+      alertmanager:
+        condition: service_started
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 4G}
+
+  alertmanager:
+    image: ${ALERTMANAGER_IMAGE:?Set a digest-pinned Alertmanager image}
+    user: "65534:65534"
+    command:
+      - --config.file=/etc/alertmanager/alertmanager.yml
+      - --storage.path=/alertmanager
+      - --web.listen-address=:9093
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=128m
+    secrets:
+      - alertmanager_critical_webhook_url
+      - alertmanager_warning_webhook_url
+    volumes:
+      - ../alertmanager/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro
+      - manuals_alertmanager:/alertmanager
+    networks:
+      - metrics
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "1.0", memory: 512M}
+
+  grafana:
+    image: ${GRAFANA_IMAGE:?Set a digest-pinned Grafana image}
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:?Set a non-default Grafana administrator}
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_SERVER_ROOT_URL: ${GRAFANA_ROOT_URL:?Set the external HTTPS Grafana URL}
+      GF_SECURITY_COOKIE_SECURE: "true"
+      GF_SECURITY_COOKIE_SAMESITE: strict
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    secrets:
+      - grafana_admin_password
+    volumes:
+      - ../grafana/provisioning:/etc/grafana/provisioning:ro
+      - manuals_grafana:/var/lib/grafana
+    ports:
+      - "${INGRESS_BIND_ADDRESS:-127.0.0.1}:${GRAFANA_HOST_PORT:-3000}:3000"
+    networks:
+      - edge
+      - metrics
+    depends_on:
+      prometheus:
+        condition: service_started
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits: {cpus: "2.0", memory: 2G}
+
+networks:
+  edge: {}
+  egress: {}
+  data:
+    internal: true
+  metrics:
+    internal: true
+
+volumes:
+  manuals_pgdata: {}
+  manuals_redis:
+    external: true
+    name: ${MANUALS_REDIS_VOLUME_NAME:?Set the reconciled external Redis volume name}
+  manuals_minio: {}
+  manuals_qdrant: {}
+  manuals_prometheus:
+    external: true
+    name: ${MANUALS_PROMETHEUS_VOLUME_NAME:?Set the reconciled external Prometheus volume name}
+  manuals_alertmanager: {}
+  manuals_grafana:
+    external: true
+    name: ${MANUALS_GRAFANA_VOLUME_NAME:?Set the reconciled external Grafana volume name}
+  manuals_reports: {}
+
+secrets:
+  postgres_password:
+    file: ${SECRETS_DIR:?Set the production secret directory}/postgres_password
+  postgres_dsn:
+    file: ${SECRETS_DIR:?Set the production secret directory}/postgres_dsn
+  redis_password:
+    file: ${SECRETS_DIR:?Set the production secret directory}/redis_password
+  redis_url:
+    file: ${SECRETS_DIR:?Set the production secret directory}/redis_url
+  qdrant_api_key:
+    file: ${SECRETS_DIR:?Set the production secret directory}/qdrant_api_key
+  minio_access_key:
+    file: ${SECRETS_DIR:?Set the production secret directory}/minio_access_key
+  minio_secret_key:
+    file: ${SECRETS_DIR:?Set the production secret directory}/minio_secret_key
+  auth_jwt_secret:
+    file: ${SECRETS_DIR:?Set the production secret directory}/auth_jwt_secret
+  ui_api_token:
+    file: ${SECRETS_DIR:?Set the production secret directory}/ui_api_token
+  grafana_admin_password:
+    file: ${SECRETS_DIR:?Set the production secret directory}/grafana_admin_password
+  alertmanager_critical_webhook_url:
+    file: ${SECRETS_DIR:?Set the production secret directory}/alertmanager_critical_webhook_url
+  alertmanager_warning_webhook_url:
+    file: ${SECRETS_DIR:?Set the production secret directory}/alertmanager_warning_webhook_url

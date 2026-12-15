@@ -46,7 +46,45 @@ held-out bank is document-disjoint from every document reference in the tuning
 bank. Do not inspect the active 207-case matrix as complete evidence while its
 writer is running.
 
-Run the independent structural audit, then the acceptance gate:
+Run the independent structural audit, then the acceptance gate. Production
+acceptance requires two immutable policy inputs in addition to the matrix and
+dataset:
+
+```json
+{
+  "schema_version": "manuals-rag-production-coverage-policy-v1",
+  "minimum_case_count": 200,
+  "required_categories": {
+    "single_hop_control": 40,
+    "dependent_multi_hop": 40,
+    "cross_document": 40,
+    "conflicting_evidence": 40,
+    "unanswerable": 40
+  },
+  "reproducibility": {
+    "required": true,
+    "max_latency_delta_ms": 15000,
+    "max_latency_relative_delta": 0.2
+  }
+}
+```
+
+The category names and counts above are illustrative; freeze the approved
+values for the release bank. The mapping is exhaustive: an undeclared dataset
+category blocks acceptance. Pin every tuning-bank file by its exact bytes:
+
+```json
+{
+  "schema_version": "manuals-rag-tuning-manifest-v1",
+  "datasets": [
+    {"sha256": "64-lowercase-hex-characters"}
+  ]
+}
+```
+
+Supply one `--tuning-dataset` for every manifest entry. The checker requires
+the supplied hash set to match the manifest exactly; a document-overlap check
+without this byte identity is not production evidence.
 
 ```bash
 cd manuals_rag
@@ -57,9 +95,12 @@ PYTHONPATH=packages/answering/src:packages/common/src:packages/evals/src:package
   --markdown-output AUDIT.md
 
 python3 scripts/benchmark/check_production_acceptance.py \
-  --artifact ARTIFACT.json --dataset HELD_OUT.jsonl \
-  --tuning-dataset TUNING.jsonl --expected-source-revision RELEASE_COMMIT \
-  --min-cases APPROVED_MINIMUM --max-p95-latency-ms APPROVED_P95_MS \
+  --artifact ARTIFACT_RUN_1.json --second-artifact ARTIFACT_RUN_2.json \
+  --dataset HELD_OUT.jsonl --dataset-manifest HELD_OUT_MANIFEST.json \
+  --coverage-policy COVERAGE_POLICY.json \
+  --tuning-dataset TUNING.jsonl --tuning-manifest TUNING_MANIFEST.json \
+  --expected-source-revision RELEASE_COMMIT \
+  --max-p95-latency-ms APPROVED_P95_MS \
   --output ACCEPTANCE.json
 ```
 
@@ -68,7 +109,19 @@ Accept only when `AUDIT.json.accepted_for_diagnostic_adjudication` and
 are empty. The checker recomputes the dataset hash, exact ordered
 dataset-qualified keys, unique case coverage, both backend records, required
 cell outcomes, citation/abstention gates, p95 latency, source/config
-provenance, and document disjointness. Archive all inputs and outputs together.
+provenance, exhaustive category coverage, artifact/dataset category identity,
+explicit evidence-graph outcomes, byte-pinned tuning inputs, and document
+disjointness. It reports source- versus human-verified counts and source-snippet
+reanchor state when the cases or optional dataset manifest provide them.
+
+When the policy requires reproducibility, both artifacts must be complete,
+successful, distinct runs over identical dataset, corpus, configuration, and
+source identities. Required-cell statuses must match for every backend/case,
+and each elapsed-time delta must be within the larger of the policy's absolute
+or relative bound. Omitting `--second-artifact` then blocks. Archive both matrix
+artifacts, dataset and dataset manifest, coverage policy, all tuning datasets,
+tuning manifest, audit outputs, and acceptance output together with their
+hashes.
 
 ## 2. Metadata determinism and reconciliation
 

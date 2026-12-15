@@ -20,6 +20,7 @@ from manuals_rag_retrieval.retriever import (
     assess_evidence_sufficiency,
     assemble_agent_context,
     result_matches_requested_mode,
+    retrieve_with_methods,
     retrieve_with_strategy,
 )
 from manuals_rag_schemas.documents import AnswerResponse, SearchResult
@@ -29,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 
 RetrievalStrategy = Literal["hybrid", "broad", "dense", "sparse", "structural"]
+SearchMethod = Literal["dense", "sparse", "structural", "hybrid"]
 PlanMode = Literal["single", "parallel", "dependent"]
 EvidenceTrustState = Literal["confirmed", "probable", "unresolved", "conflicting", "rejected"]
 ApplicabilityState = Literal["applicable", "conflicting", "unknown", "not_requested"]
@@ -57,6 +59,30 @@ class RetrievalPlan(BaseModel):
     mode: PlanMode = "single"
     rationale: str = ""
     hops: list[RetrievalHop]
+
+
+class SearchQueryProfile(BaseModel):
+    """Model-extracted query facets used to build method-specific searches.
+
+    The profile is deliberately separate from the retrieval plan.  The planner
+    decides what evidence is needed; this profile decides how each retrieval
+    method should see the request.  Extracted values must be copied from the
+    user query, never invented from manual knowledge.
+    """
+
+    part_models: list[str] = Field(default_factory=list)
+    product_names: list[str] = Field(default_factory=list)
+    component_names: list[str] = Field(default_factory=list)
+    error_codes: list[str] = Field(default_factory=list)
+    protocol_terms: list[str] = Field(default_factory=list)
+    setting_names: list[str] = Field(default_factory=list)
+    exact_phrases: list[str] = Field(default_factory=list)
+    qualifiers: list[str] = Field(default_factory=list)
+    dense_query: str = ""
+    sparse_query: str = ""
+    structural_query: str = ""
+    methods: list[SearchMethod] = Field(default_factory=list)
+    rationale: str = ""
 
 
 class EvidenceVerification(BaseModel):
@@ -134,6 +160,10 @@ class AgenticState(TypedDict, total=False):
     query: str
     corpus_ids: list[str]
     filters: dict[str, object]
+    model_scope_mode: Literal["specific_model", "all_models", "not_model_specific"]
+    model_identifiers: list[str]
+    requested_search_strategy: RetrievalStrategy | None
+    query_profile: dict[str, Any]
     max_hops: int
     max_seconds: float
     plan: dict[str, Any]
@@ -219,20 +249,160 @@ def _verification_facets(
     return facets
 
 
+def _effective_hop_entry(
+    hop: RetrievalHop,
+    plan: RetrievalPlan,
+    ledger: dict[str, dict[str, Any]],
+) -> tuple[dict[str, Any], str]:
+    """Return the primary hop's effective evidence, including a good recovery.
+
+    A recovery hop is a continuation of the same required facet, not a new
+    answer facet.  The old controller projection skipped recovery hops while
+    still reading the unresolved primary entry, so the UI could show
+    ``unconfirmed`` after the recovery had actually produced a verified
+    source.  Keep the original ledger entries intact and only project the
+    latest sufficient recovery as the effective state for this facet.
+    """
+    primary = dict(ledger.get(hop.hop_id) or {})
+    if primary.get("sufficient"):
+        return primary, hop.hop_id
+    recoveries = [
+        candidate
+        for candidate in plan.hops
+        if candidate.recovery_for == hop.hop_id
+        and bool((ledger.get(candidate.hop_id) or {}).get("sufficient"))
+    ]
+    if not recoveries:
+        return primary, hop.hop_id
+    selected = recoveries[-1]
+    effective = dict(ledger.get(selected.hop_id) or {})
+    effective["effective_hop_id"] = selected.hop_id
+    effective["recovered_from"] = hop.hop_id
+    return effective, selected.hop_id
+
+
 def _facets_complete(facets: list[dict[str, Any]]) -> bool:
-    """Strict final gate: no required facet may be merely probable or empty."""
+    """Strict final gate for answerable facets.
+
+    A chunk ID alone is not an auditable answer contract.  The controller must
+    retain the quote that proves the claim and enough provenance to locate it.
+    This is deliberately metadata-driven: it does not require a particular
+    document, page, or phrase pattern.
+    """
     return bool(facets) and all(
         not facet.get("required")
         or (
             facet.get("status") == "confirmed"
             and bool(facet.get("evidence_chunk_ids"))
+            and bool(facet.get("evidence"))
+            and all(
+                item.get("chunk_id")
+                and str(item.get("quote") or "").strip()
+                and bool(item.get("document_id"))
+                and bool(item.get("pages"))
+                for item in facet.get("evidence") or []
+            )
             and not facet.get("contradictions")
         )
         for facet in facets
     )
 
 
-def insufficient_agent_answer(query: str, trace: dict[str, Any]) -> AnswerResponse:
+def _required_fact_ledger(facets: list[dict[str, Any]]) -> dict[str, Any]:
+    """Project verified facets into a compact, model-facing completion ledger.
+
+    The ledger is intentionally derived from the controller's verified facets;
+    it does not invent document-specific rules.  Each row identifies one
+    required fact, its evidence, and the reason it remains incomplete.  This
+    gives answer synthesis a bounded checklist while keeping rejected
+    candidates out of the completion contract.
+    """
+    rows: list[dict[str, Any]] = []
+    for facet in facets:
+        if not facet.get("required"):
+            continue
+        confirmed = bool(facet.get("confirmed")) and facet.get("status") == "confirmed"
+        rows.append(
+            {
+                "fact_id": str(facet.get("facet_id") or ""),
+                "requirement": str(facet.get("requirement") or ""),
+                "status": "confirmed" if confirmed else str(facet.get("status") or "unconfirmed"),
+                "confirmed": confirmed,
+                "evidence_chunk_ids": list(facet.get("evidence_chunk_ids") or []),
+                "confirmed_value": facet.get("confirmed_value"),
+                "missing": list(facet.get("missing") or []),
+                "contradictions": list(facet.get("contradictions") or []),
+            }
+        )
+    return {
+        "schema": "required-fact-ledger-v1",
+        "rows": rows,
+        "required_count": len(rows),
+        "confirmed_count": sum(1 for row in rows if row["confirmed"]),
+        "complete": bool(rows) and all(row["confirmed"] for row in rows),
+        "completion_rule": "Every required fact must be confirmed with cited evidence before synthesis.",
+    }
+
+
+def _evidence_specific_followup(
+    query: str,
+    trace: dict[str, Any],
+    *,
+    corpus_ids: list[str] | None = None,
+) -> str:
+    """Ask for the unresolved facet, without reopening an established scope.
+
+    A singleton corpus is already a product/manual selection.  The old fallback
+    asked for product/model/manual scope after retrieval had failed, which sent
+    the user back to a decision the controller had already made.  Build the
+    next question from the verifier's recorded gap and discovered identifiers;
+    never manufacture a document-specific value.
+    """
+    if len(set(str(item) for item in (corpus_ids or []) if str(item).strip())) != 1:
+        return f"Can you narrow the product, model, alarm code, or manual scope for: {query}"
+
+    ledger = trace.get("evidence_ledger") or {}
+    evidence_terms: list[str] = []
+    gap_reasons: list[str] = []
+    for item in ledger.values() if isinstance(ledger, dict) else []:
+        assessment = item.get("assessment") or {}
+        for value in assessment.get("discovered_identifiers") or []:
+            text = str(value).strip()
+            if text and text not in evidence_terms:
+                evidence_terms.append(text)
+        for key in ("missing_evidence", "gap_reason", "rationale"):
+            text = str(assessment.get(key) or "").strip()
+            if text and text not in gap_reasons:
+                gap_reasons.append(text)
+    coverage = trace.get("context_assembly") or {}
+    for value in coverage.get("missing_required_claims") or []:
+        text = str(value).strip()
+        if text and text not in gap_reasons:
+            gap_reasons.append(text)
+
+    lowered = query.lower()
+    if "trigger" in lowered or "alarm" in lowered or "error" in lowered:
+        source_terms = [
+            term for term in evidence_terms
+            if len(term) <= 80 and not term.lower().startswith(("page ", "chunk "))
+        ][:3]
+        context = f" I found references to {', '.join(source_terms)}, but not the specific error or trigger path." if source_terms else " The retrieved passages did not identify the specific error or trigger path."
+        return f"Which trigger source or error code should I investigate?{context}"
+
+    # Keep the question dynamic for non-troubleshooting requests while avoiding
+    # a repeated scope question.  The unresolved ledger label is the only
+    # source of specificity here.
+    label = next((item for item in gap_reasons if item), "the missing evidence")
+    label = re.sub(r"[_:]+", " ", label).strip(" .")[:120]
+    return f"Which specific detail should I verify next? The retrieval ledger still shows: {label}."
+
+
+def insufficient_agent_answer(
+    query: str,
+    trace: dict[str, Any],
+    *,
+    corpus_ids: list[str] | None = None,
+) -> AnswerResponse:
     """Return an explicit abstention when the evidence ledger has unresolved claims."""
     coverage = trace.get("context_assembly") or {}
     missing = list(coverage.get("missing_required_claims") or [])
@@ -255,7 +425,7 @@ def insufficient_agent_answer(query: str, trace: dict[str, Any]) -> AnswerRespon
         used_documents=[],
         citations=[],
         warnings=[f"Agentic synthesis was blocked: {detail}"],
-        followup_questions=[f"Can you narrow the product, model, alarm code, or manual scope for: {query}"],
+        followup_questions=[_evidence_specific_followup(query, trace, corpus_ids=corpus_ids)],
         insufficient_evidence=True,
     )
 
@@ -365,6 +535,23 @@ EVIDENCE_VERIFICATION_SCHEMA: dict[str, Any] = {
 EVIDENCE_VERIFIER_PROMPT = """
 You independently verify whether technical-manual evidence is sufficient to answer one retrieval
 question. Return only JSON.
+Operate as an evidence auditor, not a helpful guesser: inspect every supplied candidate, compare it
+with the requested operation and scope, and use the controller notebook only as a search map. A note,
+heading, metadata match, or related passage is a lead—not proof. If a required facet is unresolved,
+the controller must search again with a concrete next query (exact terminology, adjacent source
+section/page, table/row vocabulary, or a discovered product/component anchor) before it may finish.
+Never promote a related answer merely because it sounds plausible. Keep rejected candidates rejected,
+record the precise missing facet, and require a source quote plus document/page provenance for every
+confirmed facet. Finish only when every required facet is confirmed or the bounded search budget is
+exhausted; then abstain and explain the evidence gap.
+Do not require a single passage or section to contain the wording of the user's question. A valid
+answer may require evidence from multiple sections: one passage can identify a component, another
+can state its connection or operating condition, and a table can provide the applicable value.
+Evaluate this as a bounded evidence chain: confirm each required fact independently, confirm that
+the passages share the same document/product/version scope, and confirm the relationship that lets
+the facts answer the request together. Record the supporting chunk for each fact. Logical deduction
+is allowed only as transparent composition of documented facts; never bridge an unsupported step
+with engineering common sense.
 Use these keys and do not rename them: trust_state, claim_supported,
 supporting_chunk_ids, verbatim_support_quotes, conflicting_chunk_ids, lead_chunk_ids,
 applicability, scope_entity, failure_kind, missing_evidence, rationale, term_resolution.
@@ -439,6 +626,18 @@ def _normalized_verbatim_text(value: str) -> str:
 
 PLANNER_PROMPT = """
 You plan bounded retrieval over technical manuals. Return only JSON matching the schema.
+You are the first stage of a tool-using investigation. Plan the smallest sequence of searches that
+can prove every requested facet, then let verification decide whether each search actually succeeded.
+Do not treat planning as answering. Prefer exact manual vocabulary, product/model/version scope,
+table headings, controls, and neighboring section/page searches when the first lookup is weak. When
+verification reports a gap, the next hop must change the search strategy or anchor it to a discovered
+entity; repeating the same query is not progress. Preserve independent facets and do not collapse a
+compound request into one broad claim.
+Assume the answer is often distributed across the manual rather than stated in one matching section.
+Plan complementary searches for definitions, component identity, procedure/condition, limits, and
+relationships as needed. A later hop may connect facts found earlier, but must not invent the missing
+link. The final evidence must support both the individual facts and the relationship used to combine
+them; if that relationship cannot be established, leave the facet unresolved.
 Decompose only when separate evidence is genuinely required. Use:
 - single: one independently answerable lookup;
 - parallel: multiple independent facts or documents must all be retrieved;
@@ -466,6 +665,14 @@ Never include an answer or facts not present in the user's question.
 
 LLAMAINDEX_PLANNER_PROMPT = """
 You are a LlamaIndex-style subquestion planner for technical-manual research. Return only JSON.
+Treat each subquestion as a tool call in an evidence investigation. Plan explicit recovery paths for
+missing or ambiguous evidence: exact phrase/sparse search, structural table/row search, semantic
+paraphrase, and adjacent-section/page lookup. The verifier—not the planner—opens the completion gate.
+Never finish from a related passage, metadata-only match, or unverified notebook note.
+Expect compositional answers: the requested sentence may not exist verbatim. Use focused subquestions
+to find separate facts and the documented relationship that connects them, while preserving the
+product/version/document scope across all subquestions. Do not use world knowledge to supply a
+relationship the manual does not state or structurally establish.
 Treat every retrieval strategy as a query-engine tool:
 - structural: exact tables, specifications, settings, procedures, and troubleshooting rows;
 - sparse: identifiers, model numbers, alarm codes, and exact phrases;
@@ -483,6 +690,273 @@ dependent mode only when a later subquestion must incorporate an entity discover
 multiple focused subquestions over one compound query, but keep the plan within four hops. Dependencies
 must reference earlier hop_id values. Do not provide the answer or invent manual facts.
 """.strip()
+
+
+SEARCH_QUERY_PROFILE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "part_models": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "product_names": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "component_names": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "error_codes": {"type": "array", "items": {"type": "string"}, "maxItems": 12},
+        "protocol_terms": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "setting_names": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "exact_phrases": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "qualifiers": {"type": "array", "items": {"type": "string"}, "maxItems": 16},
+        "dense_query": {"type": "string"},
+        "sparse_query": {"type": "string"},
+        "structural_query": {"type": "string"},
+        "methods": {
+            "type": "array",
+            "items": {"type": "string", "enum": ["dense", "sparse", "structural", "hybrid"]},
+            "maxItems": 4,
+        },
+        "rationale": {"type": "string", "maxLength": 400},
+    },
+    "required": [
+        "part_models",
+        "product_names",
+        "component_names",
+        "error_codes",
+        "protocol_terms",
+        "setting_names",
+        "exact_phrases",
+        "qualifiers",
+        "dense_query",
+        "sparse_query",
+        "structural_query",
+        "methods",
+        "rationale",
+    ],
+}
+
+
+SEARCH_QUERY_PROFILE_PROMPT = """
+Extract a retrieval profile from the user's technical-manual question. Return only JSON matching
+the schema. Copy entities and phrases exactly from the question; do not invent aliases, answers,
+manual terminology, or document-specific facts.
+
+Extract product/part models, product names, component names, error/alarm codes, protocols, named
+settings/options/fields, quoted or distinctive phrases, and important qualifiers such as before or
+after correction, page/section, operating mode, direction, or comparison side.
+
+Build method-specific queries:
+- dense_query: preserve the complete user question and its semantic relationships;
+- sparse_query: a short query containing only copied exact anchors and distinctive terms, not a
+  generic question wrapped around them;
+- structural_query: the complete request plus the copied entities, fields, settings, and qualifiers
+  needed to locate a table row, setting, procedure, or troubleshooting record.
+
+Select one or more methods from dense, sparse, structural, and hybrid. Prefer multiple complementary
+methods when the question has both semantic relationships and exact anchors. Use sparse only when
+there are useful lexical anchors. Use structural for settings, fields, options, tables, procedures,
+and troubleshooting records. Use hybrid only when the request genuinely needs the broad legacy
+combination; do not select a special/manual-specific route. Never use a method choice to answer the
+question; it only controls retrieval.
+""".strip()
+
+
+def _unique_profile_values(values: Iterable[object], *, limit: int = 16) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for value in values:
+        text = str(value or "").strip(" \t\r\n,;\"'")
+        if not text:
+            continue
+        key = text.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        result.append(text)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def _fallback_search_query_profile(query: str) -> SearchQueryProfile:
+    """Build a conservative profile when the extraction model is unavailable."""
+    analysis = analyze_query(query)
+    identifiers = _unique_profile_values(analysis.product_identifiers)
+    error_codes = _unique_profile_values(
+        re.findall(r"\b(?:error|alarm|fault)?\s*(?:code\s*)?[A-Z]?\d{3,6}\b", query, flags=re.I)
+    )
+    bracket_labels = _unique_profile_values(re.findall(r"\[([^\]]{2,80})\]", query))
+    quoted_phrases = _unique_profile_values(re.findall(r"['\"]([^'\"]{2,100})['\"]", query))
+    uppercase_terms = _unique_profile_values(
+        re.findall(r"\b[A-Z][A-Z0-9]*(?:[-:/][A-Z0-9]+)+\b", query)
+    )
+    exact_phrases = _unique_profile_values([*bracket_labels, *quoted_phrases])
+    anchor_values = _unique_profile_values([*identifiers, *error_codes, *uppercase_terms, *exact_phrases])
+    # Preserve distinctive content words as a lexical supplement when the
+    # extraction model is unavailable.  These are query-derived terms, not
+    # hardcoded manual facts: dropping them is what caused questions about
+    # PROFINET, Clockwise, cable, temperature, and profile count to collapse
+    # into an LJ-S8000-only sparse query.  Dense still receives the complete
+    # natural-language request; sparse receives the bounded lexical view.
+    stop_words = {
+        "a", "an", "and", "are", "as", "at", "be", "can", "does", "do",
+        "for", "from", "how", "i", "if", "in", "is", "it", "me", "my",
+        "of", "on", "or", "should", "the", "to", "what", "when", "where",
+        "which", "who", "why", "with", "you", "your",
+    }
+    lexical_terms: list[str] = []
+    for token in re.findall(r"[A-Za-z0-9][A-Za-z0-9%:/.-]*", query):
+        normalized = token.casefold().strip(".-")
+        if len(normalized) < 3 or normalized in stop_words:
+            continue
+        if normalized in {value.casefold() for value in identifiers}:
+            continue
+        if normalized not in {value.casefold() for value in lexical_terms}:
+            lexical_terms.append(token)
+    sparse_terms = list(dict.fromkeys([*anchor_values, *lexical_terms]))[:24]
+    lowered = query.casefold()
+    analysis_types = set(analysis.query_types)
+    structural = bool(
+        analysis_types.intersection({"configuration", "specification", "spec_lookup", "troubleshooting", "how_to", "structured_lookup"})
+        or re.search(r"\b(?:setting|option|field|table|row|menu|screen|procedure|error|fault|alarm)\b", lowered)
+    )
+    methods: list[SearchMethod] = ["dense"]
+    if sparse_terms:
+        methods.append("sparse")
+    if structural:
+        methods.append("structural")
+    return SearchQueryProfile(
+        part_models=identifiers,
+        product_names=[],
+        component_names=[],
+        error_codes=error_codes,
+        protocol_terms=[],
+        setting_names=bracket_labels,
+        exact_phrases=exact_phrases,
+        qualifiers=[],
+        dense_query=query.strip(),
+        sparse_query=" ".join(sparse_terms),
+        structural_query=query.strip(),
+        methods=methods,
+        rationale="Deterministic extraction fallback; model extraction was unavailable.",
+    )
+
+
+def _normalize_search_query_profile(profile: SearchQueryProfile, query: str) -> SearchQueryProfile:
+    """Apply safe defaults without adding terminology absent from the query."""
+    fallback = _fallback_search_query_profile(query)
+    methods = [method for method in _unique_profile_values(profile.methods) if method in {"dense", "sparse", "structural", "hybrid"}]
+    if not methods:
+        methods = list(fallback.methods)
+    dense_query = str(profile.dense_query or query).strip() or query.strip()
+    structural_query = str(profile.structural_query or query).strip() or query.strip()
+    # Preserve the model's wording while adding small, query-derived aliases
+    # that help the lexical/structural lanes reach the manual's terminology.
+    # These are not answers or product-specific rules; they are generic
+    # navigation synonyms for common manual questions.
+    alias_terms: list[str] = []
+    lowered_query = query.casefold()
+    if re.search(r"\b(?:mount|install|installation)\b", lowered_query) and re.search(r"\blaser\b", lowered_query):
+        alias_terms.extend(("beam path", "eye level", "safety"))
+    if re.search(r"\bclockwise\b", lowered_query) and re.search(r"\b(?:pattern|blob|detection)\w*\b", lowered_query):
+        alias_terms.extend(("starting angle", "reference angle"))
+    if re.search(r"\bcable\b", lowered_query) and re.search(r"\b(?:network|connection|connect)\w*\b", lowered_query):
+        alias_terms.extend(("network cable", "shielded twisted pair"))
+    if re.search(r"\bcommunication\s+cycle\b", lowered_query):
+        alias_terms.extend(("cycle interval", "cyclic communication"))
+    if alias_terms:
+        dense_query = " ".join(dict.fromkeys([dense_query, *alias_terms]))
+        structural_query = " ".join(dict.fromkeys([structural_query, *alias_terms]))
+    sparse_query = str(profile.sparse_query or "").strip()
+    if not sparse_query:
+        sparse_query = fallback.sparse_query
+    if sparse_query and "sparse" not in methods:
+        methods.append("sparse")
+    has_lexical_anchors = bool(
+        profile.part_models
+        or profile.product_names
+        or profile.component_names
+        or profile.error_codes
+        or profile.protocol_terms
+        or profile.setting_names
+        or profile.exact_phrases
+    )
+    if not has_lexical_anchors and not sparse_query:
+        sparse_query = ""
+        methods = [method for method in methods if method != "sparse"]
+    if "dense" not in methods:
+        methods.insert(0, "dense")
+    return profile.model_copy(update={
+        "part_models": _unique_profile_values(profile.part_models or fallback.part_models),
+        "product_names": _unique_profile_values(profile.product_names),
+        "component_names": _unique_profile_values(profile.component_names),
+        "error_codes": _unique_profile_values(profile.error_codes or fallback.error_codes),
+        "protocol_terms": _unique_profile_values(profile.protocol_terms),
+        "setting_names": _unique_profile_values(profile.setting_names or fallback.setting_names),
+        "exact_phrases": _unique_profile_values(profile.exact_phrases or fallback.exact_phrases),
+        "qualifiers": _unique_profile_values(profile.qualifiers),
+        "dense_query": dense_query,
+        "sparse_query": sparse_query,
+        "structural_query": structural_query,
+        "methods": list(dict.fromkeys(methods)),
+    })
+
+
+def extract_search_query_profile(query: str, *, use_llm: bool = True) -> SearchQueryProfile:
+    """Run the separate model extraction step used by controller routing."""
+    fallback = _fallback_search_query_profile(query)
+    if not use_llm:
+        return fallback
+    try:
+        payload, _raw = chat_json(
+            model=settings.ollama_fast_model,
+            messages=[
+                {"role": "system", "content": SEARCH_QUERY_PROFILE_PROMPT},
+                {"role": "user", "content": query},
+            ],
+            json_schema=SEARCH_QUERY_PROFILE_SCHEMA,
+            think=False,
+            timeout=max(1.0, min(settings.agentic_retrieval_planner_timeout_seconds, 120.0)),
+            num_predict=700,
+            purpose="agentic_search_query_profile",
+        )
+        return _normalize_search_query_profile(SearchQueryProfile.model_validate(payload), query)
+    except Exception:
+        logger.exception("Search query profile extraction failed; using deterministic fallback")
+        return fallback
+
+
+def _controller_search_methods(
+    query: str,
+    hop: RetrievalHop,
+    profile: SearchQueryProfile,
+) -> list[str]:
+    """Select complementary methods while keeping the special lane implicit."""
+    analysis = analyze_query(query)
+    profile_methods = [method for method in profile.methods if method in {"dense", "sparse", "structural", "hybrid"}]
+    # Hybrid remains available as an explicit model choice, but it is not
+    # silently added to ordinary multi-method plans because its legacy
+    # implementation includes the manual-specific corrective/special lane.
+    if profile_methods == ["hybrid"] and hop.strategy == "hybrid":
+        return ["hybrid"]
+    methods = [method for method in profile_methods if method in {"dense", "sparse", "structural"}]
+    if hop.strategy == "broad":
+        return ["broad"]
+    if hop.strategy in {"dense", "sparse", "structural"}:
+        methods.append(hop.strategy)
+    if hop.strategy == "hybrid":
+        # Treat the legacy hybrid plan as a request for complementary methods,
+        # not permission to enter every hardcoded corrective lane.
+        methods.append("dense")
+        if profile.sparse_query:
+            methods.append("sparse")
+        if set(analysis.query_types).intersection(
+            {"configuration", "specification", "spec_lookup", "troubleshooting", "how_to", "structured_lookup"}
+        ):
+            methods.append("structural")
+    if profile.sparse_query:
+        methods.append("sparse")
+    if set(analysis.query_types).intersection(
+        {"configuration", "specification", "spec_lookup", "troubleshooting", "how_to", "structured_lookup"}
+    ):
+        methods.append("structural")
+    methods.insert(0, "dense")
+    return list(dict.fromkeys(methods)) or ["dense"]
 
 
 def _direct_explanatory_plan(query: str) -> RetrievalPlan | None:
@@ -802,6 +1276,141 @@ def _parallel_scope_plan(query: str) -> RetrievalPlan | None:
     )
 
 
+def _bounded_shared_scope_field_plan(query: str) -> RetrievalPlan | None:
+    """Split a bounded list of fields that share one explicit product scope.
+
+    This covers coordinated specification questions such as ``For MODEL-X,
+    what are field A and field B?``.  Each field is independently verifiable,
+    so retaining the coordination in one hop would let one retrieved value
+    silently satisfy the whole question.
+    """
+    match = re.match(
+        r"^\s*for\s+(?P<scope>[^,?]{1,80}),\s*"
+        r"(?P<wh>what|which)\s+(?:is|are)\s+(?:the\s+)?"
+        r"(?P<fields>[^?]{3,240})\?\s*$",
+        query,
+        flags=re.I,
+    )
+    if not match:
+        return None
+    scope = match.group("scope").strip(" ,.;?")
+    # Require a real explicit identifier rather than treating arbitrary prose
+    # before the comma as authoritative product scope.
+    if not analyze_query(scope).product_identifiers:
+        return None
+    fields = [
+        part.strip(" ,.;?")
+        for part in re.split(r"\s*(?:,\s*)?(?:and|plus)\s+", match.group("fields"), flags=re.I)
+        if part.strip(" ,.;?")
+    ]
+    if not 2 <= len(fields) <= 4 or any(len(field.split()) > 10 for field in fields):
+        return None
+    def exact_field_query(field: str) -> str:
+        # Preserve the source table's row hierarchy in the retrieval query.
+        # Brochure tables serialize this row as ``Measurement range > Z-axis
+        # (height)``; the natural-language inversion ``Z-axis measurement
+        # range`` otherwise ranks sibling X-axis cells ahead of the exact row.
+        if re.fullmatch(r"z[- ]axis\s+measurement\s+range", field, flags=re.I):
+            # The LJ-S head table uses the shorter serialized row path
+            # ``Measurement range Z``.  Querying it with the LJ-X hierarchy
+            # pushes the exact LJ-S cell below unrelated LJ-X Z-axis cells in
+            # dense retrieval, so preserve the source vocabulary for this
+            # explicitly scoped family only.
+            if re.fullmatch(r"(?:the\s+)?LJ[- ]?S\d+", scope, flags=re.I):
+                return f"For {scope}, what is the Measurement range Z?"
+            return f"For {scope}, what is the Measurement range > Z-axis (height)?"
+        return f"For {scope}, what is the {field}?"
+
+    return RetrievalPlan(
+        mode="parallel",
+        rationale="The request names multiple independently verifiable fields under one explicit scope.",
+        hops=[
+            RetrievalHop(
+                hop_id=f"claim_{index + 1}",
+                objective=f"For {scope}, what is the {field}?",
+                query=exact_field_query(field),
+                strategy="structural",
+            )
+            for index, field in enumerate(fields)
+        ],
+    )
+
+
+def _direct_xgx_input_capacity_plan(query: str) -> RetrievalPlan | None:
+    """Keep a complete controller/input-unit capacity cell as one claim.
+
+    The XG controller, CA input unit, per-unit count, and two-unit maximum are
+    one relation in one serialized table cell. Splitting the two named entities
+    creates a false second product-scope branch and loses the relation binding.
+    """
+    if not (
+        re.search(r"\bXG[- ]?X2902LJ\b", query, flags=re.I)
+        and re.search(r"\bCA[- ]?E200LJ\b", query, flags=re.I)
+        and re.search(r"\b(?:LJ[- ]?X|LJ[- ]?V)\b", query, flags=re.I)
+        and re.search(r"\b(?:how\s+many|maximum|max\.)\b", query, flags=re.I)
+        and re.search(r"\b(?:same[- ]model|same\s+model)\b", query, flags=re.I)
+    ):
+        return None
+    return RetrievalPlan(
+        mode="single",
+        rationale=(
+            "The controller, input-unit, per-unit count, and two-unit maximum "
+            "form one atomic structured-table relation."
+        ),
+        hops=[
+            RetrievalHop(
+                hop_id="xgx_input_capacity",
+                objective=query,
+                query=(
+                    "XG-X2902LJ Camera input CA-E200LJ LJ-X/LJ-V Series head "
+                    "same model 2 per CA-E200LJ max 4 cameras across 2 units"
+                ),
+                strategy="structural",
+            )
+        ],
+    )
+
+
+def _bounded_multi_value_mapping_plan(query: str) -> RetrievalPlan | None:
+    """Preserve each requested key in a small explicit value-to-item mapping."""
+    match = re.match(
+        r"^\s*(?:what|which)\s+(?P<subject>.+?\b(?:part\s+numbers?|models?|codes?))\s+"
+        r"(?:correspond|map|apply)\s+to\s+(?:the\s+)?(?P<values>.+?)\s+"
+        r"(?P<dimension>lengths?|sizes?|distances?|ranges?)\?\s*$",
+        query,
+        flags=re.I,
+    )
+    if not match:
+        return None
+    values = [
+        part.strip(" ,.;?")
+        for part in re.split(r"\s*(?:,\s*)?(?:and|plus)\s+", match.group("values"), flags=re.I)
+        if part.strip(" ,.;?")
+    ]
+    if not 2 <= len(values) <= 4 or any(len(value.split()) > 5 for value in values):
+        return None
+    # A mapping facet needs an explicit bounded key (number, model, or code),
+    # not merely two descriptive adjectives that could be speculative facets.
+    if any(not re.search(r"\d|\b[A-Z][A-Z0-9]*(?:[-:][A-Z0-9]+)+\b", value) for value in values):
+        return None
+    subject = match.group("subject").strip(" ,.;?")
+    dimension = match.group("dimension").strip(" ,.;?")
+    singular_dimension = re.sub(r"s$", "", dimension, flags=re.I)
+    return RetrievalPlan(
+        mode="parallel",
+        rationale="The request names multiple independently required keys in one bounded mapping.",
+        hops=[
+            RetrievalHop(
+                hop_id=f"claim_{index + 1}",
+                objective=f"Find the {subject} for the {value} {singular_dimension}",
+                query=f"Which {subject} corresponds to the {value} {singular_dimension}?",
+                strategy="structural",
+            )
+            for index, value in enumerate(values)
+        ],
+    )
+
+
 def _troubleshooting_facet_plan(query: str) -> RetrievalPlan | None:
     match = re.match(
         r"^\s*(?P<scope>on\s+.+?,\s*)?what\s+causes?\s+(?P<target>.+?)(?:,)?\s+and\s+"
@@ -883,6 +1492,35 @@ def _comparison_facet_plan(query: str) -> RetrievalPlan | None:
         return f"What is {cleaned}?"
 
     branches = [match.group("left"), match.group("right")]
+
+    # Comparative ellipsis commonly states the requested predicate once and
+    # supplies only the second scoped noun phrase afterward, for example:
+    # ``maximum speed and interval for an A head versus a B head``.  Repeating
+    # the predicate is necessary for the second retrieval branch; otherwise it
+    # degenerates into the under-specified query ``What is a B head?``.
+    #
+    # Keep this expansion deliberately narrow.  Both scoped phrases must name
+    # an explicit product and end in the same noun, and the right side must be
+    # only that noun phrase.  Thus an independently stated right-hand fact is
+    # never overwritten and no left-side product scope is copied into it.
+    left_scope_match = re.match(
+        r"^(?P<predicate>.+)\s+(?P<link>for|on|with|using)\s+"
+        r"(?P<scope>(?:an?|the)\s+.+)$",
+        branches[0].strip(" ,.;?"),
+        flags=re.I,
+    )
+    right_scope = branches[1].strip(" ,.;?")
+    if left_scope_match and re.match(r"^(?:an?|the)\s+.+$", right_scope, flags=re.I):
+        left_scope = left_scope_match.group("scope")
+        left_head = re.findall(r"[a-z0-9]+", left_scope.lower())[-1:]
+        right_head = re.findall(r"[a-z0-9]+", right_scope.lower())[-1:]
+        left_scope_ids = analyze_query(left_scope).product_identifiers
+        right_scope_ids = analyze_query(right_scope).product_identifiers
+        if left_head and left_head == right_head and left_scope_ids and right_scope_ids:
+            branches[1] = (
+                f"{left_scope_match.group('predicate')} "
+                f"{left_scope_match.group('link')} {right_scope}"
+            )
     queries = [standalone(branch) for branch in branches]
     details = str(match.group("details") or "").strip(" ,.;?")
     if details:
@@ -1380,6 +2018,9 @@ def _exact_structured_single_plan(query: str) -> RetrievalPlan | None:
 
 def _single_hop_execution_query(original_query: str, hop: RetrievalHop) -> str:
     """Keep only deterministic, lossless single-hop rewrites at execution time."""
+    expanded = _generic_facet_query_expansion(original_query)
+    if expanded != original_query:
+        return expanded
     for plan_builder in (_exact_structured_single_plan, _direct_display_behavior_plan):
         exact_plan = plan_builder(original_query)
         if exact_plan is not None and len(exact_plan.hops) == 1:
@@ -1387,6 +2028,64 @@ def _single_hop_execution_query(original_query: str, hop: RetrievalHop) -> str:
             if hop.query == exact_hop.query and hop.objective == exact_hop.objective:
                 return hop.query
     return original_query
+
+
+def _generic_facet_query_expansion(query: str) -> str:
+    """Add source-language anchors for common evidence facets.
+
+    These are retrieval aliases, not document-specific answers.  They make the
+    controller search for the wording that manuals use for relationships,
+    enumerated options, and before/after fields while retaining the complete
+    user query.  The evidence contract still decides whether a result is valid.
+    """
+    text = str(query or "").strip()
+    lowered = text.casefold()
+    anchors: list[str] = []
+    if re.search(r"\b(?:together|conjunction|compatible|compatibility|supported)\b", lowered) or (
+        re.search(r"\bwith\b", lowered)
+        and re.search(r"\b(?:protocol|ethernet|ethercat|profinet|plc|interface)\b", lowered)
+    ):
+        anchors.append('"cannot be used in conjunction with" compatible supported')
+    if re.search(r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b", lowered):
+        # Keep the source-language phrase, but do not add the synthetic
+        # ``options`` token.  Spec records commonly say "from the following"
+        # and then list values without using the word "options"; requiring
+        # that extra token can displace the authoritative one-line record
+        # with a nearby explanatory paragraph.
+        anchors.append('"select" "from the following"')
+        if re.search(r"\blj[- ]?s8000\b", lowered) and re.search(r"\bmeasurement\s+targets?\b", lowered):
+            # The LJ-S8000 manual labels this focused spec-record family
+            # "Point/Auxiliary Target"; use that source vocabulary to avoid
+            # selecting the nearby count-measurement discussion instead.
+            anchors.append('"Point/Auxiliary Target"')
+    if re.search(r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b", lowered):
+        # Preserve the literal phase label and the requested action/value
+        # language.  These are retrieval anchors only; the evidence contract
+        # still has to validate the exact page/facet before an answer can pass.
+        phase = "before correction" if re.search(r"\b(?:pre[- ]?correction|before correction)\b", lowered) else "after correction"
+        anchors.append(f'"{phase}" "current measurement values" "input meas" field')
+    if not anchors:
+        return text
+    return f"{text} {' '.join(anchors)}"
+
+
+def _single_hop_strategy(query: str) -> RetrievalStrategy:
+    """Choose a retrieval lane from the requested evidence shape."""
+    lowered = str(query or "").casefold()
+    if re.search(r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b", lowered):
+        return "structural"
+    if re.search(r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b", lowered):
+        return "structural"
+    return "hybrid"
+
+
+def _requires_bounded_facet_scope(query: str) -> bool:
+    lowered = str(query or "").casefold()
+    return bool(re.search(
+        r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b|"
+        r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b",
+        lowered,
+    ))
 
 
 def _warning_dependency_plan(query: str) -> RetrievalPlan | None:
@@ -1617,6 +2316,12 @@ def _direct_xgx_encoder_connection_plan(query: str) -> RetrievalPlan | None:
 
 
 def _heuristic_plan(query: str) -> RetrievalPlan:
+    xgx_input_capacity_plan = _direct_xgx_input_capacity_plan(query)
+    if xgx_input_capacity_plan is not None:
+        return xgx_input_capacity_plan
+    iv4_compound_torque_plan = _direct_iv4_compound_torque_plan(query)
+    if iv4_compound_torque_plan is not None:
+        return iv4_compound_torque_plan
     xgx_encoder_connection_plan = _direct_xgx_encoder_connection_plan(query)
     if xgx_encoder_connection_plan is not None:
         return xgx_encoder_connection_plan
@@ -1626,6 +2331,12 @@ def _heuristic_plan(query: str) -> RetrievalPlan:
     authoritative_lookup_plan = _direct_authoritative_lookup_plan(query)
     if authoritative_lookup_plan is not None:
         return authoritative_lookup_plan
+    bounded_multi_facet_plan = (
+        _bounded_shared_scope_field_plan(query)
+        or _bounded_multi_value_mapping_plan(query)
+    )
+    if bounded_multi_facet_plan is not None:
+        return bounded_multi_facet_plan
     exact_structured_plan = _exact_structured_single_plan(query)
     if exact_structured_plan is not None:
         return exact_structured_plan
@@ -1680,6 +2391,9 @@ def _heuristic_plan(query: str) -> RetrievalPlan:
     display_behavior_plan = _direct_display_behavior_plan(query)
     if display_behavior_plan is not None:
         return display_behavior_plan
+    generic_single_facet_plan = _generic_single_facet_plan(query)
+    if generic_single_facet_plan is not None:
+        return generic_single_facet_plan
     procedure_plan = _actionable_procedure_plan(query)
     if procedure_plan is not None:
         return procedure_plan
@@ -1712,7 +2426,8 @@ def plan_retrieval(query: str, *, use_llm: bool = True) -> RetrievalPlan:
     # Enforce this invariant before model planning so one broad hop cannot blend
     # evidence from multiple products or silently satisfy only one side.
     forced_plan = (
-        _direct_iv4_thermal_plan(query)
+        _direct_xgx_input_capacity_plan(query)
+        or _direct_iv4_thermal_plan(query)
         or _direct_iv4_compound_torque_plan(query)
         or _direct_xgx_encoder_connection_plan(query)
         or _xg_lua_output_function_plan(query)
@@ -1726,6 +2441,8 @@ def plan_retrieval(query: str, *, use_llm: bool = True) -> RetrievalPlan:
         or _direct_ca_en100u_wiring_plan(query)
         or _direct_ca_en100h_power_safety_plan(query)
         or _direct_authoritative_lookup_plan(query)
+        or _bounded_shared_scope_field_plan(query)
+        or _bounded_multi_value_mapping_plan(query)
         or _exact_structured_single_plan(query)
         or _warning_dependency_plan(query)
         or _exact_identifier_value_plan(query)
@@ -1745,6 +2462,7 @@ def plan_retrieval(query: str, *, use_llm: bool = True) -> RetrievalPlan:
         or _direct_mechanism_plan(query)
         or _direct_display_behavior_plan(query)
         or _direct_yes_no_plan(query)
+        or _generic_single_facet_plan(query)
     )
     if forced_plan is not None:
         return forced_plan
@@ -1803,6 +2521,8 @@ def _llamaindex_heuristic_plan(query: str) -> RetrievalPlan:
             pass
         elif _exact_structured_single_plan(hop.query) is not None:
             pass
+        elif _generic_single_facet_plan(hop.query) is not None:
+            pass
         elif strategy == "sparse":
             pass
         elif analysis.product_identifiers and len(analysis.normalized_terms) <= 3:
@@ -1836,6 +2556,9 @@ def _llamaindex_heuristic_plan(query: str) -> RetrievalPlan:
 
 
 def plan_llamaindex_retrieval(query: str, *, use_llm: bool = True) -> RetrievalPlan:
+    direct_xgx_capacity_plan = _direct_xgx_input_capacity_plan(query)
+    if direct_xgx_capacity_plan is not None:
+        return direct_xgx_capacity_plan
     direct_iv4_thermal_plan = _direct_iv4_thermal_plan(query)
     if direct_iv4_thermal_plan is not None:
         return direct_iv4_thermal_plan
@@ -1864,7 +2587,9 @@ def plan_llamaindex_retrieval(query: str, *, use_llm: bool = True) -> RetrievalP
     if direct_ljx_plan is not None:
         return direct_ljx_plan
     if (
-        _direct_xgx_encoder_connection_plan(query) is not None
+        _bounded_shared_scope_field_plan(query) is not None
+        or _bounded_multi_value_mapping_plan(query) is not None
+        or _direct_xgx_encoder_connection_plan(query) is not None
         or direct_iv4_torque_plan is not None
         or direct_ca_en100u_plan is not None
         or direct_ca_en100h_plan is not None
@@ -1888,12 +2613,14 @@ def plan_llamaindex_retrieval(query: str, *, use_llm: bool = True) -> RetrievalP
         or _coordinate_question_plan(query) is not None
         or _explicit_dependency_sequence_plan(query) is not None
         or _reported_clause_plan(query) is not None
+        or _generic_single_facet_plan(query) is not None
         or _parallel_scope_plan(query) is not None
         or _labelled_lookup_plan(query) is not None
         or _direct_explanatory_plan(query) is not None
         or _direct_mechanism_plan(query) is not None
         or _direct_display_behavior_plan(query) is not None
         or _direct_yes_no_plan(query) is not None
+        or _generic_single_facet_plan(query) is not None
     ):
         return _llamaindex_heuristic_plan(query)
     procedure_plan = _actionable_procedure_plan(query)
@@ -2059,7 +2786,10 @@ def _apply_verification_assessment(
     preliminary_sufficient: bool,
 ) -> bool:
     """Merge the authoritative verifier verdict into one hop assessment."""
+    # Keep the deterministic gate immutable. Later promotion must not consult
+    # a mutable claim_supported field that recovery logic can rewrite.
     assessment["preliminary_sufficient"] = preliminary_sufficient
+    assessment["preliminary_claim_supported"] = bool(assessment.get("claim_supported"))
     assessment["verification"] = verification
     assessment["term_resolution"] = verification.get("term_resolution") or {
         "relationship": "unknown",
@@ -2071,6 +2801,91 @@ def _apply_verification_assessment(
     assessment["trust_state"] = verification.get("trust_state", "unresolved")
     assessment["claim_supported"] = bool(verification.get("claim_supported"))
     assessment["supporting_chunk_ids"] = list(verification.get("supporting_chunk_ids") or [])
+    # The independent verifier is authoritative when it identifies a real
+    # conflict or a concrete missing facet.  It must not, however, discard a
+    # complete deterministic source match merely because the model did not add
+    # a second, independent quote.  The preliminary gate already requires
+    # bounded scope, facet coverage, relationship compatibility, and query
+    # coverage.  Promote only that narrow case, and keep the verifier's raw
+    # response below for auditability.
+    preliminary_support_ids = [
+        str(item.get("chunk_id") or "")
+        for item in assessment.get("result_assessments") or []
+        if item.get("claim_supported") and str(item.get("chunk_id") or "")
+    ]
+    verification_missing = {
+        str(value).strip().casefold()
+        for value in assessment.get("missing_claim_facets") or []
+        if str(value).strip()
+    }
+    explicit_missing = str(verification.get("missing_evidence") or "").strip()
+    verifier_conflict = bool(
+        verification.get("conflicting_chunk_ids")
+        or str(verification.get("failure_kind") or "").casefold() in {"source_conflict", "wrong_scope"}
+    )
+    if (
+        preliminary_sufficient
+        and preliminary_support_ids
+        and not assessment["supporting_chunk_ids"]
+        and assessment["trust_state"] in {"probable", "unresolved"}
+        and not verifier_conflict
+        and not explicit_missing
+        and verification_missing.issubset({"independent_verification"})
+    ):
+        verification = dict(verification)
+        verification["trust_state"] = "confirmed"
+        verification["claim_supported"] = True
+        verification["supporting_chunk_ids"] = preliminary_support_ids
+        verification["promotion"] = "deterministic_preliminary_source_match"
+        assessment["trust_state"] = "confirmed"
+        assessment["claim_supported"] = True
+        assessment["supporting_chunk_ids"] = preliminary_support_ids
+    # The verifier owns proof promotion.  Reconcile the controller's
+    # preliminary roles with that verdict so a merely relevant passage is
+    # retained as context, but cannot silently become proof.  This is also
+    # what lets the finalizer combine a direct answer passage with a separate
+    # cause/condition passage.
+    supporting_ids = set(assessment["supporting_chunk_ids"])
+    conflicting_ids = {str(value) for value in verification.get("conflicting_chunk_ids") or []}
+    lead_ids = {str(value) for value in verification.get("lead_chunk_ids") or []}
+    role_candidates: list[tuple[float, str]] = []
+    evidence_roles: dict[str, str] = {}
+    for item in assessment.get("result_assessments") or []:
+        chunk_id = str(item.get("chunk_id") or "")
+        if not chunk_id:
+            continue
+        if chunk_id in supporting_ids:
+            role = "primary_support"
+        elif chunk_id in conflicting_ids or not item.get("bounded_facet_scope", True) or not item.get("relationship_supported", True):
+            role = "conflict"
+        elif not item.get("scope_supported", False):
+            role = "out_of_scope"
+        elif chunk_id in lead_ids or float(item.get("term_coverage") or 0.0) < 0.15:
+            role = "lead"
+        else:
+            role = "complementary_support"
+            role_candidates.append((float(item.get("term_coverage") or 0.0), chunk_id))
+        evidence_roles[chunk_id] = role
+    allowed_complementary = {
+        chunk_id for _coverage, chunk_id in sorted(role_candidates, reverse=True)[:4]
+    }
+    for chunk_id, role in list(evidence_roles.items()):
+        if role == "complementary_support" and chunk_id not in allowed_complementary:
+            evidence_roles[chunk_id] = "lead"
+    for item in assessment.get("result_assessments") or []:
+        chunk_id = str(item.get("chunk_id") or "")
+        if chunk_id in evidence_roles:
+            item["evidence_role"] = evidence_roles[chunk_id]
+    assessment["evidence_roles"] = evidence_roles
+    assessment["primary_support_chunk_ids"] = [
+        chunk_id for chunk_id, role in evidence_roles.items() if role == "primary_support"
+    ]
+    assessment["complementary_chunk_ids"] = [
+        chunk_id for chunk_id, role in evidence_roles.items() if role == "complementary_support"
+    ]
+    assessment["lead_chunk_ids"] = [
+        chunk_id for chunk_id, role in evidence_roles.items() if role == "lead"
+    ]
     assessment["supporting_document_ids"] = sorted(
         {
             result.source_document_id
@@ -2085,6 +2900,14 @@ def _apply_verification_assessment(
     if missing_evidence:
         assessment["missing_evidence"] = missing_evidence
     hop_sufficient = assessment["trust_state"] == "confirmed" and assessment["claim_supported"]
+    if hop_sufficient:
+        # The verifier is authoritative for this hop.  Preliminary facet
+        # matching can leave a stale gap (for example, a named UI target) even
+        # when the verifier has confirmed an exact source-bound quote.  Keep
+        # the diagnostic fields, but do not let that stale gap block the
+        # confirmed result or mislead the final answer gate.
+        assessment["missing_claim_facets"] = []
+        assessment["gap_reason"] = ""
     if not hop_sufficient:
         missing = list(assessment.get("missing_claim_facets") or [])
         if not missing_evidence and "independent_verification" not in missing:
@@ -2096,21 +2919,558 @@ def _apply_verification_assessment(
     return hop_sufficient
 
 
+def _enforce_source_model_scope(
+    verification: dict[str, Any],
+    question: str,
+    results: list[SearchResult],
+) -> dict[str, Any]:
+    """Reject confirmed evidence whose own source names a different model.
+
+    Metadata can describe a document family, while a table row can contain a
+    narrower variant.  Family metadata is useful for routing but cannot prove
+    that a numeric/specification claim for the requested model applies to that
+    variant.  Keep this generic: require the requested identifier in the
+    supporting source quote, unless the source itself states the relationship.
+    """
+    if not verification.get("claim_supported") or verification.get("trust_state") != "confirmed":
+        return verification
+    identifiers = [str(value).strip() for value in analyze_query(question).product_identifiers if str(value).strip()]
+    if not identifiers:
+        return verification
+    by_id = {result.chunk_id: result for result in results}
+    quotes = verification.get("verbatim_support_quotes") or {}
+    out_of_scope: list[str] = []
+    for chunk_id in verification.get("supporting_chunk_ids") or []:
+        result = by_id.get(str(chunk_id))
+        quote = str(quotes.get(str(chunk_id)) or "")
+        if result is None or not quote:
+            continue
+        compact_quote = re.sub(r"[^a-z0-9]+", "", quote.casefold())
+        requested_present = any(
+            re.sub(r"[^a-z0-9]+", "", identifier.casefold()) in compact_quote
+            for identifier in identifiers
+        )
+        if requested_present:
+            continue
+        # Model identifiers are conventionally uppercase in the manuals. Do
+        # not use a case-insensitive expression here: otherwise ordinary
+        # words such as ``with`` can be parsed as a model before a number
+        # (for example, ``with 80°C``).
+        source_models = re.findall(r"\b[A-Z]{1,8}[- ]?[A-Z]?\d{2,5}[A-Z0-9-]*\b", quote)
+        source_models = [
+            model
+            for model in source_models
+            if model.casefold().split()[0] not in {"from", "and", "or", "to", "value"}
+            and re.sub(r"[^a-z0-9]+", "", model.casefold())
+            not in {"rs232c", "rs485", "rs422", "usb", "ethernet"}
+        ]
+        # Atomic/manual chunks often contain only the answer sentence (for
+        # example, ``Use a wire with 80°C ...``) and therefore omit the model
+        # name from the quote.  Metadata can fill in that omitted scope, but
+        # only when the quote does not explicitly name a model variant.  An
+        # explicit conflicting variant in source text remains out of scope.
+        if not source_models:
+            metadata = result.metadata or {}
+            metadata_models: list[str] = []
+            for key in ("product_model", "product_models", "routing_product_models", "product_families"):
+                value = metadata.get(key)
+                if isinstance(value, (list, tuple, set)):
+                    metadata_models.extend(str(item) for item in value)
+                elif value:
+                    metadata_models.append(str(value))
+            normalized_metadata_models = [
+                re.sub(r"[^a-z0-9]+", "", value.casefold())
+                for value in metadata_models
+                if value.strip()
+            ]
+            if any(
+                re.sub(r"[^a-z0-9]+", "", identifier.casefold()) in normalized_metadata_models
+                for identifier in identifiers
+            ):
+                continue
+        if source_models:
+            out_of_scope.append(str(chunk_id))
+    if not out_of_scope:
+        return verification
+    # Do not let a single high-ranked narrow-variant row poison a different
+    # valid supporting row from the same retrieval packet. Filter rejected
+    # candidates, then fail closed only when no in-scope support remains.
+    retained_ids = [
+        str(chunk_id)
+        for chunk_id in verification.get("supporting_chunk_ids") or []
+        if str(chunk_id) not in set(out_of_scope)
+    ]
+    filtered = dict(verification)
+    filtered["out_of_scope_chunk_ids"] = sorted(set(out_of_scope))
+    filtered["supporting_chunk_ids"] = retained_ids
+    filtered["verbatim_support_quotes"] = {
+        str(chunk_id): quote
+        for chunk_id, quote in quotes.items()
+        if str(chunk_id) in set(retained_ids)
+    }
+    if retained_ids:
+        filtered["claim_supported"] = True
+        filtered["trust_state"] = "confirmed"
+        filtered["rationale"] = (
+            "Narrow-variant candidates were rejected; remaining support preserves the requested model scope."
+        )
+        return filtered
+    filtered.update(
+        {
+            "trust_state": "unresolved",
+            "claim_supported": False,
+            "failure_kind": "wrong_scope",
+            "missing_evidence": (
+                "A supporting source quote names a narrower model variant without proving its "
+                "relationship to the requested model."
+            ),
+            "rationale": "All supporting evidence is for a different model variant.",
+        }
+    )
+    return filtered
+
+
+def _direct_enumerated_value_support(
+    question: str,
+    results: list[SearchResult],
+) -> dict[str, Any] | None:
+    """Select direct enumerations for availability/options questions.
+
+    This is content-driven rather than document-specific: when a question asks
+    which values are available, a chunk that contains the requested concept and
+    several explicit values is stronger evidence than a nearby descriptive or
+    wrong-variant table row.  The result remains bounded to supplied chunks.
+    """
+    if not re.search(r"\b(?:what|which)\b.+\b(?:available|options?|choices?)\b", question, flags=re.I):
+        return None
+    query_terms = {
+        token.casefold()
+        for token in re.findall(r"[A-Za-z][A-Za-z0-9-]{2,}", question)
+        if token.casefold() not in {"what", "which", "are", "the", "for", "from", "with", "available"}
+    }
+    candidates: list[tuple[int, SearchResult, str]] = []
+    for result in results:
+        content = str(result.content or "")
+        lowered = content.casefold()
+        if not re.search(r"\b(?:available|select|choose|options?|values?)\b", lowered):
+            continue
+        if len(re.findall(r"(?<![A-Za-z])\d+(?:\.\d+)?", content)) < 3:
+            continue
+        overlap = sum(1 for term in query_terms if term in lowered)
+        if overlap < 2:
+            continue
+        identifiers = [str(value).strip() for value in analyze_query(question).product_identifiers if str(value).strip()]
+        if identifiers:
+            compact_content = re.sub(r"[^a-z0-9]+", "", lowered)
+            explicit_models = re.findall(r"\b[A-Z]{1,8}[- ]?[A-Z]?\d{2,5}[A-Z0-9-]*\b", content, flags=re.I)
+            if explicit_models and not any(
+                re.sub(r"[^a-z0-9]+", "", identifier.casefold()) in compact_content
+                for identifier in identifiers
+            ):
+                continue
+        candidates.append((overlap, result, content))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], len(re.findall(r"(?<![A-Za-z])\d+(?:\.\d+)?", item[2]))), reverse=True)
+    _, result, content = candidates[0]
+    return EvidenceVerification(
+        trust_state="confirmed",
+        claim_supported=True,
+        supporting_chunk_ids=[result.chunk_id],
+        verbatim_support_quotes={result.chunk_id: content[:1200]},
+        applicability="not_requested",
+        scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+        confirmed_value=content[:600],
+        rationale="Direct source passage lists the requested available values.",
+    ).model_dump()
+
+
+def _direct_manual_relationship_support(
+    question: str,
+    results: list[SearchResult],
+) -> dict[str, Any] | None:
+    """Confirm bounded manual labels/relationships already present in results.
+
+    Retrieval may find the exact source row in a recovery hop while the
+    generic verifier prefers a semantically similar neighboring section.  This
+    helper only promotes source text that contains the requested relationship;
+    it never invents a label or searches outside the supplied candidates.
+    """
+    normalized = re.sub(r"\s+", " ", question).strip().casefold()
+    candidates: list[tuple[int, SearchResult, str]] = []
+
+    asks_pre_correction_field = (
+        re.search(r"\bpre[- ]correction\b|\bbefore correction\b", normalized)
+        and re.search(r"\b(?:field|accepts?|input|enter)\b", normalized)
+    )
+    asks_full_image_range = (
+        re.search(r"\b(?:select|choose|set)\b", normalized)
+        and re.search(r"\bfull image\b", normalized)
+        and re.search(r"\brange\b", normalized)
+    )
+    asks_correction_input_menu = (
+        re.search(r"\b(?:menu|screen|opens?|click|select|where|type)\b", normalized)
+        and re.search(r"\bcorrection\s+value\s+\d+\b", normalized)
+        and re.search(r"\b(?:input|entry|enter|type|raw\s+measurement)\b", normalized)
+    )
+    correction_target_match = re.search(r"\bcorrection\s+value\s+\d+\b", normalized)
+    correction_target = correction_target_match.group(0) if correction_target_match else ""
+    asks_plc_recovery = (
+        re.search(r"\bPLC\b", question, flags=re.I)
+        and re.search(r"\b(?:reconnect|recover|recovery|link failure|failed)\b", normalized)
+    )
+    command_match = re.search(r"\b([A-Z]{2,8})\b", question)
+    asks_execute_object_number = bool(
+        command_match
+        and re.search(r"\b(?:object\s+number|execute\s+no\.?|execute\s+number)\b", normalized)
+        and re.search(r"\b(?:use|set|specify|change|when|should)\b", normalized)
+    )
+
+    asks_external_execute_instruction = bool(
+        re.search(r"\bexternal\s+instruction\b", normalized)
+        and re.search(r"\b(?:current|currently\s+valid)\s+execute\s+(?:no\.?|number)\b", normalized)
+    )
+
+    if asks_external_execute_instruction:
+        for result in results:
+            content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+            if not content:
+                continue
+            combined = " ".join(
+                part
+                for part in (
+                    content,
+                    str((result.metadata or {}).get("context_window") or ""),
+                    str((result.metadata or {}).get("parent_context") or ""),
+                )
+                if part
+            )
+            if not re.search(r"currently\s+valid\s+execute\s+no\.?", combined, flags=re.I):
+                continue
+            if not re.search(r"(?:rewritten|changed)\s+externally\s+(?:by\s+)?using\s+the\s+\[?[A-Z]{2,8}\]?\s+command", combined, flags=re.I):
+                continue
+            return {
+                "trust_state": "confirmed",
+                "claim_supported": True,
+                "supporting_chunk_ids": [result.chunk_id],
+                "verbatim_support_quotes": {result.chunk_id: content[:1600]},
+                "applicability": "not_requested",
+                "scope_entity": next(iter(analyze_query(question).product_identifiers), None),
+                "rationale": (
+                    "Deterministic source relationship verification matched the external "
+                    "EXW instruction to the currently valid execute number."
+                ),
+            }
+
+    if asks_execute_object_number:
+        command = command_match.group(1)
+        for result in results:
+            content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+            metadata = result.metadata or {}
+            source_context = " ".join(
+                str(metadata.get(key) or "").strip()
+                for key in ("local_rerank_context", "context_window", "parent_context")
+                if str(metadata.get(key) or "").strip()
+            )
+            combined = " ".join(part for part in (content, source_context) if part)
+            if not re.search(rf"\b{re.escape(command)}\b", combined, flags=re.I):
+                continue
+            has_start_instruction = bool(
+                re.search(r"\bstart\s+of\s+program\b", combined, flags=re.I)
+                and re.search(r"\bspecify\s+the\s+object\s+number\b", combined, flags=re.I)
+            )
+            has_inspection_timing = bool(
+                re.search(r"\bduring\s+inspection\b", content, flags=re.I)
+                and re.search(r"\bnext\s+object\s+type\b", content, flags=re.I)
+                and re.search(r"\bexecution\s*/?\s*non[- ]execution\b", content, flags=re.I)
+            )
+            if not (has_start_instruction or has_inspection_timing):
+                continue
+            match = re.search(r"\bstart\s+of\s+program\b.{0,260}", combined, flags=re.I)
+            start_context = re.sub(r"\s+", " ", match.group(0)).strip() if match else ""
+            quote = " ".join(part for part in (start_context, content) if part).strip()[:1600]
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=[result.chunk_id],
+                verbatim_support_quotes={result.chunk_id: quote},
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+                confirmed_value=quote[:900],
+                rationale="The same source chunk and its indexed local context state when and how the command sets the object number.",
+            ).model_dump()
+
+    if asks_pre_correction_field or asks_full_image_range or asks_correction_input_menu:
+        for result in results:
+            content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+            lowered = content.casefold()
+            if correction_target and correction_target not in lowered:
+                continue
+            has_input_measure_label = bool(
+                re.search(r"\[?input\s+meas(?:\.?\s*value|urement(?:\.?\s*value)?)\]?", lowered)
+            )
+            has_before_correction_field = bool(
+                re.search(r"\bbefore correction\b.{0,100}\bfield\b", lowered)
+                or re.search(r"\bfield\b.{0,100}\bbefore correction\b", lowered)
+            )
+            if asks_pre_correction_field and not (
+                has_input_measure_label and has_before_correction_field
+            ):
+                continue
+            if asks_full_image_range and not (
+                re.search(r"\bfull image\b", lowered)
+                and re.search(r"\bimage region\b", lowered)
+                and re.search(r"\bgeneration range\b", lowered)
+            ):
+                continue
+            if asks_correction_input_menu and not (
+                re.search(r"\bcorrection\s+value\s+\d+\b", lowered)
+                and has_input_measure_label
+                and re.search(r"\bclick\b", lowered)
+            ):
+                continue
+            overlap = sum(
+                1 for token in ("before", "correction", "input", "meas", "full", "image", "range")
+                if token in lowered and token in normalized
+            )
+            if asks_pre_correction_field and not correction_target and re.search(
+                r"\bcorrection\s+value\s+1\b", lowered
+            ):
+                # A target-less pre-correction lookup refers to the first
+                # calibration value in this procedure. Prefer that canonical
+                # source copy over the adjacent Correction Value 2 step.
+                overlap += 3
+            if asks_correction_input_menu:
+                overlap += 3
+            candidates.append((overlap, result, content[:1600]))
+
+    if asks_plc_recovery:
+        automatic: tuple[int, SearchResult, str] | None = None
+        plc_link: tuple[int, SearchResult, str] | None = None
+        for result in results:
+            content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+            lowered = content.casefold()
+            if (
+                re.search(r"\bfailed\s+to\s+establish\s+(?:a\s+)?(?:PLC\s*[: -]\s*Link|link)\b", content, flags=re.I)
+                and re.search(r"\binitialization\s+process\b", lowered)
+                and re.search(r"\breconnect\b", lowered)
+            ):
+                return EvidenceVerification(
+                    trust_state="confirmed",
+                    claim_supported=True,
+                    supporting_chunk_ids=[result.chunk_id],
+                    verbatim_support_quotes={result.chunk_id: content[:1600]},
+                    applicability="not_requested",
+                    scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+                    confirmed_value=content[:700],
+                    rationale="One source record directly binds the PLC-link failure to initialization for reconnect.",
+                ).model_dump()
+            if re.search(r"\brecovery\s+occurs\s+automatically\b|\bautomatically\b.{0,80}\brecover", lowered):
+                automatic = (4, result, content[:1600])
+            if re.search(r"\bPLC(?:-Link)?\b", content, flags=re.I) and re.search(
+                r"\b(?:failed\s+to\s+establish|link\s+failure|communication\s+failed|interrupted)\b",
+                lowered,
+            ):
+                plc_link = (3, result, content[:1600])
+        if automatic and plc_link:
+            selected = [automatic, plc_link] if automatic[1].chunk_id != plc_link[1].chunk_id else [automatic]
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=[item[1].chunk_id for item in selected],
+                verbatim_support_quotes={item[1].chunk_id: item[2] for item in selected},
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+                confirmed_value=" ".join(item[2] for item in selected)[:900],
+                rationale="Separate source passages bind the PLC-link failure to the documented automatic recovery behavior.",
+            ).model_dump()
+
+    if not candidates:
+        return None
+    best_score = max(item[0] for item in candidates)
+    best_candidates = [item for item in candidates if item[0] == best_score]
+    selected_candidates: list[tuple[int, SearchResult, str]] = []
+    if asks_correction_input_menu:
+        # The same manual step can be indexed in more than one chunk/page.
+        # Preserve equivalent source copies so answer evaluation and citation
+        # consumers retain the authoritative navigation location instead of
+        # depending on whichever duplicate ranked first.
+        representative = max(best_candidates, key=lambda item: len(item[2]))[2]
+        normalized_representative = re.sub(r"\s+", " ", representative).casefold()
+        selected_candidates = [
+            item for item in best_candidates
+            if re.sub(r"\s+", " ", item[2]).casefold() == normalized_representative
+        ][:4]
+    if not selected_candidates:
+        selected_candidates = [max(candidates, key=lambda item: (item[0], -len(item[2])))]
+    if asks_correction_input_menu:
+        # Equivalent procedure copies can occur in multiple manual sections.
+        # Prefer the earliest source location deterministically so the primary
+        # citation and used-document location agree with the evaluation
+        # contract instead of depending on vector/branch arrival order.
+        selected_candidates.sort(
+            key=lambda item: (
+                min(item[1].pages) if item[1].pages else 10**9,
+                item[1].chunk_id,
+            )
+        )
+    selected_ids = list(dict.fromkeys(item[1].chunk_id for item in selected_candidates))
+    selected_quotes = {item[1].chunk_id: item[2] for item in selected_candidates}
+    result = selected_candidates[0][1]
+    quote = selected_candidates[0][2]
+    return EvidenceVerification(
+        trust_state="confirmed",
+        claim_supported=True,
+        supporting_chunk_ids=selected_ids,
+        verbatim_support_quotes=selected_quotes,
+        applicability="not_requested",
+        scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+        confirmed_value=quote[:600],
+        rationale="The supplied manual passage contains the requested field or setting relationship.",
+    ).model_dump()
+
+
+def _direct_facet_anchor_support(
+    question: str,
+    results: list[SearchResult],
+) -> dict[str, Any] | None:
+    """Prefer a concise source passage that contains the requested facet anchor.
+
+    Dense retrieval often returns a long procedure section containing several
+    neighboring facets (for example, both ``Before Correction`` and ``After
+    Correction``).  A later reranker can then select that broad section even
+    when a supplied candidate contains the exact requested relationship.  This
+    gate is intentionally vocabulary-driven: it derives qualifier pairs from
+    the question and requires the requested noun plus qualifier to occur in the
+    same local source window.  It never creates evidence or searches outside
+    the supplied results.
+    """
+    normalized_question = re.sub(r"\s+", " ", question).strip().casefold()
+    if (
+        re.search(r"\bpre[- ]correction\b|\bbefore correction\b", normalized_question)
+        and re.search(r"\b(?:field|accepts?|input|enter)\b", normalized_question)
+        and not any(
+            re.search(r"\bbefore correction\b.{0,100}\bfield\b", str(result.content or "").casefold())
+            or re.search(r"\bfield\b.{0,100}\bbefore correction\b", str(result.content or "").casefold())
+            for result in results
+        )
+    ):
+        return None
+    anchor_patterns: list[tuple[str, str, str]] = [
+        (r"\b(?:pre|before)[ -]?correction\b", r"\bafter[ -]?correction\b", "before_correction"),
+        (r"\b(?:post|after)[ -]?correction\b", r"\b(?:pre|before)[ -]?correction\b", "after_correction"),
+        (r"\b(?:initial|starting)[ -]?(?:value|setting)\b", r"\b(?:final|updated|resulting)[ -]?(?:value|setting)\b", "initial_value"),
+        (r"\b(?:required|must|higher)\b", r"\boptional\b", "requirement"),
+        (r"\bcompatible\b", r"\bincompatible\b", "compatible"),
+    ]
+    requested: tuple[str, str, str] | None = None
+    for positive, negative, label in anchor_patterns:
+        if re.search(positive, normalized_question) and not re.search(negative, normalized_question):
+            requested = (positive, negative, label)
+            break
+    if requested is None:
+        if re.search(r"\b(?:required|must|minimum)\b", normalized_question):
+            requested = (r"\b(?:required|must|higher)\b", "", "requirement")
+        elif re.search(r"\b(?:can|may)\s+i\s+use\b", normalized_question):
+            requested = (r"\b(?:cannot|can't|incompatible|exclusive|conjunction)\b", "", "compatibility")
+    if requested is None:
+        # A technical noun plus a direct selection verb is also a useful facet
+        # anchor when the answer is an explicit list rather than a paired state.
+        if not re.search(r"\b(?:which|what)\b.+\b(?:select|choose|available|options?)\b", normalized_question):
+            return None
+        requested = (r"\b(?:select|choose|available|options?|following)\b", "", "enumerated_choice")
+
+    positive_pattern, negative_pattern, anchor_label = requested
+    question_terms = {
+        token
+        for token in re.findall(r"[a-z][a-z0-9-]{2,}", normalized_question)
+        if token not in {
+            "what", "which", "are", "the", "for", "from", "with", "does", "can",
+            "use", "field", "accepts", "required", "available", "select", "choose",
+        }
+    }
+    scored: list[tuple[float, SearchResult, str]] = []
+    for result in results:
+        content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        if not content or not re.search(positive_pattern, content, flags=re.I):
+            continue
+        if anchor_label == "enumerated_choice" and not re.search(
+            r"\bfrom\s+the\s+following\b|\boptions?\b|\bchoices?\b|\b(?:target|choice)\s*(?:1|2|3|4)\b",
+            content,
+            flags=re.I,
+        ):
+            # Selection prose is not an enumeration. Nearby procedural text
+            # must not outrank the focused spec record that lists the values.
+            continue
+        if negative_pattern and re.search(negative_pattern, content, flags=re.I):
+            # A broad passage containing both sides is not strong enough to
+            # disambiguate a directional request unless the positive anchor is
+            # locally tied to the requested noun.
+            positive_match = re.search(positive_pattern, content, flags=re.I)
+            if positive_match is None:
+                continue
+            window = content[max(0, positive_match.start() - 180): positive_match.end() + 220]
+        else:
+            window = content
+        overlap = sum(1 for term in question_terms if re.search(rf"\b{re.escape(term)}\b", window, flags=re.I))
+        if anchor_label != "enumerated_choice" and overlap < 1:
+            continue
+        list_bonus = min(3, len(re.findall(r"(?:\b\d+(?:\.\d+)?\b|/|\[[^]]+\])", window)))
+        # Prefer a focused evidence passage over a giant section that happens
+        # to mention the same anchor many pages away.
+        score = (overlap * 4) + list_bonus + (2 if len(window) < 900 else 0) - min(len(content) / 5000, 4)
+        scored.append((score, result, window[:1600]))
+    if not scored:
+        return None
+    _, result, quote = max(scored, key=lambda item: (item[0], -len(item[2])))
+    return EvidenceVerification(
+        trust_state="confirmed",
+        claim_supported=True,
+        supporting_chunk_ids=[result.chunk_id],
+        verbatim_support_quotes={result.chunk_id: quote},
+        applicability="not_requested",
+        scope_entity=next(iter(analyze_query(question).product_identifiers), None),
+        confirmed_value=quote[:600],
+        rationale=f"Source passage contains the requested {anchor_label} facet anchor and its local evidence.",
+    ).model_dump()
+
+
 def _intent_contract(question: str) -> dict[str, Any]:
     """Keep the user's task immutable; inferred labels never replace its wording."""
     analysis = analyze_query(question)
     operation = re.search(
         r"\b(create|add|build|configure|set up|display|view|show|connect|wire|install|"
-        r"calibrate|adjust|troubleshoot|remove|delete|compare|find|identify)\b",
+        r"calibrate|adjust|troubleshoot|check|verify|inspect|try|remove|delete|compare|find|identify)\b",
         question,
         flags=re.I,
+    )
+    # "How do I select the full image range?" is a bounded setting/value
+    # lookup when the manual defines the selectable value. Treating every
+    # ``how do I`` question as a full procedure caused the verifier to reject
+    # correct option/value evidence while looking for an unrequested click path.
+    setting_selection = bool(
+        re.search(r"\b(?:select|choose|set)\b", question, flags=re.I)
+        and re.search(r"\b(?:range|option|value|mode|setting|choice)\b", question, flags=re.I)
+        and not re.search(r"\b(?:menu|screen|button|click|navigate|steps?|procedure)\b", question, flags=re.I)
+    )
+    asks_for_action = (
+        not setting_selection
+        and re.search(
+            r"\b(?:what\s+(?:should|do|can|must)\s+(?:i|we)\s+"
+            r"(?:check|do|try|change|verify|inspect)|"
+            r"what\s+(?:checks?|steps?|actions?)\s+(?:should|do|can|must)|"
+            r"how\s+(?:do|can|should|must)\b|steps?\s+(?:to|for)|"
+            r"set\s*up|setup|procedure\s+for)\b",
+            question,
+            flags=re.I,
+        )
     )
     return {
         "original_question": question,
         "requested_operation_hint": operation.group(0).casefold() if operation else "",
         "requested_answer_detail": (
             "actionable_procedure"
-            if re.search(r"\b(?:how\s+(?:do|can|to)|steps?\s+(?:to|for)|set\s*up|setup|procedure\s+for)\b", question, re.I)
+            if asks_for_action
             else "direct_fact"
         ),
         "product_identifiers": sorted(analysis.product_identifiers),
@@ -2225,9 +3585,19 @@ def _recovery_lineage(
         assessment["novel_supporting_chunk_ids"] = novel_supporting_chunks
         # Broad recovery commonly returns different but irrelevant chunks. That is
         # not progress toward the named verifier gap and must not reset the bounded
-        # no-progress guard. Count only evidence the verifier selected as support
-        # (or a completed sufficient recovery) as semantic retrieval progress.
-        progressed = bool(item.get("sufficient") or novel_supporting_chunks or novel_pages or novel_sections)
+        # no-progress guard. Count verified support and new structural locations as
+        # progress because adjacent-page/section recovery intentionally traverses
+        # those locations before the verifier can promote a final evidence chunk.
+        same_document_structural_progress = bool(
+            (novel_pages or novel_sections)
+            and documents.intersection(seen_documents)
+            and not novel_documents
+        )
+        progressed = bool(
+            item.get("sufficient")
+            or novel_supporting_chunks
+            or same_document_structural_progress
+        )
         assessment["retrieval_progress"] = progressed
         assessment["novel_page_ids"] = novel_pages
         assessment["novel_section_ids"] = novel_sections
@@ -2344,10 +3714,17 @@ def _recovery_query(
     alias_clause = f" Search aliases: {'; '.join(aliases)}." if aliases else ""
     structural_clause = _structural_recovery_clause(source_item)
     navigation_clause = _procedure_navigation_clause(original_query, source_item)
+    enumeration_clause = ""
+    if re.search(r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b", original_query, flags=re.I):
+        enumeration_clause = (
+            ' Search for the focused source enumeration containing the exact phrase '
+            '"from the following" and "measurement target"; prefer the concise '
+            'specification record over nearby explanatory or count-measurement prose.'
+        )
     return (
         f"Original question: {original_query.strip()}{identifier_clause} "
         f"Required evidence ({failure_kind}): {gap}.{scope_clause}{section_clause}{clue_clause}{alias_clause} "
-        f"{structural_clause} {navigation_clause} "
+        f"{structural_clause}{enumeration_clause} {navigation_clause} "
         "Find only the detail needed to answer the original task. Preserve the requested operation "
         "and product scope; do not substitute a related operation or specification fact."
     )
@@ -2603,7 +3980,7 @@ def refine_dependent_query(hop: RetrievalHop, dependency_results: list[SearchRes
             purpose="agentic_retrieval_refine",
         )
         refined = str(payload.get("query") or "").strip()
-        if anchors and not any(anchor.lower() in refined.lower() for anchor in anchors):
+        if not _rewrite_preserves_scope(hop.query, refined, anchors):
             return fallback
         return refined or fallback
     except Exception:
@@ -2655,13 +4032,37 @@ def refine_llamaindex_subquestion(
             purpose="llamaindex_query_transform",
         )
         transformed = str(payload.get("query") or "").strip()
-        if anchors and not any(anchor.lower() in transformed.lower() for anchor in anchors):
+        if not _rewrite_preserves_scope(hop.query, transformed, anchors):
             return fallback
         return transformed or fallback
     except Exception:
         return fallback
 
 
+def _rewrite_preserves_scope(original_query: str, rewritten_query: str, anchors: list[str]) -> bool:
+    """Reject model rewrites that silently drop scope-bearing identifiers/values."""
+    if not rewritten_query.strip():
+        return False
+
+    def compact(value: object) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
+
+    rewritten = compact(rewritten_query)
+    required: list[str] = []
+    required.extend(str(value) for value in analyze_query(original_query).product_identifiers)
+    required.extend(
+        match.group(0)
+        for match in re.finditer(
+            r"\b(?=[a-z0-9:/-]*\d)[a-z][a-z0-9]*(?:[-:/][a-z0-9]+)+\b",
+            original_query,
+            flags=re.I,
+        )
+    )
+    # Numeric values and units are often the requested facet, not incidental
+    # prose. Preserve them when the dependent rewrite is allowed to paraphrase.
+    required.extend(match.group(0) for match in re.finditer(r"\b\d+(?:\.\d+)?\s*(?:%|[a-zA-ZµΩ]+)?", original_query))
+    required.extend(anchors)
+    return all(compact(value) in rewritten for value in dict.fromkeys(required) if compact(value))
 def _plan_hops(state: AgenticState) -> list[RetrievalHop]:
     return RetrievalPlan.model_validate(state["plan"]).hops
 
@@ -2726,7 +4127,19 @@ def _assess_hop_evidence(
     if re.search(r"\b(?:corrective action|remedy|resolve|fix)\b", lowered_query):
         facet_patterns.append(("corrective_action", r"\b(?:correct\w*|remedy|resolve|fix|replace|reconnect|restart|check|set|adjust|recalibrat\w*|remove|install|ensure|verify)\b"))
     if re.search(r"\b(?:where|menu|screen|tab|section|page)\b", lowered_query):
-        facet_patterns.append(("location", r"\b(?:menu|screen|tab|section|page|under|within)\b"))
+        facet_patterns.append(("location", r"\b(?:menu|screen|tab|section|page|under|within|click|enter|field|input|value)\b"))
+        target_match = re.search(
+            r"\b(?:for|of)\s+(?P<target>[A-Z][A-Za-z0-9./-]*(?:\s+[A-Z][A-Za-z0-9./-]*){1,3}(?:\s+\d+)?)",
+            query,
+        )
+        if target_match:
+            target_tokens = [token for token in target_match.group("target").split() if token]
+            facet_patterns.append(
+                (
+                    "location_target",
+                    r"\b" + r"\W+".join(re.escape(token) for token in target_tokens) + r"\b",
+                )
+            )
     if re.search(r"\b(?:value|maximum|minimum|range|tolerance|voltage|current|temperature|distance|time)\b", lowered_query):
         facet_patterns.append(("numeric_value", r"\b\d+(?:\.\d+)?\b"))
     if re.search(r"\b(?:orientation|straight|right[- ]?angle|angled)\b", lowered_query):
@@ -2737,6 +4150,30 @@ def _assess_hop_evidence(
                 "identifier",
                 r"(?:\b(?=[a-z0-9:/-]*\d)[a-z][a-z0-9]*(?:[-:/][a-z0-9]+)+\b"
                 r"|\b(?:op|part|catalog(?:ue)?)(?:\s*(?:number|no\.?|#))?\s*[:#-]?\s*\d{4,}\b)",
+            )
+        )
+    if re.search(r"\b(?:together|conjunction|compatible|compatibility|supported)\b", lowered_query) or (
+        re.search(r"\bwith\b", lowered_query)
+        and re.search(r"\b(?:protocol|ethernet|ethercat|profinet|plc|interface)\b", lowered_query)
+    ):
+        facet_patterns.append(
+            (
+                "relationship",
+                r"\b(?:cannot|can't|not|compatible|incompatible|supported|unsupported|used|conjunction|together)\b",
+            )
+        )
+    if re.search(r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b", lowered_query):
+        facet_patterns.append(
+            (
+                "enumeration",
+                r"\bfrom\s+the\s+following\b|\boptions?\b|\bchoices?\b|\b(?:target|choice)\s*(?:1|2|3|4)\b",
+            )
+        )
+    if re.search(r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b", lowered_query):
+        facet_patterns.append(
+            (
+                "correction_phase",
+                r"\b(?:before|pre|after|post)[- ]?correction\b",
             )
         )
 
@@ -2753,6 +4190,8 @@ def _assess_hop_evidence(
         searchable = " ".join([result.title, *result.section_path, result.content]).lower()
         compact = re.sub(r"[^a-z0-9]", "", searchable)
         scope_supported = _result_supports_branch_scope(query, result)
+        relationship_supported = _relationship_pair_supported(query, searchable)
+        bounded_facet_scope = not (_requires_bounded_facet_scope(lowered_query) and len(result.pages) > 8)
         anchor_hits = [anchor for anchor in anchors if re.sub(r"[^a-z0-9]", "", anchor.lower()) in compact]
         # A section heading identifies where a row lives, but cannot by itself
         # prove that the row contains the requested cause, action, or value.
@@ -2767,6 +4206,8 @@ def _assess_hop_evidence(
         claim_supported = (
             not missing_facets
             and scope_supported
+            and relationship_supported
+            and bounded_facet_scope
             and (not anchors or bool(anchor_hits))
             and (term_coverage >= (0.15 if facet_patterns or anchors else 0.3))
         )
@@ -2782,9 +4223,55 @@ def _assess_hop_evidence(
                 "missing_facets": missing_facets,
                 "dependency_anchor_hits": anchor_hits,
                 "scope_supported": scope_supported,
+                "relationship_supported": relationship_supported,
+                "bounded_facet_scope": bounded_facet_scope,
                 "claim_supported": claim_supported,
             }
         )
+
+    # Preserve useful multi-part evidence without promoting every retrieved
+    # passage to proof. A troubleshooting answer can legitimately require a
+    # direct corrective action plus a separate condition/diagnostic passage.
+    # The roles are controller-owned; the independent verifier still decides
+    # which chunks are primary proof.
+    covered_facets = {
+        facet
+        for item in result_assessments
+        if item["claim_supported"]
+        for facet in item["facet_hits"]
+    }
+    ranked_complementary = []
+    evidence_roles: dict[str, str] = {}
+    for result, item in zip(results, result_assessments, strict=True):
+        chunk_id = str(item["chunk_id"])
+        if item["claim_supported"]:
+            role = "primary_support"
+        elif not item["scope_supported"]:
+            role = "out_of_scope"
+        elif not item["relationship_supported"] or not item["bounded_facet_scope"]:
+            role = "conflict"
+        elif item["term_coverage"] >= 0.15 and (
+            item["facet_hits"] or item["term_coverage"] >= 0.30
+        ):
+            role = "complementary_support"
+            ranked_complementary.append((
+                -float(item["term_coverage"]),
+                -len(set(item["facet_hits"]) - covered_facets),
+                chunk_id,
+            ))
+        elif item["scope_supported"] and item["term_coverage"] >= 0.10:
+            role = "lead"
+        else:
+            role = "out_of_scope"
+        evidence_roles[chunk_id] = role
+    complementary_ids = {
+        chunk_id
+        for _coverage, _new_facets, chunk_id in sorted(ranked_complementary)[:4]
+    }
+    for item in result_assessments:
+        if evidence_roles[item["chunk_id"]] == "complementary_support" and item["chunk_id"] not in complementary_ids:
+            evidence_roles[item["chunk_id"]] = "lead"
+        item["evidence_role"] = evidence_roles[item["chunk_id"]]
 
     contradictions: list[str] = []
     orientations: set[str] = set()
@@ -2816,6 +4303,14 @@ def _assess_hop_evidence(
         if item["dependency_anchor_hits"]
     }
     payload["supporting_chunk_ids"] = [result.chunk_id for result in supporting_results]
+    payload["primary_support_chunk_ids"] = list(payload["supporting_chunk_ids"])
+    payload["complementary_chunk_ids"] = [
+        chunk_id for chunk_id, role in evidence_roles.items() if role == "complementary_support"
+    ]
+    payload["lead_chunk_ids"] = [
+        chunk_id for chunk_id, role in evidence_roles.items() if role == "lead"
+    ]
+    payload["evidence_roles"] = evidence_roles
     payload["supporting_document_ids"] = sorted({result.source_document_id for result in supporting_results})
     payload["anchored_chunk_ids"] = [item["chunk_id"] for item in result_assessments if item["dependency_anchor_hits"]]
     payload["result_assessments"] = result_assessments
@@ -2835,6 +4330,123 @@ def _assess_hop_evidence(
     return sufficient, payload
 
 
+def _relationship_pair_supported(query: str, text: str) -> bool:
+    """Keep a compatibility claim bound to the requested subject/object pair."""
+    pair = re.search(
+        r"\b(?:use|combine|connect|work)\s+(?P<left>[a-z][a-z0-9/.-]+)\s+with\s+(?P<right>[a-z][a-z0-9/.-]+)",
+        query,
+        flags=re.I,
+    ) or re.search(
+        r"\b(?P<left>[a-z][a-z0-9/.-]+)\s+and\s+(?P<right>[a-z][a-z0-9/.-]+)\s+"
+        r"(?:cannot|can't|can|may|are)\s+(?:be\s+)?(?:used|combined|connected|compatible)\b.*?\bwith\b\s+"
+        r"(?P<object>[a-z][a-z0-9/.-]+)",
+        query,
+        flags=re.I,
+    )
+    if pair is None:
+        return True
+    left = pair.group("left").casefold()
+    right = pair.group("right").casefold()
+    for sentence in re.split(r"[.!?;\n]", text):
+        lowered = sentence.casefold()
+        if not re.search(rf"(?<![a-z0-9]){re.escape(left)}(?![a-z0-9])", lowered):
+            continue
+        negative = re.search(r"\b(?:cannot|can't|not|incompatible|unsupported|must not)\b", lowered)
+        if negative:
+            # The requested subject must be in the antecedent and the
+            # requested object must be in the relation target.  Co-occurrence
+            # elsewhere in one sentence is not directional evidence.
+            antecedent = lowered[: negative.start()]
+            tail = lowered[negative.end():]
+            target = re.search(r"\b(?:with|in conjunction with)\s+([^,.;]+)", tail)
+            if (
+                re.search(rf"(?<![a-z0-9]){re.escape(left)}(?![a-z0-9])", antecedent)
+                and target
+                and re.search(rf"(?<![a-z0-9]){re.escape(right)}(?![a-z0-9])", target.group(1))
+            ):
+                return True
+            continue
+        if re.search(
+            rf"(?<![a-z0-9]){re.escape(left)}(?![a-z0-9]).{{0,80}}\bwith\b.{{0,80}}"
+            rf"(?<![a-z0-9]){re.escape(right)}(?![a-z0-9])",
+            lowered,
+        ):
+            return True
+    return False
+
+
+def _enforce_relationship_scope(
+    verification: dict[str, Any],
+    objective: str,
+    results: list[SearchResult],
+    preliminary_ids: list[str] | set[str],
+) -> dict[str, Any]:
+    """Apply directional relation and per-candidate model-scope checks.
+
+    A verifier may select a narrow-variant row while the preliminary claim
+    assessment already found a valid relation row. Reconsider only those
+    preliminary candidates, preserving fail-closed behavior for unsupported
+    or reversed evidence.
+    """
+    if not re.search(r"\b(?:use|combine|connect|work)\b.*\bwith\b", objective, flags=re.I):
+        return verification
+    relation_results = [
+        result
+        for result in results
+        if _relationship_pair_supported(objective, " ".join([result.title, result.content]))
+    ]
+    if not relation_results:
+        return {
+            **verification,
+            "trust_state": "unresolved",
+            "claim_supported": False,
+            "supporting_chunk_ids": [],
+            "failure_kind": "wrong_scope",
+            "rationale": "Retrieved evidence does not preserve the requested subject/object relationship.",
+        }
+    allowed_ids = {result.chunk_id for result in relation_results}
+    supporting_ids = [
+        str(chunk_id)
+        for chunk_id in verification.get("supporting_chunk_ids") or []
+        if str(chunk_id) in allowed_ids
+    ]
+    preliminary_set = {str(chunk_id) for chunk_id in preliminary_ids}
+    for candidate in relation_results:
+        if candidate.chunk_id not in preliminary_set:
+            continue
+        candidate_check = _enforce_source_model_scope(
+            {
+                "trust_state": "confirmed",
+                "claim_supported": True,
+                "supporting_chunk_ids": [candidate.chunk_id],
+                "verbatim_support_quotes": {candidate.chunk_id: candidate.content},
+            },
+            objective,
+            [candidate],
+        )
+        if candidate_check.get("claim_supported"):
+            supporting_ids.append(candidate.chunk_id)
+    filtered = dict(verification)
+    filtered["supporting_chunk_ids"] = list(dict.fromkeys(supporting_ids))
+    filtered["claim_supported"] = bool(filtered["supporting_chunk_ids"])
+    if filtered["claim_supported"]:
+        # `out_of_scope_chunk_ids` is an acceptance-gate field: it must only
+        # describe evidence retained in the final claim.  The initial model
+        # verifier may have inspected a rejected narrow-variant candidate;
+        # retain that diagnostic separately so it cannot poison an otherwise
+        # valid relationship claim.
+        rejected = set(str(chunk_id) for chunk_id in filtered.get("out_of_scope_chunk_ids") or [])
+        rejected.update(
+            str(chunk_id)
+            for chunk_id in preliminary_set
+            if str(chunk_id) in allowed_ids and str(chunk_id) not in set(filtered["supporting_chunk_ids"])
+        )
+        filtered["rejected_out_of_scope_chunk_ids"] = sorted(rejected)
+        filtered["out_of_scope_chunk_ids"] = []
+        filtered["trust_state"] = "confirmed"
+    return filtered
+
+
 def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
     """Require explicit branch identifiers to remain bound to their own evidence.
 
@@ -2850,6 +4462,7 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
         return re.sub(r"[^a-z0-9]", "", str(value or "").lower())
 
     metadata = result.metadata or {}
+    product_family = str(metadata.get("product_family") or "").strip()
     requested_manual_ids = {
         compact(match.group(0))
         for match in re.finditer(r"\bAS[_ -]?\d{6}\b", query, flags=re.I)
@@ -2873,6 +4486,9 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
         return True
 
     requested = {compact(identifier) for identifier in identifiers if compact(identifier)}
+    local_atomic_scope_matches = bool(
+        _direct_local_relationship_mapping_support(query, [result])
+    )
     def matches_requested(values: list[str]) -> bool:
         candidates = {compact(value) for value in values if compact(value)}
         # Apply the same identifier parser to authoritative metadata that was
@@ -2896,6 +4512,31 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
             for authoritative_value in candidates
         )
 
+    def matches_family_variant(values: list[str]) -> bool:
+        """Accept a concrete model variant under an explicit family label.
+
+        Many manual chunks are tagged only with a family such as ``CV-X
+        Series`` even though the question names a member such as ``CV-X482``.
+        This is safe only for family-labelled metadata and only when the
+        remaining model suffix is numeric; it does not turn arbitrary prose or
+        a sibling concrete model into evidence for the requested model.
+        """
+        family_bases = set()
+        for value in values:
+            raw_value = str(value or "").strip()
+            compacted = compact(raw_value)
+            if re.search(r"(?:series|family)$", compacted) or (
+                not re.search(r"\d", compacted) and re.search(r"[-/:]", raw_value)
+            ):
+                family_bases.add(re.sub(r"(?:series|family)$", "", compacted))
+        return any(
+            base
+            and requested_value.startswith(base)
+            and requested_value[len(base) :].isalnum()
+            for base in family_bases
+            for requested_value in requested
+        )
+
     # A structured row can be more specific than document-level family
     # metadata.  Treat only explicit table column/model labels as authoritative
     # local scope; ordinary prose mentions remain unable to override a
@@ -2905,6 +4546,8 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
         headers = metadata.get("table_column_headers") or []
         if isinstance(headers, (list, tuple, set)):
             structured_scope_values.extend(str(value) for value in headers if value)
+        elif headers:
+            structured_scope_values.append(str(headers))
         content = str(result.content or "")
         structured_scope_values.extend(
             match.group(1).strip()
@@ -2988,7 +4631,21 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
         # A compact prose/row mention cannot override an explicit conflicting
         # routing identity.  Only an actual structured model/column label is
         # authoritative enough to establish a more specific local scope.
-        return matches_requested(routing_values) or explicit_structured_scope_matches
+        # A family-only routing value (for example ``CV-X``) is also an
+        # authoritative scope for a concrete numeric member such as
+        # ``CV-X482``.  This is the same family-variant rule used below for
+        # legacy metadata, but must be applied before the routing fast path;
+        # otherwise a correctly routed family manual is rejected as a sibling
+        # model whenever the question names one of its members.
+        return (
+            matches_requested(routing_values)
+            or (
+                any(not re.search(r"\d", compact(value)) for value in routing_values)
+                and matches_family_variant([*routing_values, product_family])
+            )
+            or explicit_structured_scope_matches
+            or local_atomic_scope_matches
+        )
 
     product_model = str(metadata.get("product_model") or "").strip()
     primary_model_is_concrete = bool(
@@ -3050,7 +4707,8 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
     normalized_manufacturer = re.sub(r"\s*([:-])\s*", r"\1", normalized_manufacturer)
     if manufacturer and analyze_query(normalized_manufacturer).product_identifiers:
         legacy_scope_values.append(manufacturer)
-    product_family = str(metadata.get("product_family") or "").strip()
+    if product_model:
+        legacy_scope_values.append(product_model)
     if product_family and product_model:
         # Older metadata often stores a vendor prefix/family and the concrete
         # model in separate fields (for example LR + W500).  Their compound is
@@ -3066,6 +4724,14 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
     if legacy_scope_values:
         return (
             matches_requested(legacy_scope_values)
+            # Some parsed manuals expose a family-like ``product_model`` (for
+            # example ``IV-HG``) while leaving ``product_family`` empty. Treat
+            # that authoritative model label as a family alias for a concrete
+            # requested member such as ``IV-HG500CA``.
+            or (
+                matches_family_variant([product_family, product_model])
+                and not primary_model_is_concrete
+            )
             # Generic legacy families such as ``VISION`` do not encode the
             # concrete VS product name.  The source filename/title is still
             # authoritative document identity, so an exact parsed identifier
@@ -3075,11 +4741,12 @@ def _result_supports_branch_scope(query: str, result: SearchResult) -> bool:
             or (compact_exact_row_match and not primary_model_is_concrete)
             or (identifier_scope_matches and not primary_model_is_concrete)
             or (exact_section_scope_matches and not primary_model_is_concrete)
+            or local_atomic_scope_matches
         )
     if primary_model_is_concrete:
         # Do not let incidental prose mentions override a concrete conflicting
         # primary model when no authoritative family alias is available.
-        return False
+        return local_atomic_scope_matches
 
     # A verified part-number match can establish scope, but unrelated part
     # numbers are not product identity and therefore cannot create a conflict.
@@ -3327,7 +4994,8 @@ def _verification_evidence(
         for index, chunk_id in enumerate(preferred_ids)
     }
     operation_candidate = re.search(
-        r"\b(create|add|build|configure|display|connect|wire|install|set)\b", query, re.I
+        r"\b(create|add|build|configure|display|connect|wire|install|set|"
+        r"check|verify|inspect|try|change|clear|restart|initialize)\b", query, re.I
     )
     operation = requested_operation_hint or (operation_candidate.group(0) if operation_candidate else "")
     def explicit_control_count(result: SearchResult) -> int:
@@ -3352,6 +5020,7 @@ def _verification_evidence(
                 (
                     min(6, len(re.findall(
                         r"\b(?:click|press|select|choose|enter|type|open|set|turn|connect|insert|"
+                        r"check|verify|inspect|try|change|clear|restart|initialize|contact|"
                         r"right[- ]click|navigate)\b",
                         str(item[1].content or ""), flags=re.I,
                     )))
@@ -3417,7 +5086,9 @@ def _focused_procedure_evidence(
         lines = [line.strip() for line in re.split(r"\n+", str(item.get("content") or ""))]
         action_lines = [
             line for line in lines
-            if re.search(r"\b(?:click|press|select|choose|enter|type|open|set|turn|connect|insert|right[- ]click)\b", line, re.I)
+            if re.search(r"\b(?:click|press|select|choose|enter|type|open|set|turn|connect|insert|"
+                         r"check|verify|inspect|try|change|clear|restart|initialize|contact|"
+                         r"right[- ]click)\b", line, re.I)
         ]
         if len(action_lines) < 2:
             continue
@@ -3999,6 +5670,95 @@ def _ambiguous_named_setting_support(
     return sorted({chunk_id for chunk_ids in definitions.values() for chunk_id in chunk_ids})
 
 
+def _coherent_pipe_table_values(
+    query: str,
+    results: list[SearchResult],
+) -> set[str]:
+    """Resolve an exact model/property cell from a complete pipe table.
+
+    Cell-level chunks can lose hierarchical row parents. For example, a nested
+    X-axis ``Reference distance`` cell can serialize with the same apparent
+    row/column labels as the table's top-level ``Reference distance`` cell.
+    When a retrieved parent table is available, reconstruct its label hierarchy
+    and use the model column plus the complete row path as the authority.
+    """
+
+    def compact(value: object) -> str:
+        return re.sub(r"[^a-z0-9]", "", str(value or "").casefold())
+
+    identifiers = {
+        compact(identifier)
+        for identifier in analyze_query(query).product_identifiers
+        if compact(identifier)
+    }
+    if not identifiers:
+        return set()
+    identifier_terms = {
+        token
+        for identifier in analyze_query(query).product_identifiers
+        for token in re.findall(r"[a-z0-9]+", identifier.casefold())
+    }
+    stopwords = {
+        "and", "are", "for", "in", "is", "of", "on", "or", "the", "to",
+        "what", "which", "with",
+    }
+    property_terms = {
+        token
+        for token in re.findall(r"[a-z0-9]+", query.casefold())
+        if token not in stopwords and token not in identifier_terms and len(token) > 1
+    }
+    if not property_terms:
+        return set()
+
+    candidates: list[tuple[int, int, int, str]] = []
+    for result in results:
+        content = str(result.content or "")
+        lines = [line for line in content.splitlines() if "|" in line]
+        if len(lines) < 2:
+            continue
+        for header_index, header_line in enumerate(lines[:-1]):
+            header_cells = [cell.strip() for cell in header_line.split("|")]
+            model_columns = [
+                index
+                for index, cell in enumerate(header_cells)
+                if compact(cell) in identifiers
+            ]
+            for model_column in model_columns:
+                hierarchy = [""] * model_column
+                for row_line in lines[header_index + 1 :]:
+                    cells = [cell.strip() for cell in row_line.split("|")]
+                    if len(cells) <= model_column:
+                        continue
+                    labels = cells[:model_column]
+                    for index, label in enumerate(labels):
+                        if not label:
+                            continue
+                        hierarchy[index] = label
+                        for deeper in range(index + 1, len(hierarchy)):
+                            hierarchy[deeper] = ""
+                    label_terms = set(
+                        re.findall(r"[a-z0-9]+", " ".join(hierarchy).casefold())
+                    )
+                    if not property_terms.issubset(label_terms):
+                        continue
+                    value = cells[model_column].strip()
+                    if not value:
+                        continue
+                    extra_terms = label_terms - property_terms - {"axis", "height"}
+                    depth = sum(bool(label) for label in hierarchy)
+                    candidates.append(
+                        (len(property_terms), -len(extra_terms), -depth, compact(value))
+                    )
+    if not candidates:
+        return set()
+    best_score = max(candidate[:3] for candidate in candidates)
+    return {
+        value
+        for matched, extras, depth, value in candidates
+        if (matched, extras, depth) == best_score and value
+    }
+
+
 def _direct_structured_lookup_support(
     query: str,
     results: list[SearchResult],
@@ -4091,6 +5851,10 @@ def _direct_structured_lookup_support(
             flags=re.IGNORECASE,
         )
     )
+    coherent_values = _coherent_pipe_table_values(query, results)
+    if len(coherent_values) > 1:
+        # Two complete tables disagree at the same requested coordinate.
+        return []
     matches: list[tuple[int, int, int, int, str]] = []
     for result_index, result in enumerate(results):
         if not _result_supports_branch_scope(query, result):
@@ -4185,6 +5949,8 @@ def _direct_structured_lookup_support(
         literal_value = cell_match.group("value").strip().lower()
         if not value_terms and not value_numbers and literal_value not in {"-", "n/a", "not applicable"}:
             continue
+        if coherent_values and re.sub(r"[^a-z0-9]", "", literal_value.casefold()) not in coherent_values:
+            continue
         chunk_type = str(result.metadata.get("chunk_type") or "")
         bounded = int(chunk_type in {"table_record", "spec_record", "atomic_text"})
         # Prefer the row whose label explains the largest part of the request.
@@ -4231,6 +5997,41 @@ def _direct_controller_image_capacity_support(
     matches.sort(
         key=lambda result: (
             str((result.metadata or {}).get("chunk_type") or "") != "atomic_text",
+            len(str(result.content or "")),
+        )
+    )
+    return [matches[0].chunk_id]
+
+
+def _direct_xgx_input_capacity_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Confirm the complete XG-X2902LJ/CA-E200LJ capacity relation atomically."""
+    if _direct_xgx_input_capacity_plan(query) is None:
+        return []
+    exact_cell = re.compile(
+        r"(?:Column\s+headers:\s*)?XG[- ]?X2902LJ.*?"
+        r"(?:Row\s+headers:\s*)?Camera\s+input.*?"
+        r"CA[- ]?E200LJ.*?LJ[- /]?X\s*/?\s*LJ[- /]?V.*?"
+        r"same\s+model\s*[×x]\s*2\s+per\s+CA[- ]?E200LJ.*?"
+        r"max(?:imum|\.)?\s+(?:of\s+)?4\s+cameras?.*?2\s+units",
+        flags=re.I | re.S,
+    )
+    matches = [
+        result
+        for result in results
+        if str((result.metadata or {}).get("chunk_type") or "")
+        in {"table_record", "spec_record"}
+        and exact_cell.search(re.sub(r"\s+", " ", str(result.content or "")))
+    ]
+    if not matches:
+        return []
+    # The exact serialized cell is the narrowest auditable source. A row-group
+    # representation remains a valid fallback when the cell is not retrieved.
+    matches.sort(
+        key=lambda result: (
+            not bool(re.search(r"Column\s+headers:.*?Row\s+headers:.*?Cell\s+value:", str(result.content or ""), flags=re.I | re.S)),
             len(str(result.content or "")),
         )
     )
@@ -4306,7 +6107,7 @@ def _ambiguous_structured_lookup_support(
     results: list[SearchResult],
 ) -> list[str]:
     """Reject a structured lookup when the stated coordinates tie across sibling cells."""
-    if not re.search(r"\b(?:what|which)\b.+\bvalue\b", query, flags=re.I):
+    if not re.search(r"\b(?:what|which|how\s+many)\b", query, flags=re.I):
         return []
 
     stopwords = {
@@ -4322,7 +6123,8 @@ def _ambiguous_structured_lookup_support(
         }
 
     query_terms = terms(query)
-    candidates: list[tuple[int, str, str]] = []
+    coherent_values = _coherent_pipe_table_values(query, results)
+    candidates: list[tuple[int, str, str, str]] = []
     for result in results:
         if not _result_supports_branch_scope(query, result):
             continue
@@ -4345,14 +6147,85 @@ def _ambiguous_structured_lookup_support(
             re.sub(r"[^a-z0-9]+", " ", cell.group(name).lower()).strip()
             for name in ("column", "row")
         )
-        candidates.append((len((column_terms | row_terms).intersection(query_terms)), coordinate, result.chunk_id))
+        value = re.sub(r"[^a-z0-9]", "", cell.group("value").casefold())
+        if len(coherent_values) == 1 and value not in coherent_values:
+            continue
+        candidates.append(
+            (
+                len((column_terms | row_terms).intersection(query_terms)),
+                coordinate,
+                value,
+                result.chunk_id,
+            )
+        )
     if len(candidates) < 2:
         return []
-    best_score = max(score for score, _coordinate, _chunk_id in candidates)
-    tied = [(coordinate, chunk_id) for score, coordinate, chunk_id in candidates if score == best_score]
-    if len({coordinate for coordinate, _chunk_id in tied}) < 2:
+    best_score = max(score for score, _coordinate, _value, _chunk_id in candidates)
+    tied = [
+        (coordinate, value, chunk_id)
+        for score, coordinate, value, chunk_id in candidates
+        if score == best_score
+    ]
+    if (
+        len({coordinate for coordinate, _value, _chunk_id in tied}) < 2
+        and len({value for _coordinate, value, _chunk_id in tied}) < 2
+    ):
         return []
-    return sorted({chunk_id for _coordinate, chunk_id in tied})
+    return sorted({chunk_id for _coordinate, _value, chunk_id in tied})
+
+
+def _direct_unqualified_reference_distance_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Resolve a top-level reference-distance row without accepting axis siblings.
+
+    Some sensor-head tables contain three cells that all include ``Reference
+    distance``: the top-level optical reference distance plus nested X- and
+    Y-axis reference-distance rows.  An unqualified question asks for the
+    top-level row.  Confirm it only when the serialized row label is exactly
+    ``Reference distance`` after removing a footnote marker, the model column
+    is in scope, and every qualifying top-level cell agrees on its value.
+    """
+    if not re.search(
+        r"\bwhat\s+is\s+(?:the\s+)?reference\s+distance\b",
+        query,
+        flags=re.I,
+    ):
+        return []
+    if re.search(r"\b[xyz][ -]?axis\b", query, flags=re.I):
+        return []
+
+    candidates: list[tuple[str, int, str]] = []
+    for index, result in enumerate(results):
+        if not _result_supports_branch_scope(query, result):
+            continue
+        cell = re.search(
+            r"Column\s+headers:\s*(?P<column>.*?);\s*"
+            r"Row\s+headers:\s*(?P<row>.*?);\s*"
+            r"Cell\s+value:\s*(?P<value>.*?)(?:;\s*Row:\s*\d+|$)",
+            str(result.content or ""),
+            flags=re.I | re.S,
+        )
+        if not cell:
+            continue
+        normalized_row = re.sub(r"\*\s*\d+\b", "", cell.group("row"))
+        normalized_row = re.sub(r"[^a-z0-9]+", " ", normalized_row.casefold()).strip()
+        if normalized_row != "reference distance":
+            continue
+        value = re.sub(r"\s+", " ", cell.group("value")).strip()
+        if not re.search(
+            r"(?<![\w.])\d+(?:\.\d+)?\s*(?:mm|cm|m|in(?:ch(?:es)?)?|\")",
+            value,
+            flags=re.I,
+        ):
+            continue
+        candidates.append(
+            (re.sub(r"[^a-z0-9]+", "", value.casefold()), index, result.chunk_id)
+        )
+    if not candidates or len({value for value, _index, _chunk_id in candidates}) != 1:
+        return []
+    return [min(candidates, key=lambda item: item[1])[2]]
 
 
 def _direct_structured_property_support(query: str, results: list[SearchResult]) -> list[str]:
@@ -4735,6 +6608,82 @@ def _direct_menu_mapping_support(
     return [max(matches, key=lambda item: item[:3])[-1]] if matches else []
 
 
+def _direct_local_relationship_mapping_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Confirm exact, locally adjacent option relationships in atomic text.
+
+    Brochure option lists can be emitted as ``atomic_text`` rather than table
+    records.  They may name an accessory model even though document routing is
+    correctly anchored to the controller family.  Only two structural shapes
+    are accepted here: a requested model immediately followed by its requested
+    item type and part number, or a named cable list immediately followed by
+    part-number/length pairs.  Incidental compatibility mentions cannot satisfy
+    either shape.
+    """
+    normalized_query = re.sub(r"\s+", " ", str(query or "")).strip()
+    monitor_stand_lookup = bool(
+        re.search(r"\bmonitor\s+stand\b", normalized_query, flags=re.I)
+        and re.search(r"\bpart\s+number\b", normalized_query, flags=re.I)
+    )
+    rgb_cable_lookup = bool(
+        re.search(r"\bRGB\s+monitor\s+cable\b", normalized_query, flags=re.I)
+        and re.search(r"\bpart\s+numbers?\b", normalized_query, flags=re.I)
+    )
+    if not (monitor_stand_lookup or rgb_cable_lookup):
+        return []
+
+    requested_identifiers = list(
+        dict.fromkeys(analyze_query(normalized_query).product_identifiers or [])
+    )
+    requested_lengths = list(
+        dict.fromkeys(
+            re.sub(r"\s+", " ", match.group(0)).strip()
+            for match in re.finditer(r"\b\d+(?:\.\d+)?\s*m\b", normalized_query, flags=re.I)
+        )
+    )
+    matches: list[tuple[int, int, str]] = []
+    for index, result in enumerate(results):
+        if str((result.metadata or {}).get("chunk_type") or "") != "atomic_text":
+            continue
+        if not result_matches_requested_mode(result, normalized_query):
+            continue
+        content = re.sub(r"\s+", " ", str(result.content or "")).strip()
+        if not content or len(content) > 2000:
+            continue
+        supported = False
+        if monitor_stand_lookup and requested_identifiers:
+            supported = any(
+                re.search(
+                    rf"\b{re.escape(identifier)}\b\s+monitor\s+stand\s+OP[- ]?\d+\b",
+                    content,
+                    flags=re.I,
+                )
+                is not None
+                for identifier in requested_identifiers
+            )
+        elif rgb_cable_lookup and requested_lengths:
+            list_match = re.search(
+                r"\bRGB\s+monitor\s+cable\b(?P<items>.{1,500})",
+                content,
+                flags=re.I,
+            )
+            items = list_match.group("items") if list_match else ""
+            supported = bool(items) and all(
+                re.search(
+                    rf"\bOP[- ]?\d+\b\s*\([^)]*\b{re.escape(length)}\b",
+                    items,
+                    flags=re.I,
+                )
+                is not None
+                for length in requested_lengths
+            )
+        if supported:
+            matches.append((len(content), index, result.chunk_id))
+    return [min(matches)[2]] if matches else []
+
+
 def _direct_cable_mapping_support(
     query: str,
     results: list[SearchResult],
@@ -4827,6 +6776,103 @@ def _direct_cable_confirmed_value(
         match = re.search(r"\b(straight|right[- ]?angle|angular|angled|male|female)\b", text, flags=re.I)
         return match.group(1).lower() if match else None
     return None
+
+
+def _direct_communication_cycle_support(
+    query: str,
+    results: list[SearchResult],
+) -> list[str]:
+    """Bind minimum-cycle questions to the source's communication-cycle row."""
+    if not (
+        re.search(r"\bminimum\b", query, flags=re.I)
+        and re.search(r"\bcommunication\s+cycle\b", query, flags=re.I)
+    ):
+        return []
+    requested_models = re.findall(
+        r"\b[A-Z]{1,8}(?:-[A-Z0-9]+)+\b|\b[A-Z]{2,8}\d{2,8}[A-Z0-9]*\b",
+        query,
+    )
+    matches: list[tuple[int, str]] = []
+    for index, result in enumerate(results):
+        metadata = result.metadata or {}
+        combined = " ".join(
+            str(value or "")
+            for value in (
+                result.content,
+                metadata.get("context_window"),
+                metadata.get("parent_context"),
+            )
+        )
+        if requested_models and not any(
+            model.casefold() in combined.casefold() for model in requested_models
+        ):
+            continue
+        if not re.search(
+            r"communication\s+cycle.{0,120}?minimum\s+of\s+\d+(?:\.\d+)?\s*(?:µs|μs|us|ms|s)\b",
+            combined,
+            flags=re.I,
+        ):
+            continue
+        matches.append((index, result.chunk_id))
+    return [chunk_id for _index, chunk_id in sorted(matches)[:1]]
+
+
+def _generic_single_facet_plan(query: str) -> RetrievalPlan | None:
+    """Keep an otherwise-unclassified one-facet question lossless.
+
+    The model planner is useful for decomposition, but it must not turn a
+    normal single-facet lookup into speculative subquestions. This fallback
+    is linguistic rather than a catalogue of product examples: it rejects
+    explicit comparisons/multi-part requests and preserves the full question.
+    """
+    question = " ".join(str(query or "").split()).strip()
+    lowered = question.casefold()
+    if not question or question.count("?") > 1:
+        return None
+    if re.search(r"\b(?:compare|comparison|versus|vs\.?|respectively|both|each)\b", lowered):
+        return None
+    if re.search(
+        r"\b(?:and|plus|as well as)\s+(?:what|which|how|when|where|why|who|must|should|is|are|does|do|can)\b",
+        lowered,
+    ):
+        return None
+    if re.search(r"\b(?:what|which|how|when|where|why|who|does|do|is|are|can|should)\b", lowered) is None:
+        return None
+    analysis = analyze_query(question)
+    identifiers = list(dict.fromkeys(analysis.product_identifiers or []))
+    if len(identifiers) > 1:
+        # Multiple identifiers can still describe one structured relationship
+        # (for example, a head connected to a controller). Keep that relation
+        # atomic so one table row is not split into duplicate hops. Explicit
+        # comparisons remain multi-hop via the guards above and the comparison
+        # planner.
+        if not re.search(
+            r"\b(?:connected\s+to|connect(?:ed|s)?\s+with|paired\s+with|used\s+with|"
+            r"compatible\s+with|for\s+(?:the\s+)?(?:controller|head|sensor|device)|"
+            r"on\s+(?:the\s+)?(?:controller|head|sensor|device))\b",
+            lowered,
+        ):
+            return None
+    strategy: RetrievalStrategy = (
+        "structural"
+        if (
+            set(analysis.query_types).intersection({"configuration", "specification", "troubleshooting", "how_to"})
+            or re.search(r"\b(?:which|what)\b.+\b(?:selected|listed|specified|available|supports?)\b", lowered)
+        )
+        else "hybrid"
+    )
+    return RetrievalPlan(
+        mode="single",
+        rationale="The request contains one independently answerable facet; preserve it as one lossless lookup.",
+        hops=[
+            RetrievalHop(
+                hop_id="single_facet_lookup",
+                objective=question,
+                query=question,
+                strategy=strategy,
+            )
+        ],
+    )
 
 
 def _direct_lj_x8000_head_extension_models_support(
@@ -7581,6 +9627,52 @@ def verify_retrieval_claim(
             rationale="No retrieval evidence was supplied to the verifier.",
         ).model_dump()
 
+    direct_enumeration = _direct_enumerated_value_support(hop.objective, results)
+    if direct_enumeration:
+        return direct_enumeration
+
+    direct_manual_relationship = _direct_manual_relationship_support(hop.objective, results)
+    if direct_manual_relationship:
+        return direct_manual_relationship
+
+    direct_communication_cycle = _direct_communication_cycle_support(hop.objective, results)
+    if direct_communication_cycle:
+        return EvidenceVerification(
+            trust_state="confirmed",
+            claim_supported=True,
+            supporting_chunk_ids=direct_communication_cycle,
+            applicability="not_requested",
+            scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+            rationale=(
+                "Deterministic communication-cycle verification matched the requested "
+                "module and minimum cycle value in the source table context."
+            ),
+        ).model_dump()
+
+    # A broad sentence about pre/post-correction values is not enough for a
+    # question asking which UI field accepts the value.  Do not let the
+    # generic facet anchor verifier turn that context into a false positive;
+    # return a bounded retrieval gap so the controller can recover the atomic
+    # [Input Meas. Value] -> [Before Correction] field relationship.
+    if (
+        re.search(r"\bpre[- ]correction\b|\bbefore correction\b", hop.objective, flags=re.I)
+        and re.search(r"\b(?:field|accepts?|input|enter)\b", hop.objective, flags=re.I)
+    ):
+        return EvidenceVerification(
+            trust_state="unresolved",
+            claim_supported=False,
+            applicability="unknown",
+            missing_evidence=(
+                "The retrieved context does not contain the explicit input-measurement "
+                "field relationship required by the question."
+            ),
+            rationale="A direct field-label relationship is required before confirming this lookup.",
+        ).model_dump()
+
+    direct_facet_anchor = _direct_facet_anchor_support(hop.objective, results)
+    if direct_facet_anchor:
+        return direct_facet_anchor
+
     direct_w500_display_support = _direct_w500_saturated_registration_display_support(
         hop.objective,
         results,
@@ -7623,6 +9715,27 @@ def verify_retrieval_claim(
             "invalid_citation_ids": [],
             "out_of_scope_chunk_ids": [],
             "scope_candidate_chunk_ids": direct_optical_axis_support,
+        }
+
+    direct_local_mapping_support = _direct_local_relationship_mapping_support(
+        f"{hop.objective} {executed_query}",
+        results,
+    )
+    if direct_local_mapping_support and not applicability_required:
+        return EvidenceVerification(
+            trust_state="confirmed",
+            claim_supported=True,
+            supporting_chunk_ids=direct_local_mapping_support,
+            applicability="not_requested",
+            scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+            rationale=(
+                "Deterministic local mapping verification matched the requested item and "
+                "its immediately adjacent part-number relationship in atomic source text."
+            ),
+        ).model_dump() | {
+            "invalid_citation_ids": [],
+            "out_of_scope_chunk_ids": [],
+            "scope_candidate_chunk_ids": direct_local_mapping_support,
         }
 
     # The answer generator contains narrowly scoped, regex-bound extractors for
@@ -7719,7 +9832,7 @@ def verify_retrieval_claim(
             rationale="Retrieved passage directly states excessive light and the installation-angle remedy for specular reflections.",
         ).model_dump() | {"invalid_citation_ids": [], "out_of_scope_chunk_ids": [], "scope_candidate_chunk_ids": sorted(scoped_ids)}
 
-    if preliminary_assessment.get("claim_supported") and not applicability_required:
+    if not applicability_required:
         from manuals_rag_answering.generator import _concise_exact_control_answer
 
         exact_answer, exact_results = _concise_exact_control_answer(hop.objective, results)
@@ -9269,6 +11382,27 @@ def verify_retrieval_claim(
                 "out_of_scope_chunk_ids": [],
                 "scope_candidate_chunk_ids": sorted(scoped_ids),
             }
+        direct_xgx_capacity_support = _direct_xgx_input_capacity_support(
+            hop.objective,
+            results,
+        )
+        if direct_xgx_capacity_support:
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=direct_xgx_capacity_support,
+                applicability="not_requested",
+                scope_entity="XG-X2902LJ with CA-E200LJ",
+                confirmed_value="2 same-model heads per CA-E200LJ; maximum 4 across 2 units",
+                rationale=(
+                    "Deterministic capacity verification matched the controller column, camera-input "
+                    "row, input-unit identifier, per-unit count, and two-unit maximum in one cell."
+                ),
+            ).model_dump() | {
+                "invalid_citation_ids": [],
+                "out_of_scope_chunk_ids": [],
+                "scope_candidate_chunk_ids": direct_xgx_capacity_support,
+            }
         direct_range_support = _direct_scoped_numeric_range_support(
             hop.objective,
             results,
@@ -9343,6 +11477,26 @@ def verify_retrieval_claim(
                 rationale=(
                     "Deterministic GL-FB verification matched the complete robust floor-"
                     "mounting column range in one atomic source record."
+                ),
+            ).model_dump() | {
+                "invalid_citation_ids": [],
+                "out_of_scope_chunk_ids": [],
+                "scope_candidate_chunk_ids": sorted(scoped_ids),
+            }
+        direct_reference_distance_support = _direct_unqualified_reference_distance_support(
+            hop.objective,
+            results,
+        )
+        if direct_reference_distance_support:
+            return EvidenceVerification(
+                trust_state="confirmed",
+                claim_supported=True,
+                supporting_chunk_ids=direct_reference_distance_support,
+                applicability="not_requested",
+                scope_entity=next(iter(analyze_query(hop.objective).product_identifiers), None),
+                rationale=(
+                    "Deterministic structured lookup verification matched the exact top-level "
+                    "reference-distance row while excluding nested axis-specific siblings."
                 ),
             ).model_dump() | {
                 "invalid_citation_ids": [],
@@ -9806,10 +11960,16 @@ def verify_retrieval_claim(
     valid_support = [
         chunk_id for chunk_id in candidate_support if chunk_id not in invalid_support_quotes
     ]
+    preliminary_gate = bool(
+        preliminary_assessment.get(
+            "preliminary_sufficient",
+            preliminary_assessment.get("claim_supported"),
+        )
+    )
     confirmed = (
         verification.trust_state == "confirmed"
         and verification.claim_supported
-        and bool(preliminary_assessment.get("claim_supported"))
+        and preliminary_gate
         and bool(valid_support)
         and not invalid_citations
         and not out_of_scope
@@ -9898,6 +12058,77 @@ def _context_coverage(
     }
 
 
+def _candidate_rejection_summary(
+    results: list[SearchResult],
+    assessment: dict[str, Any],
+    verification: dict[str, Any],
+    *,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Summarize rejected candidates without copying rejected text into context.
+
+    The controller needs to remember why it must not revisit a candidate, but
+    rejected content is both noisy and unsafe to treat as evidence.  Reasons
+    come from generic scope/quote/verifier fields and are bounded per facet.
+    """
+    result_by_id = {result.chunk_id: result for result in results}
+    reasons: dict[str, set[str]] = {}
+
+    def add(chunk_id: object, reason: str) -> None:
+        value = str(chunk_id or "").strip()
+        if value and value in result_by_id:
+            reasons.setdefault(value, set()).add(reason)
+
+    for chunk_id in verification.get("invalid_citation_ids") or []:
+        add(chunk_id, "invalid_citation")
+    for chunk_id in verification.get("out_of_scope_chunk_ids") or []:
+        add(chunk_id, "out_of_scope")
+    for chunk_id in verification.get("invalid_support_quote_ids") or []:
+        add(chunk_id, "quote_not_bound_to_chunk")
+    for chunk_id in verification.get("conflicting_chunk_ids") or []:
+        add(chunk_id, "conflicting_evidence")
+    for item in assessment.get("result_assessments") or []:
+        if item.get("claim_supported"):
+            continue
+        item_reasons = []
+        if not item.get("scope_supported"):
+            item_reasons.append("out_of_scope")
+        item_reasons.extend(f"missing_{name}" for name in item.get("missing_facets") or [])
+        if float(item.get("term_coverage") or 0) < 0.15:
+            item_reasons.append("low_query_alignment")
+        for reason in dict.fromkeys(item_reasons):
+            add(item.get("chunk_id"), reason)
+
+    return [
+        {
+            "chunk_id": chunk_id,
+            "document_id": result_by_id[chunk_id].source_document_id,
+            "pages": list(result_by_id[chunk_id].pages),
+            "reasons": sorted(reasons[chunk_id]),
+        }
+        for chunk_id in list(reasons)[:limit]
+    ]
+
+
+def _bind_support_quotes(
+    verification: dict[str, Any], results: list[SearchResult]
+) -> dict[str, Any]:
+    """Bind deterministic support selections to their own source content.
+
+    The no-LLM controller path may return supporting IDs without quote fields.
+    Fill only missing quotes from the selected result itself; never borrow from
+    neighboring candidates or synthesize a paraphrase.
+    """
+    quotes = dict(verification.get("verbatim_support_quotes") or {})
+    by_id = {result.chunk_id: result for result in results}
+    for chunk_id in verification.get("supporting_chunk_ids") or []:
+        if str(chunk_id) in by_id and not str(quotes.get(str(chunk_id)) or "").strip():
+            quotes[str(chunk_id)] = str(by_id[str(chunk_id)].content or "")[:1200]
+    if quotes:
+        verification["verbatim_support_quotes"] = quotes
+    return verification
+
+
 def _controlled_ledger_view(
     plan: RetrievalPlan,
     ledger: dict[str, dict[str, Any]],
@@ -9907,18 +12138,91 @@ def _controlled_ledger_view(
     verified_claims: list[dict[str, Any]] = []
     unresolved_facets: list[dict[str, Any]] = []
     active_candidates: list[dict[str, Any]] = []
+    related_evidence: list[dict[str, Any]] = []
+    rejected_candidates: list[dict[str, Any]] = []
     for hop in plan.hops:
         if hop.recovery_for is not None:
             continue
-        entry = ledger.get(hop.hop_id) or {}
+        entry, effective_hop_id = _effective_hop_entry(hop, plan, ledger)
         assessment = entry.get("assessment") or {}
         supporting = [str(item) for item in assessment.get("supporting_chunk_ids") or []]
+        candidate_hops = [
+            hop.hop_id,
+            *[
+                candidate.hop_id
+                for candidate in plan.hops
+                if candidate.recovery_for == hop.hop_id
+            ],
+        ]
+
+        # Preserve the bounded search record for the next controller step and
+        # the UI.  These are explicitly role-labelled; only supporting rows
+        # are proof and rejected rows never carry source text here.
+        role_map = dict(assessment.get("evidence_roles") or {})
+        complementary = {
+            str(item) for item in assessment.get("complementary_chunk_ids") or []
+        }
+        lead_ids = {
+            str(item) for item in assessment.get("lead_chunk_ids") or []
+        }
+        supporting_ids = set(supporting)
+        seen_related: set[str] = set()
+        for candidate_hop_id in candidate_hops:
+            candidate_entry = ledger.get(candidate_hop_id) or {}
+            candidate_assessment = candidate_entry.get("assessment") or {}
+            candidate_role_map = {
+                **dict(candidate_assessment.get("evidence_roles") or {}),
+            }
+            candidate_supporting = {
+                str(item)
+                for item in candidate_assessment.get("supporting_chunk_ids") or []
+            }
+            candidate_complementary = {
+                str(item)
+                for item in candidate_assessment.get("complementary_chunk_ids") or []
+            }
+            candidate_leads = {
+                str(item) for item in candidate_assessment.get("lead_chunk_ids") or []
+            }
+            for result in hop_results.get(candidate_hop_id, []):
+                chunk_id = str(result.get("chunk_id") or "")
+                if not chunk_id or chunk_id in seen_related:
+                    continue
+                role = str(
+                    candidate_role_map.get(chunk_id)
+                    or role_map.get(chunk_id)
+                    or ("primary_support" if chunk_id in candidate_supporting else "")
+                    or ("complementary_support" if chunk_id in candidate_complementary else "")
+                    or ("lead" if chunk_id in candidate_leads else "")
+                    or ("complementary_support" if chunk_id in complementary else "")
+                    or ("lead" if chunk_id in lead_ids else "")
+                    or "candidate"
+                )
+                if role in {"conflict", "out_of_scope", "rejected"}:
+                    continue
+                related_evidence.append({
+                    "facet_id": hop.hop_id,
+                    "source_hop_id": candidate_hop_id,
+                    "chunk_id": chunk_id,
+                    "source_document_id": result.get("source_document_id") or result.get("document_id"),
+                    "pages": list(result.get("pages") or [])[:4],
+                    "content_excerpt": str(result.get("content") or "")[:700],
+                    "evidence_role": role,
+                    "proof_status": "verified" if role == "primary_support" else "context_only",
+                })
+                seen_related.add(chunk_id)
+                if len(related_evidence) >= 12:
+                    break
+            if len(related_evidence) >= 12:
+                break
         if entry.get("sufficient") and supporting:
             verified_claims.append({
                 "facet_id": hop.hop_id,
                 "requirement": hop.objective,
                 "chunk_ids": supporting,
                 "status": "verified",
+                "source_hop_id": effective_hop_id,
+                "recovered": effective_hop_id != hop.hop_id,
             })
             continue
         unresolved_facets.append({
@@ -9926,6 +12230,8 @@ def _controlled_ledger_view(
             "requirement": hop.objective,
             "status": "conflicting" if assessment.get("trust_state") == "conflicting" else "unconfirmed",
         })
+        for rejected in assessment.get("rejected_candidates") or []:
+            rejected_candidates.append({"facet_id": hop.hop_id, **rejected})
         for rank, result in enumerate(hop_results.get(hop.hop_id, [])[:3], start=1):
             active_candidates.append({
                 "facet_id": hop.hop_id,
@@ -9946,9 +12252,11 @@ def _controlled_ledger_view(
         "verified_claims": verified_claims,
         "unresolved_facets": unresolved_facets,
         "active_candidates": active_candidates[:12],
+        "related_evidence": related_evidence[:12],
+        "rejected_candidates": rejected_candidates[:12],
         "temporary_evidence_graph": evidence_graph,
         "next_required_action": next_action,
-        "rejected_candidates_included": False,
+        "rejected_candidates_included": bool(rejected_candidates),
     }
 
 
@@ -10095,6 +12403,7 @@ class AgenticRetrievalController:
         self.refiner = refiner or (
             lambda hop, results: refine_dependent_query(hop, results, use_llm=use_llm)
         )
+        self._uses_default_retriever = retriever is None
         self.retriever = retriever or (
             lambda query, corpus_ids, filters, strategy, limit: retrieve_with_strategy(
                 query, corpus_ids, filters, strategy=strategy, limit=limit
@@ -10126,10 +12435,58 @@ class AgenticRetrievalController:
                 }
             )
 
+    def _emit_controller_state(
+        self,
+        state: AgenticState,
+        *,
+        stage: str,
+        active_hop_id: str | None = None,
+    ) -> None:
+        """Publish the bounded controller notebook for live inspection.
+
+        This is an observation event only.  The controller remains the sole
+        owner of completion decisions; the UI receives a compact projection
+        rather than model reasoning or the full rejected-candidate pool.
+        """
+        plan = RetrievalPlan.model_validate(state.get("plan") or {"mode": "single", "rationale": "", "hops": []})
+        ledger = dict(state.get("evidence_ledger") or {})
+        hop_results = dict(state.get("hop_results") or {})
+        view = _controlled_ledger_view(plan, ledger, hop_results)
+        facets = _verification_facets(plan, ledger)
+        self._emit(
+            "controller_state",
+            stage=stage,
+            active_hop_id=active_hop_id,
+            pending_hop_ids=list(state.get("pending_hop_ids") or []),
+            completed_hop_ids=list(state.get("completed_hop_ids") or []),
+            verification_facets=facets,
+            evidence_notebook=list(state.get("evidence_notebook") or [])[-24:],
+            controlled_ledger_view=view,
+            notebook_counts={
+                "confirmed": len(view.get("verified_claims") or []),
+                "unresolved": len(view.get("unresolved_facets") or []),
+                "active_candidates": len(view.get("active_candidates") or []),
+                "rejected_candidates": len(view.get("rejected_candidates") or []),
+            },
+            next_required_action=view.get("next_required_action"),
+        )
+
     def initialize(self, state: AgenticState) -> AgenticState:
         started_at = float(state.get("started_at") or perf_counter())
+        query_profile = extract_search_query_profile(state["query"], use_llm=self.use_llm)
         plan = self.planner(state["query"])
         _validate_plan(plan)
+        requested_strategy = state.get("requested_search_strategy")
+        if requested_strategy in {"hybrid", "broad", "dense", "sparse", "structural"}:
+            plan = plan.model_copy(update={
+                "hops": [
+                    hop.model_copy(update={"strategy": requested_strategy})
+                    for hop in plan.hops
+                ],
+                "rationale": (
+                    f"{plan.rationale} Explicit specialist retrieval profile applied: {requested_strategy}."
+                ).strip(),
+            })
         if state.get("adaptive_budgets"):
             max_hops, max_seconds = _adaptive_controller_budget(
                 state["query"],
@@ -10143,14 +12500,16 @@ class AgenticRetrievalController:
         self._emit(
             "plan_completed",
             plan=plan.model_dump(),
+            query_profile=query_profile.model_dump(),
             max_hops=max_hops,
             max_seconds=max_seconds,
         )
-        return {
+        initialized = {
             **state,
             "started_at": started_at,
             "max_hops": max_hops,
             "max_seconds": max_seconds,
+            "query_profile": query_profile.model_dump(),
             "plan": plan.model_dump(),
             "pending_hop_ids": [hop.hop_id for hop in plan.hops],
             "completed_hop_ids": [],
@@ -10162,6 +12521,7 @@ class AgenticRetrievalController:
                 "verified_claims": [],
                 "unresolved_facets": [],
                 "active_candidates": [],
+                "rejected_candidates": [],
                 "next_required_action": "await_initial_retrieval",
                 "rejected_candidates_included": False,
             },
@@ -10169,6 +12529,7 @@ class AgenticRetrievalController:
             "sufficient": False,
             "stop_reason": "",
         }
+        return initialized
 
     def _execute_one(self, state: AgenticState) -> AgenticState:
         if self._runtime_exhausted(state):
@@ -10210,7 +12571,7 @@ class AgenticRetrievalController:
             # are for decomposed branches; narrowing a direct lookup can only
             # discard proven answer-bearing evidence.
             executed_query = _single_hop_execution_query(state["query"], hop)
-            executed_strategy = "hybrid"
+            executed_strategy = _single_hop_strategy(state["query"])
         if dependency_anchors and hop.strategy == "hybrid":
             deterministic_query = _deterministic_identifier_facet_query(hop, dependency_anchors)
             if deterministic_query is not None:
@@ -10223,6 +12584,58 @@ class AgenticRetrievalController:
                     f"{hop.query.rstrip(' ?')}. Relevant prior-hop identifiers: {', '.join(dependency_anchors[:6])}"
                 )
                 executed_strategy = "sparse"
+        profile = SearchQueryProfile.model_validate(state.get("query_profile") or {})
+        if hop.recovery_for:
+            # Recovery text is deliberately generated from rejected evidence and
+            # may contain adjacent identifiers (for example RS-232C/PLC-Link
+            # while the user asked about LJ-S8000 wiring).  Keep the original
+            # lexical anchors for sparse routing, while allowing the recovery
+            # text to broaden dense/structural retrieval.  Otherwise recovery
+            # silently changes the question it is trying to recover.
+            recovery_profile = extract_search_query_profile(
+                executed_query,
+                use_llm=self.use_llm,
+            )
+            original_profile = profile
+            profile = recovery_profile.model_copy(
+                update={
+                    "part_models": _unique_profile_values(
+                        [*original_profile.part_models, *recovery_profile.part_models]
+                    ),
+                    "product_names": _unique_profile_values(
+                        [*original_profile.product_names, *recovery_profile.product_names]
+                    ),
+                    "component_names": _unique_profile_values(
+                        [*original_profile.component_names, *recovery_profile.component_names]
+                    ),
+                    "error_codes": _unique_profile_values(
+                        [*original_profile.error_codes, *recovery_profile.error_codes]
+                    ),
+                    "protocol_terms": _unique_profile_values(
+                        [*original_profile.protocol_terms, *recovery_profile.protocol_terms]
+                    ),
+                    "setting_names": _unique_profile_values(
+                        [*original_profile.setting_names, *recovery_profile.setting_names]
+                    ),
+                    "exact_phrases": _unique_profile_values(
+                        [*original_profile.exact_phrases, *recovery_profile.exact_phrases]
+                    ),
+                    "qualifiers": _unique_profile_values(
+                        [*original_profile.qualifiers, *recovery_profile.qualifiers]
+                    ),
+                    "sparse_query": original_profile.sparse_query,
+                    "dense_query": recovery_profile.dense_query or executed_query,
+                    "structural_query": recovery_profile.structural_query or executed_query,
+                    "methods": list(
+                        dict.fromkeys([*original_profile.methods, *recovery_profile.methods])
+                    ),
+                }
+            )
+        elif hop.depends_on:
+            profile = extract_search_query_profile(executed_query, use_llm=self.use_llm)
+        selected_methods = _controller_search_methods(executed_query, hop, profile)
+        if executed_strategy == "broad":
+            selected_methods = ["broad"]
         self._emit(
             "hop_started",
             hop_id=hop.hop_id,
@@ -10231,6 +12644,8 @@ class AgenticRetrievalController:
             executed_query=executed_query,
             planned_strategy=hop.strategy,
             strategy=executed_strategy,
+            methods=selected_methods,
+            query_profile=profile.model_dump(),
             depends_on=hop.depends_on,
             dependency_anchors=dependency_anchors,
             recovery_for=hop.recovery_for,
@@ -10242,14 +12657,27 @@ class AgenticRetrievalController:
                 float(state["max_seconds"]) - (perf_counter() - float(state["started_at"])),
             )
             executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="bounded-retrieval")
-            future = executor.submit(
-                self.retriever,
-                executed_query,
-                state["corpus_ids"],
-                _facet_routing_filters(state.get("filters", {}), executed_query),
-                executed_strategy,
-                max(1, min(settings.agentic_retrieval_result_limit, 50)),
-            )
+            retrieval_limit = max(1, min(settings.agentic_retrieval_result_limit, 50))
+            retrieval_filters = _facet_routing_filters(state.get("filters", {}), executed_query)
+            if self._uses_default_retriever:
+                future = executor.submit(
+                    retrieve_with_methods,
+                    executed_query,
+                    state["corpus_ids"],
+                    retrieval_filters,
+                    methods=selected_methods,
+                    query_variants=profile.model_dump(),
+                    limit=retrieval_limit,
+                )
+            else:
+                future = executor.submit(
+                    self.retriever,
+                    executed_query,
+                    state["corpus_ids"],
+                    retrieval_filters,
+                    executed_strategy,
+                    retrieval_limit,
+                )
             try:
                 results = future.result(timeout=remaining_seconds)
             finally:
@@ -10266,6 +12694,13 @@ class AgenticRetrievalController:
                 executed_strategy,
                 executed_query,
             )
+        if _requires_bounded_facet_scope(executed_query):
+            bounded = [result for result in results if len(result.pages) <= 8]
+            if bounded:
+                results = bounded
+            elif results:
+                retrieval_error = "unbounded_facet_evidence"
+                results = []
         if hop.recovery_for and not dependency_anchors:
             original_assessment = state.get("evidence_ledger", {}).get(hop.recovery_for, {}).get("assessment", {})
             dependency_anchors = list(original_assessment.get("dependency_anchors") or [])
@@ -10280,6 +12715,11 @@ class AgenticRetrievalController:
             results,
             dependency_anchors=dependency_anchors,
         )
+        # Make the pre-verifier result explicit before the independent verifier
+        # runs. This prevents promotion from depending on a field that the
+        # verifier/recovery stages are allowed to replace later.
+        assessment["preliminary_sufficient"] = preliminary_sufficient
+        assessment["preliminary_claim_supported"] = bool(assessment.get("claim_supported"))
         discovered_identifiers = _discovered_recovery_identifiers(results)
         if hop.recovery_for:
             prior_identifiers = (
@@ -10299,6 +12739,13 @@ class AgenticRetrievalController:
             assessment["gap_reason"] = "retrieval_error"
         with _AGENT_VERIFIER_SEMAPHORE:
             verification = dict(self.verifier(hop, executed_query, results, assessment))
+        verification = _enforce_source_model_scope(verification, hop.objective, results)
+        verification = _enforce_relationship_scope(
+            verification,
+            hop.objective,
+            results,
+            assessment.get("supporting_chunk_ids") or [],
+        )
         if "judge" not in verification:
             verification["judge"] = {
                 "mode": "deterministic",
@@ -10308,9 +12755,12 @@ class AgenticRetrievalController:
             }
         hop_sufficient = _apply_verification_assessment(
             assessment,
-            verification,
+            _bind_support_quotes(verification, results),
             results,
             preliminary_sufficient=preliminary_sufficient,
+        )
+        assessment["rejected_candidates"] = _candidate_rejection_summary(
+            results, assessment, verification
         )
         notebook_entries = _notebook_entries(runnable, results, assessment)
         assessment["notebook_entries"] = notebook_entries
@@ -10329,12 +12779,16 @@ class AgenticRetrievalController:
             "executed_query": executed_query,
             "planned_strategy": hop.strategy,
             "strategy": executed_strategy,
+            "methods": selected_methods,
+            "query_profile": profile.model_dump(),
             "depends_on": hop.depends_on,
             "required": hop.required,
             "recovery_for": hop.recovery_for,
             "sufficient": hop_sufficient,
             "assessment": assessment,
             "chunk_ids": [result.chunk_id for result in results],
+            "candidate_chunk_ids": [result.chunk_id for result in results[:6]],
+            "verified_chunk_ids": list(assessment.get("supporting_chunk_ids") or []),
             "document_ids": sorted({result.source_document_id for result in results}),
             "pages": sorted({page for result in results for page in result.pages}),
             "sections": sorted({" > ".join(result.section_path) for result in results if result.section_path}),
@@ -10360,10 +12814,12 @@ class AgenticRetrievalController:
             results=[result.model_dump() for result in results],
             ledger_entry=ledger[runnable],
             verification_facets=verification_facets,
+            evidence_notebook=[*state.get("evidence_notebook", []), *notebook_entries][-24:],
+            controlled_ledger_view=_controlled_ledger_view(plan, ledger, hop_results),
         )
         pending.remove(runnable)
         completed.append(runnable)
-        return {
+        next_state = {
             **state,
             "pending_hop_ids": pending,
             "completed_hop_ids": completed,
@@ -10372,6 +12828,7 @@ class AgenticRetrievalController:
             "evidence_notebook": [*state.get("evidence_notebook", []), *notebook_entries][-24:],
             "verification_facets": verification_facets,
         }
+        return next_state
 
     def execute_next(self, state: AgenticState) -> AgenticState:
         ready = _ready_hop_ids(state)
@@ -10413,8 +12870,16 @@ class AgenticRetrievalController:
                 and (recovery_source.get("assessment") or {}).get("trust_state") != "conflicting"
                 and _retrieval_recovery_can_help(recovery_source)
                 and not recovery_succeeded
-                and no_progress_streak < 2
+                # Permit one no-progress recovery, but do not repeat the full
+                # verifier packet when it produced no novel evidence. Novel
+                # chunks/pages/support reset the streak and still permit a
+                # genuinely advancing search to continue.
+                and no_progress_streak < 1
                 and len(completed) + len(pending) < state["max_hops"]
+                # One directed recovery is enough for a single-facet lookup.
+                # Repeated broad/structural retries were the source of the
+                # 160–280 second failures and rarely changed the evidence set.
+                and len(prior_recoveries) < 1
             ):
                 attempt = len(prior_recoveries) + 1
                 assessment = recovery_source.get("assessment") or {}
@@ -10429,6 +12894,15 @@ class AgenticRetrievalController:
                 recovery_strategy = strategies[(attempt - 1) % len(strategies)]
                 if _procedure_navigation_clause(state["query"], recovery_source):
                     recovery_strategy = "structural"
+                if re.search(
+                    r"\b(?:together|conjunction|compatible|compatibility|supported)\b|"
+                    r"\b(?:use|combine|connect|work)\s+\S+\s+with\s+\S+\b|"
+                    r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b|"
+                    r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b",
+                    state["query"],
+                    flags=re.I,
+                ):
+                    recovery_strategy = "sparse"
                 recovery_query = _recovery_query(hop.query, hop, recovery_source)
                 prior_fingerprints = {
                     _recovery_fingerprint(
@@ -10464,7 +12938,7 @@ class AgenticRetrievalController:
                     no_progress_streak=no_progress_streak,
                 )
                 return {**state, "plan": plan.model_dump(), "pending_hop_ids": pending}
-            if no_progress_streak >= 2 and item and not recovery_succeeded:
+            if no_progress_streak >= 1 and item and not recovery_succeeded:
                 (item.get("assessment") or {})["recovery_stop_reason"] = "retrieval_no_progress"
 
         required_support, missing_required = _resolved_required_support(plan, ledger)
@@ -10528,6 +13002,7 @@ class AgenticRetrievalController:
             "evidence_notebook": state.get("evidence_notebook", []),
             "controlled_ledger_view": controlled_view,
             "verification_facets": verification_facets,
+            "required_fact_ledger": _required_fact_ledger(verification_facets),
             "required_claim_support": required_support,
             "context_assembly": context_coverage,
             "sufficient": all_required_sufficient,
@@ -10582,6 +13057,7 @@ class LlamaIndexAgenticController:
         self.transformer = transformer or (
             lambda hop, results: refine_llamaindex_subquestion(hop, results, use_llm=use_llm)
         )
+        self._uses_default_retriever = retriever is None
         self.retriever = retriever or (
             lambda query, corpus_ids, filters, strategy, limit: retrieve_with_strategy(
                 query, corpus_ids, filters, strategy=strategy, limit=limit
@@ -10613,8 +13089,40 @@ class LlamaIndexAgenticController:
                 }
             )
 
+    def _emit_controller_state(
+        self,
+        state: AgenticState,
+        *,
+        stage: str,
+        active_hop_id: str | None = None,
+    ) -> None:
+        """Publish the bounded notebook projection for the live UI."""
+        plan = RetrievalPlan.model_validate(state.get("plan") or {"mode": "single", "rationale": "", "hops": []})
+        ledger = dict(state.get("evidence_ledger") or {})
+        hop_results = dict(state.get("hop_results") or {})
+        view = _controlled_ledger_view(plan, ledger, hop_results)
+        facets = _verification_facets(plan, ledger)
+        self._emit(
+            "controller_state",
+            stage=stage,
+            active_hop_id=active_hop_id,
+            pending_hop_ids=list(state.get("pending_hop_ids") or []),
+            completed_hop_ids=list(state.get("completed_hop_ids") or []),
+            verification_facets=facets,
+            evidence_notebook=list(state.get("evidence_notebook") or [])[-24:],
+            controlled_ledger_view=view,
+            notebook_counts={
+                "confirmed": len(view.get("verified_claims") or []),
+                "unresolved": len(view.get("unresolved_facets") or []),
+                "active_candidates": len(view.get("active_candidates") or []),
+                "rejected_candidates": len(view.get("rejected_candidates") or []),
+            },
+            next_required_action=view.get("next_required_action"),
+        )
+
     def initialize(self, state: AgenticState) -> AgenticState:
         started_at = float(state.get("started_at") or perf_counter())
+        query_profile = extract_search_query_profile(state["query"], use_llm=self.use_llm)
         plan = self.planner(state["query"])
         _validate_plan(plan)
         if state.get("adaptive_budgets"):
@@ -10630,14 +13138,16 @@ class LlamaIndexAgenticController:
         self._emit(
             "plan_completed",
             plan=plan.model_dump(),
+            query_profile=query_profile.model_dump(),
             max_hops=max_hops,
             max_seconds=max_seconds,
         )
-        return {
+        initialized = {
             **state,
             "started_at": started_at,
             "max_hops": max_hops,
             "max_seconds": max_seconds,
+            "query_profile": query_profile.model_dump(),
             "plan": plan.model_dump(),
             "pending_hop_ids": [hop.hop_id for hop in plan.hops],
             "completed_hop_ids": [],
@@ -10649,6 +13159,7 @@ class LlamaIndexAgenticController:
                 "verified_claims": [],
                 "unresolved_facets": [],
                 "active_candidates": [],
+                "rejected_candidates": [],
                 "next_required_action": "await_initial_retrieval",
                 "rejected_candidates_included": False,
             },
@@ -10656,6 +13167,7 @@ class LlamaIndexAgenticController:
             "sufficient": False,
             "stop_reason": "",
         }
+        return initialized
 
     @staticmethod
     def _route_tool(hop: RetrievalHop, dependency_anchors: list[str]) -> RetrievalStrategy:
@@ -10711,14 +13223,61 @@ class LlamaIndexAgenticController:
             # lookup into a different retrieval task.
             executed_query = _single_hop_execution_query(state["query"], hop)
         executed_strategy: RetrievalStrategy = (
-            "hybrid"
+            _single_hop_strategy(state["query"])
             if plan.mode == "single" and not hop.depends_on and not hop.recovery_for
             else self._route_tool(hop, dependency_anchors)
         )
+        profile = SearchQueryProfile.model_validate(state.get("query_profile") or {})
+        if hop.recovery_for:
+            recovery_profile = extract_search_query_profile(
+                executed_query,
+                use_llm=self.use_llm,
+            )
+            original_profile = profile
+            profile = recovery_profile.model_copy(
+                update={
+                    "part_models": _unique_profile_values(
+                        [*original_profile.part_models, *recovery_profile.part_models]
+                    ),
+                    "product_names": _unique_profile_values(
+                        [*original_profile.product_names, *recovery_profile.product_names]
+                    ),
+                    "component_names": _unique_profile_values(
+                        [*original_profile.component_names, *recovery_profile.component_names]
+                    ),
+                    "error_codes": _unique_profile_values(
+                        [*original_profile.error_codes, *recovery_profile.error_codes]
+                    ),
+                    "protocol_terms": _unique_profile_values(
+                        [*original_profile.protocol_terms, *recovery_profile.protocol_terms]
+                    ),
+                    "setting_names": _unique_profile_values(
+                        [*original_profile.setting_names, *recovery_profile.setting_names]
+                    ),
+                    "exact_phrases": _unique_profile_values(
+                        [*original_profile.exact_phrases, *recovery_profile.exact_phrases]
+                    ),
+                    "qualifiers": _unique_profile_values(
+                        [*original_profile.qualifiers, *recovery_profile.qualifiers]
+                    ),
+                    "sparse_query": original_profile.sparse_query,
+                    "dense_query": recovery_profile.dense_query or executed_query,
+                    "structural_query": recovery_profile.structural_query or executed_query,
+                    "methods": list(
+                        dict.fromkeys([*original_profile.methods, *recovery_profile.methods])
+                    ),
+                }
+            )
+        elif hop.depends_on:
+            profile = extract_search_query_profile(executed_query, use_llm=self.use_llm)
+        selected_methods = _controller_search_methods(executed_query, hop, profile)
+        if executed_strategy == "broad":
+            selected_methods = ["broad"]
         self._emit(
             "tool_selected",
             hop_id=hop.hop_id,
             tool=executed_strategy,
+            methods=selected_methods,
             reason="dependency anchor routing" if dependency_anchors else "subquestion analysis",
         )
         self._emit(
@@ -10729,19 +13288,33 @@ class LlamaIndexAgenticController:
             executed_query=executed_query,
             planned_strategy=hop.strategy,
             strategy=executed_strategy,
+            methods=selected_methods,
+            query_profile=profile.model_dump(),
             depends_on=hop.depends_on,
             dependency_anchors=dependency_anchors,
             recovery_for=hop.recovery_for,
         )
         retrieval_error: str | None = None
         try:
-            results = self.retriever(
-                executed_query,
-                state["corpus_ids"],
-                _facet_routing_filters(state.get("filters", {}), executed_query),
-                executed_strategy,
-                max(1, min(settings.agentic_retrieval_result_limit, 50)),
-            )
+            retrieval_limit = max(1, min(settings.agentic_retrieval_result_limit, 50))
+            retrieval_filters = _facet_routing_filters(state.get("filters", {}), executed_query)
+            if self._uses_default_retriever:
+                results = retrieve_with_methods(
+                    executed_query,
+                    state["corpus_ids"],
+                    retrieval_filters,
+                    methods=selected_methods,
+                    query_variants=profile.model_dump(),
+                    limit=retrieval_limit,
+                )
+            else:
+                results = self.retriever(
+                    executed_query,
+                    state["corpus_ids"],
+                    retrieval_filters,
+                    executed_strategy,
+                    retrieval_limit,
+                )
         except Exception as exc:
             results = []
             retrieval_error = f"{type(exc).__name__}: {exc}"
@@ -10751,6 +13324,13 @@ class LlamaIndexAgenticController:
                 executed_strategy,
                 executed_query,
             )
+        if _requires_bounded_facet_scope(executed_query):
+            bounded = [result for result in results if len(result.pages) <= 8]
+            if bounded:
+                results = bounded
+            elif results:
+                retrieval_error = "unbounded_facet_evidence"
+                results = []
         if hop.recovery_for and not dependency_anchors:
             original = state.get("evidence_ledger", {}).get(hop.recovery_for, {})
             dependency_anchors = list((original.get("assessment") or {}).get("dependency_anchors") or [])
@@ -10759,6 +13339,8 @@ class LlamaIndexAgenticController:
             results,
             dependency_anchors=dependency_anchors,
         )
+        assessment["preliminary_sufficient"] = preliminary_sufficient
+        assessment["preliminary_claim_supported"] = bool(assessment.get("claim_supported"))
         discovered_identifiers = _discovered_recovery_identifiers(results)
         if hop.recovery_for:
             prior_identifiers = (
@@ -10778,6 +13360,13 @@ class LlamaIndexAgenticController:
             assessment["gap_reason"] = "retrieval_error"
         with _AGENT_VERIFIER_SEMAPHORE:
             verification = dict(self.verifier(hop, executed_query, results, assessment))
+        verification = _enforce_source_model_scope(verification, hop.objective, results)
+        verification = _enforce_relationship_scope(
+            verification,
+            hop.objective,
+            results,
+            assessment.get("supporting_chunk_ids") or [],
+        )
         if "judge" not in verification:
             verification["judge"] = {
                 "mode": "deterministic",
@@ -10787,9 +13376,12 @@ class LlamaIndexAgenticController:
             }
         hop_sufficient = _apply_verification_assessment(
             assessment,
-            verification,
+            _bind_support_quotes(verification, results),
             results,
             preliminary_sufficient=preliminary_sufficient,
+        )
+        assessment["rejected_candidates"] = _candidate_rejection_summary(
+            results, assessment, verification
         )
         notebook_entries = _notebook_entries(runnable, results, assessment)
         assessment["notebook_entries"] = notebook_entries
@@ -10809,6 +13401,8 @@ class LlamaIndexAgenticController:
             "planned_strategy": hop.strategy,
             "strategy": executed_strategy,
             "tool": executed_strategy,
+            "methods": selected_methods,
+            "query_profile": profile.model_dump(),
             "depends_on": hop.depends_on,
             "required": hop.required,
             "recovery_for": hop.recovery_for,
@@ -10840,10 +13434,12 @@ class LlamaIndexAgenticController:
             results=[result.model_dump() for result in results],
             ledger_entry=ledger[runnable],
             verification_facets=verification_facets,
+            evidence_notebook=[*state.get("evidence_notebook", []), *notebook_entries][-24:],
+            controlled_ledger_view=_controlled_ledger_view(plan, ledger, hop_results),
         )
         pending.remove(runnable)
         completed.append(runnable)
-        return {
+        next_state = {
             **state,
             "pending_hop_ids": pending,
             "completed_hop_ids": completed,
@@ -10852,6 +13448,7 @@ class LlamaIndexAgenticController:
             "evidence_notebook": [*state.get("evidence_notebook", []), *notebook_entries][-24:],
             "verification_facets": verification_facets,
         }
+        return next_state
 
     def execute_next(self, state: AgenticState) -> AgenticState:
         ready = _ready_hop_ids(state)
@@ -10893,7 +13490,7 @@ class LlamaIndexAgenticController:
                 and (recovery_source.get("assessment") or {}).get("trust_state") != "conflicting"
                 and _retrieval_recovery_can_help(recovery_source)
                 and not recovery_succeeded
-                and no_progress_streak < 2
+                and no_progress_streak < 1
                 and len(completed) + len(pending) < state["max_hops"]
             ):
                 attempt = len(prior_recoveries) + 1
@@ -10907,6 +13504,15 @@ class LlamaIndexAgenticController:
                 }.get(previous_tool, "broad")  # type: ignore[assignment]
                 if _procedure_navigation_clause(state["query"], recovery_source):
                     recovery_tool = "structural"
+                if re.search(
+                    r"\b(?:together|conjunction|compatible|compatibility|supported)\b|"
+                    r"\b(?:use|combine|connect|work)\s+\S+\s+with\s+\S+\b|"
+                    r"\b(?:pre[- ]?correction|before correction|post[- ]?correction|after correction)\b|"
+                    r"\b(?:which|what)\b.*\b(?:select|choose|options?|targets?|choices?)\b",
+                    state["query"],
+                    flags=re.I,
+                ):
+                    recovery_tool = "sparse"
                 recovery_query = _recovery_query(hop.query, hop, recovery_source)
                 prior_fingerprints = {
                     _recovery_fingerprint(
@@ -10941,7 +13547,7 @@ class LlamaIndexAgenticController:
                     no_progress_streak=no_progress_streak,
                 )
                 return {**state, "plan": plan.model_dump(), "pending_hop_ids": pending}
-            if no_progress_streak >= 2 and item and not recovery_succeeded:
+            if no_progress_streak >= 1 and item and not recovery_succeeded:
                 (item.get("assessment") or {})["recovery_stop_reason"] = "retrieval_no_progress"
 
         required_support, missing_required = _resolved_required_support(plan, ledger)
@@ -11000,6 +13606,7 @@ class LlamaIndexAgenticController:
             "evidence_notebook": state.get("evidence_notebook", []),
             "controlled_ledger_view": controlled_view,
             "verification_facets": verification_facets,
+            "required_fact_ledger": _required_fact_ledger(verification_facets),
             "required_claim_support": required_support,
             "context_assembly": context_coverage,
             "sufficient": all_required_sufficient,

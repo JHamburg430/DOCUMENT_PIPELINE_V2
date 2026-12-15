@@ -15,6 +15,16 @@ REGRESSION_KEYS = {
     "required_answer_terms", "required_citation_document_ids",
     "required_event_types", "expect_abstention", "replay_query",
 }
+FEEDBACK_ISSUE_CODES = {
+    "wrong_answer",
+    "incomplete_answer",
+    "wrong_document_or_scope",
+    "missing_relevant_evidence",
+    "wrong_citation_or_page",
+    "question_should_clarify",
+    "model_misunderstood_question",
+    "other",
+}
 
 
 def validate_run_id(run_id: str) -> str:
@@ -34,6 +44,7 @@ def _public_case(row: dict[str, Any]) -> dict[str, Any]:
         "gateway_handoff_error": row.get("gateway_handoff_error"),
         "latest_fix": row.get("latest_fix"),
         "latest_regression": row.get("latest_regression"),
+        "feedback": row.get("feedback"),
     }
 
 
@@ -54,6 +65,11 @@ def get_case(dsn: str, run_id: str, *, include_snapshot: bool = False) -> dict[s
                  join agent_repair_fixes f on f.id = r.fix_id
                  where f.request_id = c.request_id
                  order by r.created_at desc, r.id desc limit 1) as latest_regression
+                ,(select jsonb_build_object('issue_codes', qf.issue_codes,
+                    'other_feedback', qf.other_feedback, 'created_at', qf.created_at)
+                 from agent_question_feedback qf
+                 where qf.source_run_id = c.source_run_id
+                 order by qf.created_at desc limit 1) as feedback
                 from agent_repair_cases c where c.source_run_id = %s""",
             (run_id,),
         ).fetchone()
@@ -65,7 +81,70 @@ def get_case(dsn: str, run_id: str, *, include_snapshot: bool = False) -> dict[s
     return result
 
 
-def save_case(dsn: str, job: dict[str, Any]) -> dict[str, Any]:
+def validate_question_feedback(issue_codes: list[str] | None, other_feedback: str | None) -> tuple[list[str], str]:
+    codes = list(dict.fromkeys(str(code).strip() for code in (issue_codes or []) if str(code).strip()))
+    invalid = sorted(set(codes) - FEEDBACK_ISSUE_CODES)
+    if invalid:
+        raise ValueError(f"Unsupported feedback issue code(s): {', '.join(invalid)}")
+    text = str(other_feedback or "").strip()
+    if len(text) > 4000:
+        raise ValueError("Other feedback must be 4000 characters or fewer.")
+    if not codes and not text:
+        raise ValueError("Select at least one issue or enter other feedback.")
+    if text and "other" not in codes:
+        codes.append("other")
+    if "other" in codes and not text:
+        raise ValueError("Describe the issue when selecting Other.")
+    return codes, text
+
+
+def save_question_feedback(
+    dsn: str,
+    *,
+    run_id: str,
+    issue_codes: list[str] | None,
+    other_feedback: str | None,
+) -> dict[str, Any]:
+    run_id = validate_run_id(run_id)
+    codes, text = validate_question_feedback(issue_codes, other_feedback)
+    with psycopg.connect(dsn, row_factory=dict_row) as conn:
+        case = conn.execute(
+            "select request_id, source_run_id, run_snapshot from agent_repair_cases where source_run_id = %s",
+            (run_id,),
+        ).fetchone()
+        if not case:
+            raise ValueError("Save the completed Agent run before recording feedback.")
+        row = conn.execute(
+            """insert into agent_question_feedback
+               (request_id, source_run_id, question, issue_codes, other_feedback, run_snapshot)
+               values (%s, %s, %s, %s::jsonb, %s, %s)
+               on conflict (source_run_id) do update set
+                 request_id = excluded.request_id,
+                 question = excluded.question,
+                 issue_codes = excluded.issue_codes,
+                 other_feedback = excluded.other_feedback,
+                 run_snapshot = excluded.run_snapshot,
+                 updated_at = now()
+               returning id, created_at""",
+            (
+                case["request_id"],
+                run_id,
+                str((case["run_snapshot"] or {}).get("query") or ""),
+                Jsonb(codes),
+                text or None,
+                Jsonb(case["run_snapshot"]),
+            ),
+        ).fetchone()
+    return {"id": str(row["id"]), "issue_codes": codes, "other_feedback": text, "created_at": row["created_at"].isoformat()}
+
+
+def save_case(
+    dsn: str,
+    job: dict[str, Any],
+    *,
+    issue_codes: list[str] | None = None,
+    other_feedback: str | None = None,
+) -> dict[str, Any]:
     run_id = validate_run_id(str(job.get("id") or ""))
     if job.get("surface") != "chat":
         raise ValueError("Only Agent page runs can be sent for repair.")
@@ -82,6 +161,9 @@ def save_case(dsn: str, job: dict[str, Any]) -> dict[str, Any]:
     saved = get_case(dsn, run_id)
     if saved is None:
         raise RuntimeError("Inserted Agent repair case was not readable.")
+    if issue_codes or other_feedback:
+        save_question_feedback(dsn, run_id=run_id, issue_codes=issue_codes, other_feedback=other_feedback)
+        saved = get_case(dsn, run_id)
     return saved
 
 

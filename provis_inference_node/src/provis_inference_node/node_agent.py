@@ -18,7 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .control import ControlPolicy, verify_command
-from .gateway import heartbeat_signature, node_request_signature
+from .gateway import heartbeat_signature, node_request_signature, normalize_inference_operation
 from .models import GpuSnapshot, LoadedModel, NodeSnapshot
 
 
@@ -252,18 +252,31 @@ class OllamaNode:
 
     def _warm_model(self, model: str, *, timeout: float) -> None:
         """Load a model and verify that Ollama reports it as ready."""
-        _json_request(
-            f"{self.endpoint}/api/generate",
-            method="POST",
-            body={
-                "model": model,
-                "prompt": " ",
-                "stream": False,
-                "keep_alive": "10m",
-                "options": {"num_predict": 1},
-            },
-            timeout=timeout,
-        )
+        try:
+            model_info = _json_request(f"{self.endpoint}/api/show", method="POST", body={"model": model}, timeout=min(10.0, timeout))
+        except Exception:
+            model_info = {}
+        capabilities = {str(value).strip().lower() for value in (model_info.get("capabilities") or [])}
+        if "embedding" in capabilities or "embeddings" in capabilities or "embed" in model.casefold():
+            _json_request(
+                f"{self.endpoint}/api/embed",
+                method="POST",
+                body={"model": model, "input": ["warmup"], "keep_alive": "10m"},
+                timeout=timeout,
+            )
+        else:
+            _json_request(
+                f"{self.endpoint}/api/generate",
+                method="POST",
+                body={
+                    "model": model,
+                    "prompt": " ",
+                    "stream": False,
+                    "keep_alive": "10m",
+                    "options": {"num_predict": 1},
+                },
+                timeout=timeout,
+            )
         loaded = set(_model_names(_json_request(f"{self.endpoint}/api/ps", timeout=min(10.0, timeout))))
         if model not in loaded:
             raise RuntimeError("model_not_ready")
@@ -320,9 +333,10 @@ class OllamaNode:
             if request_id in self._seen_inference_requests:
                 raise PermissionError("duplicate node inference request")
             self._seen_inference_requests[request_id] = issued_at
-        operation = str(unsigned.get("operation") or "")
-        if operation not in {"chat", "generate", "embeddings"}:
-            raise PermissionError("unsupported node inference operation")
+        try:
+            operation = normalize_inference_operation(str(unsigned.get("operation") or ""))
+        except ValueError as error:
+            raise PermissionError("unsupported node inference operation") from error
         payload = unsigned.get("payload")
         if not isinstance(payload, dict):
             raise ValueError("node inference payload must be an object")
@@ -406,14 +420,12 @@ class OllamaNode:
             raise RuntimeError("node gateway is not configured")
         request = envelope.get("request")
         payload = envelope.get("payload")
-        operation = str(envelope.get("operation") or "")
+        operation = normalize_inference_operation(str(envelope.get("operation") or ""))
         if not isinstance(request, dict) or not isinstance(payload, dict):
             raise ValueError("broker inference requires request and payload objects")
         application = str(request.get("application") or "")
         if application not in self.allowed_applications:
             raise PermissionError("application is not allowed on this node")
-        if operation not in {"chat", "generate", "embeddings"}:
-            raise ValueError("unsupported inference operation")
         body = {
             "node_id": self.node_id,
             "issued_at": time.time(),
@@ -489,6 +501,12 @@ class OllamaNode:
             upstream = {"model": model, "messages": messages, "stream": True}
             if payload.get("think") is not None:
                 upstream["think"] = payload["think"]
+            # The application client uses Ollama's structured-output contract.
+            # Preserve it across the local OpenAI-compatible adapter; dropping
+            # this field leaves the model unconstrained and causes downstream
+            # JSON parsing failures even though inference returns HTTP 200.
+            if payload.get("format") is not None:
+                upstream["format"] = payload["format"]
         elif operation == "generate":
             prompt = payload.get("prompt")
             if not isinstance(prompt, (str, list)):
@@ -539,6 +557,10 @@ class OllamaNode:
             upstream = {"model": model, "messages": messages, "stream": False}
             if payload.get("think") is not None:
                 upstream["think"] = payload["think"]
+            # Preserve Ollama's JSON-schema format when translating the
+            # OpenAI-compatible local request into the broker protocol.
+            if payload.get("format") is not None:
+                upstream["format"] = payload["format"]
             if options:
                 upstream["options"] = options
         elif operation == "generate":

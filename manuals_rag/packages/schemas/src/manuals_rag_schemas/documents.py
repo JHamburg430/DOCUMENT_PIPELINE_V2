@@ -32,6 +32,12 @@ class LogicalNode(BaseModel):
     section_path_json: list[str] = Field(default_factory=list)
     page_from: int
     page_to: int
+    # Page numbers are physical, one-based coordinates.  ``page_label`` is
+    # the PDF's printed label when the source exposes one; it is deliberately
+    # separate so a printed page 5-81 cannot be confused with physical page 168.
+    page_label: str | None = None
+    page_label_source: Literal["pdf_page_label", "physical_fallback", "unknown"] = "unknown"
+    page_coordinate_system: Literal["physical_1_based"] = "physical_1_based"
     text_raw: str = ""
     text_normalized: str = ""
     table_json: dict[str, Any] | None = None
@@ -81,6 +87,7 @@ class QueryRequest(BaseModel):
     filters: dict[str, list[str] | bool | str | int] = Field(default_factory=dict)
     response_mode: str = "answer_with_citations"
     retrieval_orchestrator: Literal["baseline", "langgraph_agent", "llamaindex_agent"] = "baseline"
+    retrieval_policy: Literal["disabled", "shadow", "learned"] = "disabled"
     max_retrieval_hops: int = Field(default=4, ge=1, le=8)
     max_retrieval_seconds: float | None = Field(default=None, ge=5, le=300)
     include_source_assets: bool = False
@@ -98,6 +105,7 @@ class ReactAgentRequest(BaseModel):
     corpus_ids: list[str] = Field(min_length=1, max_length=16)
     filters: dict[str, list[str] | bool | str | int] = Field(default_factory=dict)
     retrieval_orchestrator: Literal["langgraph_agent", "llamaindex_agent"] = "langgraph_agent"
+    retrieval_policy: Literal["disabled", "shadow", "learned"] = "disabled"
     max_retrieval_hops: int = Field(default=6, ge=1, le=8)
     max_retrieval_seconds: float | None = Field(default=None, ge=5, le=300)
     max_tool_calls: int = Field(default=4, ge=1, le=6)
@@ -126,3 +134,4 @@ class AnswerResponse(BaseModel):
     warnings: list[str]
     followup_questions: list[str]
     insufficient_evidence: bool
+    evidence_gap: dict[str, Any] = Field(default_factory=dict)

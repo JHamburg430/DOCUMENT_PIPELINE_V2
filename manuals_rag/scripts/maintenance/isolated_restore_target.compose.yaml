@@ -1,0 +1,93 @@
+services:
+  postgres:
+    image: "${RESTORE_POSTGRES_IMAGE:?digest-pinned image required}"
+    environment:
+      POSTGRES_DB: "${RESTORE_POSTGRES_DB:?database required}"
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:${RESTORE_POSTGRES_PORT:?port required}:5432"
+    volumes:
+      - restore_postgres:/var/lib/postgresql/data
+    networks: [restore_isolated]
+    labels: &disposable_labels
+      manuals_rag.disposable: "true"
+      manuals_rag.isolation_id: "${RESTORE_ISOLATION_ID:?isolation id required}"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+  qdrant:
+    image: "${RESTORE_QDRANT_IMAGE:?digest-pinned image required}"
+    environment:
+      # Compose expands the protected env-file value into the container
+      # environment. The key is never placed in a command argument or ledger.
+      QDRANT__SERVICE__API_KEY: "${RESTORE_QDRANT_API_KEY:?rehearsal API key required}"
+    ports:
+      - "127.0.0.1:${RESTORE_QDRANT_PORT:?port required}:6333"
+    volumes:
+      - restore_qdrant:/qdrant/storage
+    networks: [restore_isolated]
+    labels: *disposable_labels
+    restart: "no"
+
+  minio:
+    image: "${RESTORE_MINIO_IMAGE:?digest-pinned image required}"
+    command: ["server", "/data"]
+    environment:
+      MINIO_ROOT_USER: "${RESTORE_MINIO_ROOT_USER:?user required}"
+      MINIO_ROOT_PASSWORD: "${RESTORE_MINIO_ROOT_PASSWORD:?password required}"
+    ports:
+      - "127.0.0.1:${RESTORE_MINIO_PORT:?port required}:9000"
+    volumes:
+      - restore_minio:/data
+    networks: [restore_isolated]
+    labels: *disposable_labels
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+  redis:
+    image: "${RESTORE_REDIS_IMAGE:?digest-pinned image required}"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    ports:
+      - "127.0.0.1:${RESTORE_REDIS_PORT:?port required}:6379"
+    tmpfs:
+      - /data
+    networks: [restore_isolated]
+    labels: *disposable_labels
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    restart: "no"
+
+networks:
+  restore_isolated:
+    name: "${RESTORE_NETWORK:?network required}"
+    # This is a disposable development restore target. Keep the network name
+    # unique and publish only loopback ports, but allow host-side attestation
+    # and restore verification to reach the isolated services. The shared
+    # compose network and production services are not changed by this target.
+    labels:
+      manuals_rag.disposable: "true"
+      manuals_rag.isolation_id: "${RESTORE_ISOLATION_ID:?isolation id required}"
+
+volumes:
+  restore_postgres:
+    name: "${RESTORE_POSTGRES_VOLUME:?volume required}"
+    labels: &volume_labels
+      manuals_rag.disposable: "true"
+      manuals_rag.isolation_id: "${RESTORE_ISOLATION_ID:?isolation id required}"
+  restore_qdrant:
+    name: "${RESTORE_QDRANT_VOLUME:?volume required}"
+    labels: *volume_labels
+  restore_minio:
+    name: "${RESTORE_MINIO_VOLUME:?volume required}"
+    labels: *volume_labels

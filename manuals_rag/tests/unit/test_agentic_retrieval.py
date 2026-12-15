@@ -1,11 +1,13 @@
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
 from manuals_rag_answering.agentic_retrieval import (
     AgenticRetrievalController,
     LlamaIndexAgenticController,
+    SearchQueryProfile,
     RetrievalHop,
     RetrievalPlan,
     build_langgraph_agentic_retriever,
@@ -20,6 +22,7 @@ from manuals_rag_answering.agentic_retrieval import (
     query_requires_visual_evidence,
     visual_evidence_unavailable_answer,
     _assess_hop_evidence,
+    _apply_verification_assessment,
     _facets_complete,
     _procedure_search_aliases,
     _structural_recovery_clause,
@@ -27,12 +30,20 @@ from manuals_rag_answering.agentic_retrieval import (
     _recovery_lineage,
     _verification_facets,
     _facet_routing_filters,
+    _candidate_rejection_summary,
+    _controlled_ledger_view,
+    _enforce_source_model_scope,
+    _direct_enumerated_value_support,
+    _direct_manual_relationship_support,
+    _direct_facet_anchor_support,
+    _rewrite_preserves_scope,
     _direct_atomic_measurement_support,
     _direct_ca_e100_camera_count_support,
     _direct_ca_u5_voltage_support,
     _direct_ljx8000_hub_isolation_support,
     _direct_lr_zh_reflected_light_support,
     _direct_ljx8000_studio5000_procedure_support,
+    _direct_local_relationship_mapping_support,
     _direct_iv4_thermal_support,
     _direct_controller_image_capacity_support,
     _direct_devid_protocol_mapping_support,
@@ -49,7 +60,12 @@ from manuals_rag_answering.agentic_retrieval import (
     _direct_compound_electrical_rating_support,
     _direct_compound_laser_measurement_support,
     _exact_structured_single_plan,
+    _generic_single_facet_plan,
     _single_hop_execution_query,
+    _single_hop_strategy,
+    _controller_search_methods,
+    extract_search_query_profile,
+    _relationship_pair_supported,
     _direct_feature_amplifier_type_support,
     _direct_gl_fb_floor_column_range_support,
     _direct_gl_r60h_stop_distance_support,
@@ -70,10 +86,255 @@ from manuals_rag_answering.agentic_retrieval import (
     _direct_structured_compatibility_support,
     _direct_structured_power_source_support,
     _direct_variable_type_support,
+    _result_supports_branch_scope,
     verify_retrieval_claim,
 )
 from manuals_rag_common.config import settings
 from manuals_rag_schemas.documents import SearchResult
+
+
+def _scope_result(content: str) -> SearchResult:
+    return SearchResult(
+        chunk_id="scope-chunk",
+        score=1.0,
+        title="Manual",
+        document_version_id="version-1",
+        source_document_id="document-1",
+        pages=[10],
+        section_path=["specifications"],
+        content=content,
+        metadata={"product_model": "LJ-S8000", "product_models": ["LJ-S8000"]},
+    )
+
+
+def test_verifier_rejects_narrow_variant_claim_for_requested_model():
+    result = _scope_result("RS-232C; LJ-S8002: supports up to 230400 bps baud rate")
+    verification = _enforce_source_model_scope(
+        {
+            "trust_state": "confirmed",
+            "claim_supported": True,
+            "supporting_chunk_ids": [result.chunk_id],
+            "verbatim_support_quotes": {result.chunk_id: result.content},
+        },
+        "What baud rates are available for the LJ-S8000 RS-232C interface?",
+        [result],
+    )
+
+    assert verification["claim_supported"] is False
+    assert verification["trust_state"] == "unresolved"
+    assert verification["failure_kind"] == "wrong_scope"
+    assert verification["out_of_scope_chunk_ids"] == [result.chunk_id]
+
+
+def test_verifier_keeps_exact_model_claim_confirmed():
+    result = _scope_result("RS-232C; LJ-S8000: supports up to 230400 bps baud rate")
+    verification = _enforce_source_model_scope(
+        {
+            "trust_state": "confirmed",
+            "claim_supported": True,
+            "supporting_chunk_ids": [result.chunk_id],
+            "verbatim_support_quotes": {result.chunk_id: result.content},
+        },
+        "What baud rates are available for the LJ-S8000 RS-232C interface?",
+        [result],
+    )
+
+    assert verification["claim_supported"] is True
+    assert verification["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_verifier_accepts_model_scoped_atomic_quote_without_repeated_model_name():
+    result = _scope_result("Use a wire with 80°C or higher temperature rating.")
+    verification = _enforce_source_model_scope(
+        {
+            "trust_state": "confirmed",
+            "claim_supported": True,
+            "supporting_chunk_ids": [result.chunk_id],
+            "verbatim_support_quotes": {result.chunk_id: result.content},
+        },
+        "What temperature rating is required for LJ-S8000 wiring?",
+        [result],
+    )
+
+    assert verification["claim_supported"] is True
+    assert verification["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_direct_enumeration_prefers_complete_available_values_over_variant_row():
+    wrong_variant = _scope_result(
+        "Model name: RS-232C; LJ-S8002: supports up to 230400 bps baud rate"
+    )
+    complete = _scope_result(
+        "LJ-S8000 RS-232C interface: select the baud rate from 9600, 19200, "
+        "38400, 57600, 115200, or 230400 bps."
+    ).model_copy(update={"chunk_id": "complete-chunk"})
+
+    verification = _direct_enumerated_value_support(
+        "What baud rates are available for the LJ-S8000 RS-232C interface?",
+        [wrong_variant, complete],
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["complete-chunk"]
+    assert "9600" in verification["confirmed_value"]
+
+
+@pytest.mark.parametrize(
+    ("question", "content"),
+    [
+        (
+            "What temperature rating is required for LJ-S8000 wiring?",
+            "Use a wire with 80°C or higher temperature rating.",
+        ),
+        (
+            "Which measurement targets can I select on the LJ-S8000?",
+            "Select the measurement target from the following: Point/Auxiliary Target 1/Auxiliary Target 2/Auxiliary Target 3/Auxiliary Target 4.",
+        ),
+        (
+            "Which field accepts the pre-correction measurement data on the LJ-S8000?",
+            "Enter the current measurement values in the [Before Correction] field.",
+        ),
+        (
+            "Can I use EtherNet/IP with PROFINET on the LJ-S8000?",
+            "PLC: Link, EtherNet/IP, and EtherCAT cannot be used in conjunction with PROFINET.",
+        ),
+    ],
+)
+def test_facet_anchor_support_promotes_local_source_relationship(question, content):
+    verification = _direct_facet_anchor_support(question, [_scope_result(content)])
+
+    assert verification is not None
+    assert verification["claim_supported"] is True
+    assert verification["supporting_chunk_ids"] == ["scope-chunk"]
+    assert content in verification["verbatim_support_quotes"]["scope-chunk"]
+
+
+def test_facet_anchor_support_does_not_promote_unqualified_neighboring_facet():
+    result = _scope_result("Enter the post-correction measurement values in the [After Correction] field.")
+
+    assert _direct_facet_anchor_support(
+        "Which field accepts the pre-correction measurement data on the LJ-S8000?", [result]
+    ) is None
+
+
+def test_facet_anchor_support_does_not_promote_generic_pre_correction_context():
+    result = _scope_result(
+        "For both measured values, a pre-correction and post-correction value is configured."
+    )
+
+    assert _direct_facet_anchor_support(
+        "Which field accepts the pre-correction measurement data on the LJ-S8000?", [result]
+    ) is None
+
+
+def test_manual_relationship_support_promotes_full_image_range_label():
+    result = _scope_result(
+        "Image Region Generation Range: Select a generation range for the image region. "
+        "Full image: The entire image is the range for image region generation."
+    ).model_copy(update={"pages": [178]})
+
+    verification = _direct_manual_relationship_support(
+        "How do I select the full image range on the LJ-S8000?", [result]
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["scope-chunk"]
+
+
+def test_manual_relationship_support_rejects_generic_before_correction_value():
+    generic = _scope_result(
+        "Execute the auto zero processing by writing a measured value before correction."
+    ).model_copy(update={"chunk_id": "generic"})
+    field = _scope_result(
+        "3 Click [Input Meas. Value], then enter the current measurement values in the "
+        "[Before Correction] field."
+    ).model_copy(update={"chunk_id": "field"})
+
+    verification = _direct_manual_relationship_support(
+        "Which field accepts the pre-correction measurement data on the LJ-S8000?",
+        [generic, field],
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["field"]
+
+
+def test_manual_relationship_support_promotes_correction_input_menu():
+    result = _scope_result(
+        "3 Click [Correction Value 1] - [Input Meas. Value], then enter the current measurement values."
+    ).model_copy(update={"chunk_id": "menu"})
+
+    verification = _direct_manual_relationship_support(
+        "Which menu item opens the input screen for Correction Value 1?", [result]
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["menu"]
+
+
+def test_manual_relationship_support_uses_same_chunk_command_context_for_exw():
+    result = _scope_result(
+        "During inspection, when the [Currently Valid Execute No.] is changed to the number "
+        "of the next object type with the EXW command, execution/non-execution is changed."
+    ).model_copy(update={
+        "chunk_id": "exw",
+        "metadata": {
+            "local_rerank_context": (
+                "Start of program Specify the object number using the command [EXW] "
+                "(When 'Currently Valid Execute No.' is '1')"
+            )
+        },
+    })
+
+    verification = _direct_manual_relationship_support(
+        "When should I use the EXW command to set the object number?", [result]
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["exw"]
+    assert "Start of program" in verification["confirmed_value"]
+    assert "object number" in verification["confirmed_value"]
+
+
+def test_manual_relationship_support_binds_plc_failure_to_automatic_recovery():
+    automatic = _scope_result(
+        "Cyclic communication was interrupted. When recovery is possible, recovery occurs automatically."
+    ).model_copy(update={"chunk_id": "automatic", "pages": [490]})
+    link_failure = _scope_result(
+        "Failed to establish a link with the PLC when PLC-Link was enabled."
+    ).model_copy(update={"chunk_id": "link", "pages": [487]})
+
+    verification = _direct_manual_relationship_support(
+        "Does the LJ-S8000 automatically try to reconnect after a PLC link failure?",
+        [automatic, link_failure],
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["automatic", "link"]
+
+
+def test_manual_relationship_support_prefers_single_plc_reconnect_record():
+    result = _scope_result(
+        "The system failed to establish PLC: Link communication with the PLC, and the "
+        "initialization process is occurring in order to reconnect."
+    ).model_copy(update={"pages": [304]})
+
+    verification = _direct_manual_relationship_support(
+        "Does the LJ-S8000 automatically try to reconnect after a PLC link failure?", [result]
+    )
+
+    assert verification is not None
+    assert verification["supporting_chunk_ids"] == ["scope-chunk"]
+
+
+def test_enumeration_anchor_does_not_promote_selection_prose_without_a_list():
+    result = _scope_result(
+        "Select a point or line and then select the measurement target to be used."
+    )
+
+    assert _direct_facet_anchor_support(
+        "Which measurement targets can I select on the LJ-S8000?", [result]
+    ) is None
 
 
 def test_facet_routing_filters_are_derived_per_query_without_scope_leakage():
@@ -96,6 +357,106 @@ def test_facet_routing_filters_preserve_explicit_request_scope():
     base = {"source_document_id": "caller-selected", "version_signal": "false"}
 
     assert _facet_routing_filters(base, "CA-EN100U error code 123 revision history") == base
+
+
+def test_rewrite_contract_preserves_identifiers_values_and_dependency_anchors():
+    original = "For XG-8000, find the 24 VDC input setting."
+    assert _rewrite_preserves_scope(original, "XG-8000 24 VDC input setting", ["XG-8000"])
+    assert not _rewrite_preserves_scope(original, "Find the input setting", ["XG-8000"])
+
+
+def test_controlled_ledger_retains_bounded_rejection_reasons_without_text():
+    result = _result("wrong", "other-manual", "Unrelated content")
+    assessment = {
+        "trust_state": "unresolved",
+        "result_assessments": [
+            {
+                "chunk_id": "wrong",
+                "scope_supported": False,
+                "term_coverage": 0.02,
+                "missing_facets": ["identifier"],
+                "claim_supported": False,
+            }
+        ],
+    }
+    rejected = _candidate_rejection_summary(
+        [result], assessment, {"out_of_scope_chunk_ids": ["wrong"]}
+    )
+    assert rejected == [{
+        "chunk_id": "wrong",
+        "document_id": "other-manual",
+        "pages": [1],
+        "reasons": ["low_query_alignment", "missing_identifier", "out_of_scope"],
+    }]
+    view = _controlled_ledger_view(
+        RetrievalPlan(hops=[RetrievalHop(hop_id="lookup", objective="lookup", query="lookup")]),
+        {"lookup": {"sufficient": False, "assessment": {"rejected_candidates": rejected}}},
+        {"lookup": [result.model_dump()]},
+    )
+    assert view["rejected_candidates_included"] is True
+    assert view["rejected_candidates"][0]["chunk_id"] == "wrong"
+    assert "content" not in view["rejected_candidates"][0]
+
+
+def test_controlled_ledger_promotes_sufficient_recovery_and_retains_related_evidence():
+    plan = RetrievalPlan(
+        hops=[
+            RetrievalHop(hop_id="trigger", objective="Trigger troubleshooting", query="trigger"),
+            RetrievalHop(
+                hop_id="trigger_recovery",
+                objective="Trigger troubleshooting",
+                query="trigger corrective action",
+                required=False,
+                recovery_for="trigger",
+            ),
+        ]
+    )
+    primary = _result("condition", "doc", "Trigger Ready must be high before input is accepted.")
+    recovery_support = _result("corrective", "doc", "Check the PLC connection and settings.")
+    recovery_context = _result("setting", "doc", "Disable PLC-Link when it is not used.")
+    view = _controlled_ledger_view(
+        plan,
+        {
+            "trigger": {
+                "sufficient": False,
+                "assessment": {
+                    "trust_state": "unresolved",
+                    "lead_chunk_ids": ["condition"],
+                },
+            },
+            "trigger_recovery": {
+                "sufficient": True,
+                "recovery_for": "trigger",
+                "assessment": {
+                    "trust_state": "confirmed",
+                    "supporting_chunk_ids": ["corrective"],
+                    "complementary_chunk_ids": ["setting"],
+                    "evidence_roles": {
+                        "corrective": "primary_support",
+                        "setting": "complementary_support",
+                    },
+                },
+            },
+        },
+        {
+            "trigger": [primary.model_dump()],
+            "trigger_recovery": [recovery_support.model_dump(), recovery_context.model_dump()],
+        },
+    )
+
+    assert view["unresolved_facets"] == []
+    assert view["verified_claims"] == [{
+        "facet_id": "trigger",
+        "requirement": "Trigger troubleshooting",
+        "chunk_ids": ["corrective"],
+        "status": "verified",
+        "source_hop_id": "trigger_recovery",
+        "recovered": True,
+    }]
+    related = {item["chunk_id"]: item for item in view["related_evidence"]}
+    assert related["corrective"]["proof_status"] == "verified"
+    assert related["setting"]["evidence_role"] == "complementary_support"
+    assert related["setting"]["proof_status"] == "context_only"
 
 
 def _result(chunk_id: str, document_id: str, content: str) -> SearchResult:
@@ -127,6 +488,69 @@ def _invoke(
             "max_hops": max_hops,
         }
     )
+
+
+def test_search_profile_keeps_dense_semantics_and_extracts_sparse_anchors():
+    query = "Which setting does the LJ-S8000 use for Correction Value 2?"
+
+    profile = extract_search_query_profile(query, use_llm=False)
+
+    assert profile.dense_query == query
+    assert profile.structural_query == query
+    assert "LJ-S8000" in profile.sparse_query
+    assert "dense" in profile.methods
+    assert "structural" in profile.methods
+
+
+def test_controller_search_methods_are_complementary_and_do_not_require_special():
+    query = "Which setting does the LJ-S8000 use for Correction Value 2?"
+    profile = SearchQueryProfile(
+        part_models=["LJ-S8000"],
+        setting_names=["Correction Value 2"],
+        sparse_query="LJ-S8000 Correction Value 2",
+        dense_query=query,
+        structural_query=query,
+        methods=["dense", "sparse", "structural"],
+    )
+    hop = RetrievalHop(hop_id="lookup", objective=query, query=query, strategy="hybrid")
+
+    methods = _controller_search_methods(query, hop, profile)
+
+    assert methods == ["dense", "sparse", "structural"]
+    assert "special" not in methods
+
+
+def test_default_controller_passes_method_specific_queries(monkeypatch):
+    import manuals_rag_answering.agentic_retrieval as agentic_module
+
+    query = "Which setting does the LJ-S8000 use for Correction Value 2?"
+    plan = RetrievalPlan(
+        hops=[RetrievalHop(hop_id="lookup", objective=query, query=query, strategy="hybrid")]
+    )
+    calls = []
+
+    def fake_retrieve(query, corpus_ids, filters, *, methods, query_variants, limit):
+        calls.append({"query": query, "methods": methods, "query_variants": query_variants, "limit": limit})
+        return [_result("profiled", "manual", "The setting is documented in the manual.")]
+
+    monkeypatch.setattr(agentic_module, "retrieve_with_methods", fake_retrieve)
+    controller = AgenticRetrievalController(
+        use_llm=False,
+        planner=lambda _query: plan,
+        verifier=lambda _hop, _query, results, _assessment: _verifier_payload(
+            [results[0].chunk_id], {results[0].chunk_id: results[0].content}
+        ),
+    )
+
+    output = _invoke(build_langgraph_agentic_retriever, controller, query=query, max_hops=1)
+
+    assert output["sufficient"] is True
+    assert len(calls) == 1
+    assert calls[0]["query"] == query
+    assert calls[0]["methods"] == ["dense", "sparse", "structural"]
+    assert calls[0]["query_variants"]["dense_query"] == query
+    assert "LJ-S8000" in calls[0]["query_variants"]["sparse_query"]
+    assert calls[0]["query_variants"]["structural_query"] == query
 
 
 def _verifier_payload(
@@ -218,6 +642,92 @@ def test_verifier_accepts_support_ids_with_quotes_from_their_own_chunks(monkeypa
     assert output["trust_state"] == "confirmed"
     assert output["supporting_chunk_ids"] == ["alpha", "beta"]
     assert output["invalid_support_quote_ids"] == []
+
+
+def test_hop_assessment_retains_distinct_cause_and_action_as_complementary_evidence():
+    query = "What is the cause and corrective action when trigger signal error occurs?"
+    cause = _result(
+        "trigger-cause",
+        "lj-s8000",
+        "The trigger signal was not accepted when trigger input is disabled or when Trigger Ready is not high.",
+    )
+    action = _result(
+        "plc-action",
+        "lj-s8000",
+        "Corrective action: check the connection with the PLC and the settings of the PLC.",
+    )
+
+    sufficient, assessment = _assess_hop_evidence(query, [cause, action])
+
+    assert sufficient is False
+    assert assessment["evidence_roles"]["trigger-cause"] == "complementary_support"
+    assert assessment["evidence_roles"]["plc-action"] == "complementary_support"
+    assert set(assessment["complementary_chunk_ids"]) == {"trigger-cause", "plc-action"}
+    assert not set(assessment["complementary_chunk_ids"]) & set(assessment["supporting_chunk_ids"])
+
+
+def test_verifier_reconciliation_demotes_unselected_relevant_candidates_to_complementary():
+    primary = _result("primary", "lj-s8000", "Corrective action: check the connection with the PLC.")
+    cause = _result("cause", "lj-s8000", "The trigger was not accepted when Trigger Ready is not high.")
+    assessment = {
+        "claim_supported": True,
+        "result_assessments": [
+            {
+                "chunk_id": primary.chunk_id,
+                "scope_supported": True,
+                "relationship_supported": True,
+                "bounded_facet_scope": True,
+                "term_coverage": 0.8,
+            },
+            {
+                "chunk_id": cause.chunk_id,
+                "scope_supported": True,
+                "relationship_supported": True,
+                "bounded_facet_scope": True,
+                "term_coverage": 0.4,
+            },
+        ],
+    }
+    verification = _verifier_payload([primary.chunk_id], {primary.chunk_id: primary.content})
+
+    sufficient = _apply_verification_assessment(
+        assessment,
+        verification,
+        [primary, cause],
+        preliminary_sufficient=True,
+    )
+
+    assert sufficient is True
+    assert assessment["evidence_roles"] == {
+        "primary": "primary_support",
+        "cause": "complementary_support",
+    }
+    assert assessment["complementary_chunk_ids"] == ["cause"]
+
+
+def test_verifier_confirmation_clears_stale_preliminary_facets():
+    result = _result("confirmed", "lj-s8000", "Click [Correction Value 1] - [Input Meas. Value].")
+    assessment = {
+        "claim_supported": False,
+        "missing_claim_facets": ["location_target"],
+        "result_assessments": [{
+            "chunk_id": result.chunk_id,
+            "scope_supported": True,
+            "relationship_supported": True,
+            "bounded_facet_scope": True,
+            "term_coverage": 0.8,
+        }],
+    }
+    verification = _verifier_payload([result.chunk_id], {result.chunk_id: result.content})
+
+    assert _apply_verification_assessment(
+        assessment,
+        verification,
+        [result],
+        preliminary_sufficient=False,
+    ) is True
+    assert assessment["missing_claim_facets"] == []
+    assert assessment["gap_reason"] == ""
 
 
 def test_visual_dependency_router_is_conservative_for_spatial_manual_questions():
@@ -1380,6 +1890,66 @@ def test_comparison_planner_assigns_trailing_details_to_matching_branches():
     )
 
 
+def test_comparison_planners_repeat_shared_metrics_for_elliptical_right_scope(monkeypatch):
+    query = (
+        "Compare the LJ-X8000A maximum sampling speed and trigger interval for an "
+        "LJ-X8000 Series head versus an LJ-V7000 Series head."
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(
+            AssertionError("deterministic comparison planning must run before model planning")
+        ),
+    )
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=True)
+        assert plan.mode == "parallel"
+        assert len(plan.hops) == 2
+        assert [hop.query for hop in plan.hops] == [
+            (
+                "What is the LJ-X8000A maximum sampling speed and trigger interval for an "
+                "LJ-X8000 Series head?"
+            ),
+            (
+                "What is the LJ-X8000A maximum sampling speed and trigger interval for an "
+                "LJ-V7000 Series head?"
+            ),
+        ]
+        assert all("maximum sampling speed" in hop.query for hop in plan.hops)
+        assert all("trigger interval" in hop.query for hop in plan.hops)
+        assert "LJ-X8000 Series head" in plan.hops[0].query
+        assert "LJ-V7000 Series head" in plan.hops[1].query
+
+
+def test_comparison_ellipsis_does_not_cross_contaminate_product_scopes():
+    query = (
+        "Compare the LJ-X8000A maximum sampling speed and trigger interval for an "
+        "LJ-X8000 Series head versus an LJ-V7000 Series head."
+    )
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=False)
+        assert "LJ-V7000" not in plan.hops[0].query
+        assert "LJ-X8000 Series" not in plan.hops[1].query
+        # The common controller remains on both sides; only the compared head
+        # scope is substituted.
+        assert all("LJ-X8000A" in hop.query for hop in plan.hops)
+
+
+def test_comparison_ellipsis_does_not_overwrite_explicit_right_predicate():
+    query = (
+        "Compare the cable length for an IV4-G120 camera versus the power rating of an "
+        "LJ-X8000 controller."
+    )
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=False)
+        assert "cable length" in plan.hops[0].query
+        assert "power rating" in plan.hops[1].query
+        assert "cable length" not in plan.hops[1].query
+
+
 def test_model_planners_split_independent_interrogative_facets(monkeypatch):
     query = "For KV-X Series, which software is listed and what upgrade benefit is stated?"
 
@@ -1485,6 +2055,40 @@ def test_verifier_confirms_lr_w70_analog_limit_range_without_llm(monkeypatch):
 
     assert output["trust_state"] == "confirmed"
     assert output["supporting_chunk_ids"] == ["analog-limits"]
+
+
+def test_verifier_promotes_scoped_exact_control_without_preliminary_model_support(monkeypatch):
+    query = "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?"
+    supported = _result(
+        "cv-x-command-0028",
+        "cv-x-doc",
+        "Column headers: 6bit > 5bit > 4bit > 3bit > 2bit > 1bit > 0bit; "
+        "Row headers: 0028 65.0 > Command output area; Cell value: Command Result; "
+        "Row: 15; Column: 3",
+    ).model_copy(
+        update={
+            "title": "AS_152507_CV-X_UM_C81US_KA_GB_2045_5.pdf",
+            "metadata": {
+                "chunk_type": "table_record",
+                "product_model": "CV-X482",
+                "product_family": "CV-X Series",
+            },
+        }
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (_ for _ in ()).throw(AssertionError("LLM verifier must not run")),
+    )
+
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="command_lookup", objective=query, query=query),
+        query,
+        [supported],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["cv-x-command-0028"]
 
 
 def test_verifier_confirms_sz_v32n_protocol_selection_without_llm(monkeypatch):
@@ -1774,6 +2378,30 @@ def test_scope_matching_combines_separate_product_family_and_model_metadata():
     ) is True
 
 
+def test_scope_matching_accepts_alphanumeric_member_of_family_like_product_model():
+    from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
+
+    result = _result(
+        "iv-hg-cause",
+        "iv-hg-manual",
+        "Column headers: Cause; Row headers: Sensor program damaged. Initialization necessary.",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "table_record",
+                "product_model": "IV-HG",
+                "product_family": None,
+                "product_models": [],
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(
+        "What cause is listed for IV-HG500CA when the sensor program is damaged?",
+        result,
+    ) is True
+
+
 def test_scope_matching_normalizes_spaced_colon_in_authoritative_manufacturer():
     from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
 
@@ -1907,6 +2535,120 @@ def test_scope_matching_accepts_device_family_when_primary_model_is_parser_noise
         "For the XG-X Series inline 3D inspection system, which dent-depth conditions can be inspected?",
         result,
     ) is True
+
+
+def test_scope_matching_accepts_concrete_variant_under_explicit_family_metadata():
+    from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
+
+    result = _result(
+        "cv-x-family",
+        "cv-x-manual",
+        "The command output area maps command 0028 to result 65.0.",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "product_family": "CV-X Series",
+                "product_model": "",
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(
+        "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?",
+        result,
+    ) is True
+
+
+def test_scope_matching_accepts_concrete_variant_under_routing_family_metadata():
+    from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
+
+    result = _result(
+        "cv-x-routing-family",
+        "cv-x-manual",
+        "Command output area: 0028 65.0 Command Data 2.",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "product_model": "CV-X",
+                "product_family": "CV-X Series",
+                "routing_product_models": ["CV-X", "C81US"],
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(
+        "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?",
+        result,
+    ) is True
+
+
+def test_scope_matching_does_not_promote_routing_sibling_model():
+    from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
+
+    result = _result(
+        "cv-x-routing-sibling",
+        "cv-x-manual",
+        "Command output area: 0028 65.0 Command Data 2.",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "product_model": "CV-X480",
+                "product_family": "CV-X Series",
+                "routing_product_models": ["CV-X480"],
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(
+        "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?",
+        result,
+    ) is False
+
+
+def test_generic_command_output_mapping_extracts_adjacent_table_label():
+    from manuals_rag_answering.generator import _concise_exact_control_answer
+
+    result = _result(
+        "command-output",
+        "cv-x-manual",
+        "0025 0026 0027 0028 65.0 Command Data 2 0029 0030",
+    )
+    answer, sources = _concise_exact_control_answer(
+        "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?",
+        [result],
+    )
+
+    assert answer == (
+        "Command 0028 / 65.0 maps to Command Data 2 in the command output area; "
+        "it is distinct from the separate Command Result field in that table."
+    )
+    assert [item.chunk_id for item in sources] == [result.chunk_id]
+
+
+def test_scope_matching_does_not_promote_sibling_concrete_model():
+    from manuals_rag_answering.agentic_retrieval import _result_supports_branch_scope
+
+    result = _result(
+        "cv-x-sibling",
+        "cv-x-manual",
+        "The command output area maps command 0028 to result 65.0.",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "product_family": "CV-X Series",
+                "product_model": "CV-X480",
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(
+        "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?",
+        result,
+    ) is False
 
 
 def test_reference_plane_dent_support_requires_one_scoped_atomic_sentence():
@@ -2531,8 +3273,41 @@ def test_controller_emits_live_plan_hop_and_completion_events():
     assert events[1]["executed_query"] == "Compare the corrective actions for ALPHA-1 and BETA-2."
     assert events[2]["trust_state"] == "confirmed"
     assert events[3]["results"][0]["chunk_id"] == "alpha"
+    assert len(events[3]["evidence_notebook"]) >= 1
+    assert events[3]["controlled_ledger_view"]["schema"] == "controller-ledger-view-v1"
     assert events[4]["trace"]["stop_reason"] == "sufficient"
     assert events[4]["trace"]["pipeline"] == "evidence_map_reduce_verify_v1"
+
+
+def test_controller_applies_explicit_specialist_search_profile_without_bypassing_gate():
+    plan = RetrievalPlan(
+        hops=[
+            RetrievalHop(
+                hop_id="lookup",
+                objective="Find the exact identifier",
+                query="Find the exact identifier",
+                strategy="hybrid",
+            )
+        ]
+    )
+    events: list[dict] = []
+    controller = AgenticRetrievalController(
+        use_llm=False,
+        planner=lambda _query: plan,
+        event_callback=events.append,
+    )
+
+    initialized = controller.initialize({
+        "query": "Find the exact identifier",
+        "corpus_ids": ["isolated-corpus"],
+        "filters": {},
+        "max_hops": 1,
+        "max_seconds": 30,
+        "requested_search_strategy": "sparse",
+    })
+
+    assert initialized["plan"]["hops"][0]["strategy"] == "sparse"
+    assert "Explicit specialist retrieval profile applied: sparse" in events[0]["plan"]["rationale"]
 
 
 def test_agent_stops_safely_when_runtime_budget_is_exhausted(monkeypatch):
@@ -7630,7 +8405,7 @@ def test_structured_verifier_gap_drives_recovery_even_when_preliminary_evidence_
         assert output["retrieval_trace"]["required_claim_support"]["wiring"] == ["wiring-page"]
 
 
-def test_recovery_stops_after_two_consecutive_hops_without_new_evidence():
+def test_recovery_stops_after_one_consecutive_hop_without_new_evidence():
     query = "How do you wire the Keyence encoder for the XG-X?"
     plan = RetrievalPlan(
         hops=[RetrievalHop(hop_id="wiring", objective=query, query=query, strategy="hybrid")]
@@ -7670,11 +8445,11 @@ def test_recovery_stops_after_two_consecutive_hops_without_new_evidence():
         )
         output = _invoke(factory, controller, query=query, max_hops=6)
 
-        assert retrieval_calls == 3
+        assert retrieval_calls == 2
         assert output["sufficient"] is False
         assert output["stop_reason"] == "retrieval_no_progress"
         last_hop = output["retrieval_trace"]["completed_hops"][-1]
-        assert output["evidence_ledger"][last_hop]["assessment"]["no_progress_streak"] == 2
+        assert output["evidence_ledger"][last_hop]["assessment"]["no_progress_streak"] == 1
 
 
 def test_xgx_encoder_connection_plans_preserve_one_original_objective(monkeypatch):
@@ -7698,6 +8473,59 @@ def test_xgx_encoder_connection_plans_preserve_one_original_objective(monkeypatc
         assert "diagram" not in plan.hops[0].query.lower()
 
 
+def test_related_product_identifiers_stay_one_structured_relation():
+    query = (
+        "With an LJ-V7000 Series head connected to the LJ-X8000A, "
+        "what is the maximum sampling speed and trigger interval?"
+    )
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=False)
+        assert plan.mode == "single"
+        assert len(plan.hops) == 1
+        assert plan.hops[0].query == query
+
+
+def test_confirmed_verifier_uses_immutable_preliminary_gate(monkeypatch):
+    query = "What is the maximum sampling speed for the LJ-V7000 Series head?"
+    result = _result(
+        "sampling-row",
+        "ljx-doc",
+        "When connecting the LJ-V7000 Series: maximum speed of 64 kHz (16 µs).",
+    )
+    monkeypatch.setattr(
+        "manuals_rag_answering.agentic_retrieval.chat_json",
+        lambda **_kwargs: (
+            {
+                "trust_state": "confirmed",
+                "claim_supported": True,
+                "supporting_chunk_ids": ["sampling-row"],
+                "verbatim_support_quotes": {
+                    "sampling-row": "When connecting the LJ-V7000 Series: maximum speed of 64 kHz (16 µs)."
+                },
+                "conflicting_chunk_ids": [],
+                "applicability": "not_requested",
+                "rationale": "The selected row directly supports the requested value.",
+            },
+            "{}",
+        ),
+    )
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="sampling", objective=query, query=query, strategy="structural"),
+        query,
+        [result],
+        {
+            "claim_supported": False,
+            "preliminary_sufficient": True,
+            "supporting_chunk_ids": [],
+            "intent_contract": {"original_question": query},
+        },
+        use_llm=True,
+    )
+    assert output["trust_state"] == "confirmed"
+    assert output["claim_supported"] is True
+    assert output["supporting_chunk_ids"] == ["sampling-row"]
+
+
 def test_recovery_ignores_novel_irrelevant_chunks_when_measuring_progress():
     query = "How can I adjust the defect recognition threshold for non-defective workpieces?"
     plan = RetrievalPlan(
@@ -7708,13 +8536,16 @@ def test_recovery_ignores_novel_irrelevant_chunks_when_measuring_progress():
     def retrieve(*_args):
         nonlocal retrieval_calls
         retrieval_calls += 1
-        return [
-            _result(
-                f"irrelevant-{retrieval_calls}",
-                f"unrelated-doc-{retrieval_calls}",
-                "A different product manual section that does not answer the threshold question.",
-            )
-        ]
+        result = _result(
+            f"irrelevant-{retrieval_calls}",
+            f"unrelated-doc-{retrieval_calls}",
+            "A different product manual section that does not answer the threshold question.",
+        )
+        # Each recovery may find a new page/section, but that is not semantic
+        # progress unless the verifier promotes a supporting chunk.
+        result.pages = [retrieval_calls]
+        result.section_path = ["Unrelated", f"Section {retrieval_calls}"]
+        return [result]
 
     for factory, controller_type in (
         (build_langgraph_agentic_retriever, AgenticRetrievalController),
@@ -7740,14 +8571,14 @@ def test_recovery_ignores_novel_irrelevant_chunks_when_measuring_progress():
 
         output = _invoke(factory, controller, query=query, max_hops=6)
 
-        assert retrieval_calls == 3
+        assert retrieval_calls == 2
         assert output["sufficient"] is False
         assert output["stop_reason"] == "retrieval_no_progress"
         last_hop = output["retrieval_trace"]["completed_hops"][-1]
         last_assessment = output["evidence_ledger"][last_hop]["assessment"]
         assert last_assessment["novel_chunk_ids"]
         assert last_assessment["novel_supporting_chunk_ids"] == []
-        assert last_assessment["no_progress_streak"] == 2
+        assert last_assessment["no_progress_streak"] == 1
 
 
 def test_hop_budget_stops_non_improving_recovery():
@@ -7991,7 +8822,13 @@ def test_context_reserves_attributed_support_instead_of_first_result():
     assert output["retrieval_results"][0]["metadata"]["agent_context_reasons"] == [
         "required_claim:lookup"
     ]
-    assert [item["chunk_id"] for item in output["retrieval_results"]] == ["support"]
+    assert [item["chunk_id"] for item in output["retrieval_results"]][:1] == ["support"]
+    # Additional context may be retained for synthesis, but it must not
+    # displace or be mistaken for the attributed proof chunk.
+    assert all(
+        item["metadata"].get("evidence_role") != "primary_support"
+        for item in output["retrieval_results"][1:]
+    )
     assert output["retrieval_trace"]["context_assembly"]["all_required_claims_retained"] is True
 
 
@@ -8013,6 +8850,43 @@ def test_insufficient_ledger_blocks_synthesis_with_explicit_abstention():
     assert answer.insufficient_evidence is True
     assert answer.citations == []
     assert "blocked" in answer.warnings[0].lower()
+
+
+def test_insufficient_single_scope_asks_for_unresolved_trigger_detail_not_product():
+    answer = insufficient_agent_answer(
+        "What should I check when a trigger signal error occurs?",
+        {
+            "stop_reason": "hop_budget_exhausted",
+            "evidence_ledger": {
+                "trigger": {
+                    "required": True,
+                    "sufficient": False,
+                    "assessment": {
+                        "gap_reason": "verification_probable",
+                        "missing_evidence": "specific trigger error corrective action",
+                        "discovered_identifiers": ["PLC", "RS-232C"],
+                    },
+                }
+            },
+        },
+        corpus_ids=["rag_canary_ljs8000_docling_20261022_v2"],
+    )
+
+    question = answer.followup_questions[0]
+    assert "trigger source" in question.lower()
+    assert "PLC" in question
+    assert "product" not in question.lower()
+    assert "manual scope" not in question.lower()
+
+
+def test_insufficient_multi_scope_can_still_request_scope():
+    answer = insufficient_agent_answer(
+        "What should I check when a trigger signal error occurs?",
+        {"stop_reason": "hop_budget_exhausted"},
+        corpus_ids=["corpus-a", "corpus-b"],
+    )
+
+    assert "product" in answer.followup_questions[0].lower()
 
 
 def test_llamaindex_policy_uses_its_own_alternate_query_engine_recovery():
@@ -8067,6 +8941,32 @@ def test_procedure_verifier_packet_prioritizes_actionable_source_over_overview()
         preferred_chunk_ids=['overview', 'steps'], actionable_procedure=True,
     )
     assert packet['evidence'][0]['chunk_id'] == 'steps'
+
+
+def test_troubleshooting_question_is_actionable_and_prioritizes_check_steps():
+    from manuals_rag_answering.agentic_retrieval import _intent_contract, _verification_evidence
+
+    question = "What should I check when a trigger signal error occurs?"
+    contract = _intent_contract(question)
+    assert contract["requested_operation_hint"] == "check"
+    assert contract["requested_answer_detail"] == "actionable_procedure"
+
+    setting = _result("setting", "manual", "Trigger Error selects whether to enable or disable output.")
+    troubleshooting = _result(
+        "troubleshooting", "manual",
+        "It is possible that a fault occurred.\n"
+        "Turn on the power of the sensor again.\n"
+        "Check the error number.\n"
+        "If the same error occurs, contact your representative.",
+    )
+    packet = _verification_evidence(
+        [setting, troubleshooting],
+        query=question,
+        preferred_chunk_ids=[setting, troubleshooting],
+        actionable_procedure=True,
+        requested_operation_hint="check",
+    )
+    assert packet["evidence"][0]["chunk_id"] == "troubleshooting"
 
 
 def test_verifier_packet_selects_relevant_evidence_beyond_rank_four():
@@ -8155,6 +9055,14 @@ def test_unconfirmed_notebook_lead_cannot_become_answer_support():
     assert notes[0]["chunk_id"] == "adding-pages"
     assert notes[0]["classification"] == "partial_lead"
     assert notes[0]["document_id"] == "vs-manual"
+
+
+def test_agent_prompts_require_tool_use_recovery_and_verified_completion():
+    source = Path(__file__).resolve().parents[2] / "packages" / "answering" / "src" / "manuals_rag_answering" / "agentic_retrieval.py"
+    text = source.read_text(encoding="utf-8")
+    assert "controller must search again with a concrete next query" in text
+    assert "Never promote a related answer merely because it sounds plausible" in text
+    assert "The verifier—not the planner—opens the completion gate" in text
 
 
 def test_verifier_sanitizes_model_proposed_leads_without_promoting_them(monkeypatch):
@@ -8326,6 +9234,24 @@ def test_comparison_planner_preserves_bare_family_and_uppercase_vs():
     assert len(plan.hops) == 2
     assert 'VS Series' in plan.hops[0].query
     assert 'AB-200' in plan.hops[1].query
+
+
+def test_generic_single_facet_plan_preserves_unclassified_lookup_for_both_agents():
+    query = "How do I save images to a VisionDataStorage on the XG-X2700?"
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=True)
+        assert plan.mode == "single"
+        assert len(plan.hops) == 1
+        assert plan.hops[0].query == query
+        assert plan.hops[0].depends_on == []
+
+
+def test_generic_single_facet_plan_does_not_collapse_comparison():
+    query = (
+        "Compare the enclosure rating for IV4-CU1 in the IV4-G120 manual and "
+        "the shock resistance in the IV4-G600CA manual."
+    )
+    assert _generic_single_facet_plan(query) is None
 
 
 def test_dependency_anchors_require_source_not_only_metadata():
@@ -8794,6 +9720,27 @@ def test_verification_facets_reject_conflicting_evidence_even_with_chunks():
     assert _facets_complete(facets) is False
 
 
+def test_completion_gate_requires_quote_and_locatable_provenance():
+    plan = RetrievalPlan(hops=[RetrievalHop(hop_id="value", objective="Confirm value", query="value")])
+    base = {
+        "sufficient": True,
+        "executed_query": "value",
+        "assessment": {
+            "trust_state": "confirmed",
+            "supporting_chunk_ids": ["chunk-1"],
+            "verification": {"verbatim_support_quotes": {"chunk-1": "Value is 12."}},
+        },
+        "evidence_sources": [{
+            "chunk_id": "chunk-1",
+            "document_id": "doc-1",
+            "pages": [12],
+        }],
+    }
+    assert _facets_complete(_verification_facets(plan, {"value": base})) is True
+    missing_provenance = {**base, "evidence_sources": [{"chunk_id": "chunk-1", "document_id": "doc-1", "pages": []}]}
+    assert _facets_complete(_verification_facets(plan, {"value": missing_provenance})) is False
+
+
 def test_procedure_recovery_generates_manual_aliases_and_structural_route():
     item = {"assessment": {"verification": {"missing_evidence": "missing button sequence"}, "notebook_entries": [{"section": "950", "pages": [2], "source_excerpt": "master addition: hold [SET] for 3 seconds"}]}}
     aliases = _procedure_search_aliases("How do I perform master addition calibration on W500?", item)
@@ -8823,3 +9770,426 @@ def test_recovery_progress_counts_new_structural_pages():
     assert recoveries and latest["chunk_ids"] == ["new"]
     assert streak == 0
     assert latest["assessment"]["retrieval_progress"] is True
+
+
+@pytest.mark.parametrize("model", ["LJ-X8200", "LJ-X8900", "LJ-S080"])
+def test_bounded_shared_scope_fields_are_independent_required_hops_for_both_planners(model):
+    query = f"For the {model}, what are the reference distance and Z-axis measurement range?"
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=True)
+        assert plan.mode == "parallel"
+        assert len({hop.hop_id for hop in plan.hops}) == 2
+        assert all(hop.required for hop in plan.hops)
+        assert all(model in hop.query for hop in plan.hops)
+        assert "reference distance" in plan.hops[0].query
+        expected_z_row = (
+            "Measurement range Z"
+            if model == "LJ-S080"
+            else "Measurement range > Z-axis (height)"
+        )
+        assert expected_z_row in plan.hops[1].query
+
+
+def test_bounded_multi_value_mapping_keeps_one_required_hop_per_requested_length():
+    query = "Which RGB monitor cable part numbers correspond to the 3 m and 10 m lengths?"
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=True)
+        assert plan.mode == "parallel"
+        assert len({hop.hop_id for hop in plan.hops}) == 2
+        assert all(hop.required for hop in plan.hops)
+        assert "3 m length" in plan.hops[0].query
+        assert "10 m length" in plan.hops[1].query
+
+
+def test_table_column_header_is_authoritative_local_model_scope_over_family_routing():
+    reference = _result(
+        "lj-s080-range",
+        "lj-x8000-brochure",
+        "Column headers: LJ-S080; Row headers: Reference distance; Cell value: 160 mm 6.30\";",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "table_record",
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+    z_range = _result(
+        "lj-s080-z-range",
+        "lj-x8000-brochure",
+        "Column headers: LJ-S080; Row headers: Measurement range Z; "
+        "Cell value: ±23 mm ±0.91\" (F.S.=46 mm 1.81\");",
+    ).model_copy(update={"metadata": reference.metadata})
+
+    assert _result_supports_branch_scope(
+        "For the LJ-S080, what is the reference distance?",
+        reference,
+    ) is True
+    for query, result in (
+        ("For the LJ-S080, what is the reference distance?", reference),
+        ("For the LJ-S080, what is the Z-axis measurement range?", z_range),
+    ):
+        output = verify_retrieval_claim(
+            RetrievalHop(hop_id="claim", objective=query, query=query, strategy="structural"),
+            query,
+            [result],
+            {"claim_supported": False, "supporting_chunk_ids": []},
+            use_llm=False,
+        )
+        assert output["trust_state"] == "confirmed"
+        assert output["supporting_chunk_ids"] == [result.chunk_id]
+
+
+def test_atomic_monitor_stand_relationship_can_override_controller_routing_without_compatibility_leak():
+    query = "What part number is the monitor stand for the CA-MP120?"
+    exact = _result(
+        "option-list",
+        "lj-x8000-brochure",
+        "CA-MP120 monitor stand\nOP-87262\nCA-MP120 pole-mounting bracket\nOP-42279",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+    incidental = _result(
+        "compatibility-note",
+        "lj-x8000-brochure",
+        "OP-99999 monitor stand is compatible with the CA-MP120.",
+    ).model_copy(update={"metadata": exact.metadata})
+
+    assert _result_supports_branch_scope(query, exact) is True
+    assert _result_supports_branch_scope(query, incidental) is False
+    assert _direct_local_relationship_mapping_support(query, [incidental, exact]) == ["option-list"]
+
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="claim_1", objective=query, query=query, strategy="structural"),
+        query,
+        [incidental, exact],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["option-list"]
+    assert output["out_of_scope_chunk_ids"] == []
+
+
+def test_atomic_rgb_cable_mapping_confirms_each_length_from_one_shared_chunk():
+    content = (
+        "CA-MP120 monitor stand\nOP-87262\nRGB monitor cable\n"
+        "OP-66842 (3 m 9.8')\nOP-87055 (10 m 32.8')"
+    )
+    result = _result("rgb-options", "lj-x8000-brochure", content).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "atomic_text",
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+    plan = plan_retrieval(
+        "Which RGB monitor cable part numbers correspond to the 3 m and 10 m lengths?",
+        use_llm=False,
+    )
+
+    assert len(plan.hops) == 2
+    for hop in plan.hops:
+        output = verify_retrieval_claim(
+            hop,
+            hop.query,
+            [result],
+            {"claim_supported": False, "supporting_chunk_ids": []},
+            use_llm=False,
+        )
+        assert output["trust_state"] == "confirmed"
+        assert output["supporting_chunk_ids"] == ["rgb-options"]
+
+
+def test_xgx_input_capacity_is_one_atomic_structured_claim_for_both_planners():
+    query = (
+        "With an XG-X2902LJ and CA-E200LJ input units, how many same-model "
+        "LJ-X/LJ-V heads can each input unit accept, and what is the maximum across two units?"
+    )
+
+    for planner in (plan_retrieval, plan_llamaindex_retrieval):
+        plan = planner(query, use_llm=True)
+        assert plan.mode == "single"
+        assert len(plan.hops) == 1
+        assert plan.hops[0].required is True
+        assert "XG-X2902LJ" in plan.hops[0].query
+        assert "CA-E200LJ" in plan.hops[0].query
+        assert "max 4 cameras" in plan.hops[0].query
+
+
+def test_xgx_input_capacity_verifier_binds_controller_unit_and_both_counts():
+    query = (
+        "With an XG-X2902LJ and CA-E200LJ input units, how many same-model "
+        "LJ-X/LJ-V heads can each input unit accept, and what is the maximum across two units?"
+    )
+    exact = _result(
+        "capacity-cell",
+        "brochure",
+        "Column headers: XG-X2902LJ; Row headers: Camera input *1; Cell value: "
+        "When connected to LJ-X/LJ-V input unit CA-E200LJ LJ-X/LJ-V Series head "
+        "of the same model × 2 per CA-E200LJ, max. of 4 cameras can be connected "
+        "across 2 units; Row: 1; Column: 2",
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "table_record",
+                "table_column_headers": ["XG-X2902LJ"],
+                "table_row_headers": ["Camera input *1"],
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+    contamination = _result(
+        "compatibility-only",
+        "other-manual",
+        "This accessory is compatible with CA-E200LJ and XG-X2902LJ systems.",
+    ).model_copy(update={"metadata": exact.metadata})
+    hop = plan_retrieval(query, use_llm=False).hops[0]
+
+    output = verify_retrieval_claim(
+        hop,
+        hop.query,
+        [contamination, exact],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["capacity-cell"]
+    assert output["confirmed_value"] == (
+        "2 same-model heads per CA-E200LJ; maximum 4 across 2 units"
+    )
+
+
+def test_complete_table_disambiguates_duplicate_reference_distance_cells():
+    query = "For the LJ-X8200, what is the reference distance?"
+    wrong_nested = _result(
+        "nested-x-reference",
+        "brochure",
+        'Column headers: LJ-X8200; Row headers: Reference distance; Cell value: 72 mm 2.83"; Row: 4; Column: 6',
+    )
+    correct_top_level = _result(
+        "top-level-reference",
+        "brochure",
+        'Column headers: LJ-X8200; Row headers: Reference distance; Cell value: 245 mm 9.65"; Row: 1; Column: 6',
+    )
+    shared_metadata = {
+        "chunk_type": "table_record",
+        "table_column_headers": ["LJ-X8200"],
+        "table_row_headers": ["Reference distance"],
+        "routing_product_models": ["LJ-X8000"],
+        "product_model": "LJ-X8000",
+    }
+    wrong_nested = wrong_nested.model_copy(update={"metadata": shared_metadata})
+    correct_top_level = correct_top_level.model_copy(update={"metadata": shared_metadata})
+    full_table = _result(
+        "full-table",
+        "brochure",
+        "Model | | | LJ-X8020 | LJ-X8200\n"
+        'Reference distance | | | 20 mm 0.79" | 245 mm 9.65"\n'
+        'Measurement range | Z-axis (height) | | ±2.2 mm | ±34 mm 1.34"\n'
+        ' | X-axis (width) | Reference distance | 7.5 mm | 72 mm 2.83"',
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "section_window",
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+    hop = RetrievalHop(hop_id="reference", objective=query, query=query, strategy="structural")
+
+    output = verify_retrieval_claim(
+        hop,
+        query,
+        [wrong_nested, full_table, correct_top_level],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["top-level-reference"]
+
+
+def test_unqualified_ljs_reference_distance_excludes_nested_axis_siblings():
+    query = "For the LJ-S080, what is the reference distance?"
+    metadata = {
+        "chunk_type": "table_record",
+        "table_column_headers": ["LJ-S080"],
+        "routing_product_models": ["LJ-X8000"],
+        "product_model": "LJ-X8000",
+    }
+    results = [
+        _result(
+            "y-reference",
+            "brochure",
+            'Column headers: LJ-S080; Row headers: Y: Reference distance; Cell value: 160 mm 6.30"; Row: 6; Column: 5',
+        ).model_copy(update={"metadata": metadata}),
+        _result(
+            "x-reference",
+            "brochure",
+            'Column headers: LJ-S080; Row headers: X: Reference distance; Cell value: 72 mm 2.83"; Row: 4; Column: 5',
+        ).model_copy(update={"metadata": metadata}),
+        _result(
+            "top-level-reference",
+            "brochure",
+            'Column headers: LJ-S080; Row headers: Reference distance *1; Cell value: 160 mm 6.30"; Row: 1; Column: 5',
+        ).model_copy(update={"metadata": metadata}),
+    ]
+
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="reference", objective=query, query=query, strategy="structural"),
+        query,
+        results,
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["top-level-reference"]
+
+
+def test_unqualified_reference_distance_conflicting_top_level_values_fail_closed():
+    query = "For the LJ-S080, what is the reference distance?"
+    metadata = {
+        "chunk_type": "table_record",
+        "table_column_headers": ["LJ-S080"],
+        "routing_product_models": ["LJ-X8000"],
+        "product_model": "LJ-X8000",
+    }
+    results = [
+        _result(
+            "top-level-160",
+            "brochure",
+            'Column headers: LJ-S080; Row headers: Reference distance *1; Cell value: 160 mm 6.30"; Row: 1; Column: 5',
+        ).model_copy(update={"metadata": metadata}),
+        _result(
+            "top-level-170",
+            "brochure",
+            'Column headers: LJ-S080; Row headers: Reference distance *1; Cell value: 170 mm 6.69"; Row: 1; Column: 5',
+        ).model_copy(update={"metadata": metadata}),
+    ]
+
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="reference", objective=query, query=query, strategy="structural"),
+        query,
+        results,
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+
+    assert output["trust_state"] == "conflicting"
+    assert set(output["conflicting_chunk_ids"]) == {"top-level-160", "top-level-170"}
+
+
+def test_duplicate_structured_coordinate_without_parent_context_fails_closed():
+    query = "For the LJ-X8200, what is the reference distance?"
+    metadata = {
+        "chunk_type": "table_record",
+        "table_column_headers": ["LJ-X8200"],
+        "table_row_headers": ["Reference distance"],
+        "routing_product_models": ["LJ-X8000"],
+        "product_model": "LJ-X8000",
+    }
+    results = [
+        _result(
+            "value-72",
+            "brochure",
+            'Column headers: LJ-X8200; Row headers: Reference distance; Cell value: 72 mm 2.83"; Row: 4; Column: 6',
+        ).model_copy(update={"metadata": metadata}),
+        _result(
+            "value-245",
+            "brochure",
+            'Column headers: LJ-X8200; Row headers: Reference distance; Cell value: 245 mm 9.65"; Row: 1; Column: 6',
+        ).model_copy(update={"metadata": metadata}),
+    ]
+
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="reference", objective=query, query=query, strategy="structural"),
+        query,
+        results,
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+
+    assert output["trust_state"] == "conflicting"
+    assert set(output["conflicting_chunk_ids"]) == {"value-72", "value-245"}
+
+
+def test_ljs080_z_range_uses_exact_table_hierarchy_and_local_model_scope():
+    query = "For the LJ-S080, what is the Z-axis measurement range?"
+    plan = plan_retrieval(
+        "For the LJ-S080, what are the reference distance and Z-axis measurement range?",
+        use_llm=False,
+    )
+    assert plan.hops[1].query == (
+        "For the LJ-S080, what is the Measurement range Z?"
+    )
+    exact = _result(
+        "lj-s080-z-range",
+        "brochure",
+        "Column headers: LJ-S080; Row headers: Measurement range Z; "
+        'Cell value: ±23 mm ±0.91" (F.S.=46 mm 1.81"); Row: 2; Column: 5',
+    ).model_copy(
+        update={
+            "metadata": {
+                "chunk_type": "table_record",
+                "table_column_headers": ["LJ-S080"],
+                "table_row_headers": ["Measurement range", "Z"],
+                "routing_product_models": ["LJ-X8000"],
+                "product_model": "LJ-X8000",
+            }
+        }
+    )
+
+    assert _result_supports_branch_scope(query, exact) is True
+    output = verify_retrieval_claim(
+        RetrievalHop(hop_id="z-range", objective=query, query=query, strategy="structural"),
+        query,
+        [exact],
+        {"claim_supported": False, "supporting_chunk_ids": []},
+        use_llm=False,
+    )
+    assert output["trust_state"] == "confirmed"
+    assert output["supporting_chunk_ids"] == ["lj-s080-z-range"]
+
+
+def test_facet_queries_get_generic_source_language_anchors_and_structural_lane():
+    query = "Which measurement targets can I select on the LJ-S8000?"
+    expanded = _single_hop_execution_query(query, RetrievalHop(
+        hop_id="lookup", objective=query, query=query, strategy="hybrid"
+    ))
+    assert '"from the following"' in expanded
+    assert ' options' not in expanded
+    assert '"Point/Auxiliary Target"' in expanded
+    assert _single_hop_strategy(query) == "structural"
+
+
+def test_relationship_scope_rejects_wrong_object_even_when_terms_cooccur():
+    query = "Can I use EtherNet/IP with PROFINET on the LJ-S8000?"
+    wrong = "EtherNet/IP and PROFINET cannot be used in conjunction with EtherCAT."
+    right = "EtherNet/IP cannot be used in conjunction with PROFINET."
+    assert _relationship_pair_supported(query, wrong) is False
+    assert _relationship_pair_supported(query, right) is True
+
+
+def test_before_correction_query_gets_explicit_field_anchor():
+    query = "Which field accepts the pre-correction measurement data on the LJ-S8000?"
+    expanded = _single_hop_execution_query(query, RetrievalHop(
+        hop_id="lookup", objective=query, query=query, strategy="hybrid"
+    ))
+    assert '"before correction"' in expanded
+    assert '"input meas"' in expanded

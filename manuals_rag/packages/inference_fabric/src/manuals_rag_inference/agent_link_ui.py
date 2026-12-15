@@ -7,7 +7,7 @@ import uuid
 import webbrowser
 
 from .agent_link_client import call
-from .agent_link_session import save_session
+from .agent_link_session import clear_session, load_session, save_session
 from .agent_link_runtime import OwnerRuntime
 from .entra_client import request_device_code, poll_device_token, fetch_enrollment_config
 from .node_theme import PALETTES
@@ -54,6 +54,7 @@ class OwnerPanel(tk.Toplevel):
         self.replies = tk.Text(body, height=9, wrap='word', bg=colors['card'], fg=colors['text'], font=(app.ui_font, 10), state='disabled');self.replies.pack(fill='both', expand=True)
         self.target_rows = {}
         self.after(200, self._drain)
+        self.after(250, self._restore_saved_session)
 
     def emit(self, kind, value, epoch=None):
         try: self.events.put_nowait((self.auth_epoch if epoch is None else epoch, kind, value))
@@ -85,6 +86,34 @@ class OwnerPanel(tk.Toplevel):
             return (epoch, values['gateway_url'], session)
         self._work(authenticate, 'authenticated')
 
+    def _restore_saved_session(self):
+        """Reattach a still-valid owner capability after a node restart."""
+        if self.runtime or self.auth_epoch:
+            return
+        restore_epoch = self.auth_epoch
+        self.status.set('Restoring saved owner session…')
+
+        def restore():
+            try:
+                session = load_session()
+                gateway = str(session.get('gateway_url') or '').strip()
+                if not gateway:
+                    raise ValueError('Saved owner session has no gateway')
+                call(gateway, session['session_token'], 'messages')
+                self.emit('restored', (gateway, session), restore_epoch)
+            except FileNotFoundError:
+                self.emit('restore_missing', None, restore_epoch)
+            except PermissionError:
+                try:
+                    clear_session()
+                except OSError:
+                    pass
+                self.emit('restore_expired', None, restore_epoch)
+            except Exception:
+                self.emit('restore_unavailable', None, restore_epoch)
+
+        threading.Thread(target=restore, daemon=True, name='provis-owner-restore').start()
+
     def _copy(self):
         if self.code:
             self.clipboard_clear();self.clipboard_append(self.code)
@@ -93,7 +122,8 @@ class OwnerPanel(tk.Toplevel):
         self.auth_epoch += 1
         if self.update_dialog and self.update_dialog.winfo_exists(): self.update_dialog.destroy()
         self.update_dialog = None
-        if self.runtime: self.runtime.close();self.runtime = None
+        if self.runtime: self.runtime.close(clear_session_file=True, logout=True);self.runtime = None
+        else: clear_session()
         self.code = ''
         self.status.set('Owner link signed out.')
         self.signin.configure(state='normal')
@@ -152,6 +182,18 @@ class OwnerPanel(tk.Toplevel):
                     self.status.set(str(value))
                     self.signin.configure(state='normal' if self.runtime is None else 'disabled')
                     if self.runtime: self.send_button.configure(state='normal')
+                elif kind == 'restore_missing':
+                    self.status.set('Sign in to verify owner access. This does not change inference enrollment.')
+                    self.signin.configure(state='normal')
+                elif kind == 'restore_expired':
+                    self.status.set('Saved owner session expired. Verify your Microsoft account again.')
+                    self.signin.configure(state='normal')
+                elif kind == 'restore_unavailable':
+                    self.status.set('Saved owner session could not be verified. Try again or sign in again.')
+                    self.signin.configure(state='normal')
+                elif kind == 'expired':
+                    self._sign_out()
+                    self.status.set('Owner sign-in expired. Verify your Microsoft account again.')
                 elif kind == 'code': self.code = value;self.status.set(value)
                 elif kind == 'authenticated':
                     if value is None:
@@ -161,11 +203,20 @@ class OwnerPanel(tk.Toplevel):
                     if epoch != self.auth_epoch:
                         threading.Thread(target=lambda: call(gateway, session['session_token'], 'logout'), daemon=True).start()
                         continue
-                    if self.runtime: self.runtime.close()
+                    if self.runtime: self.runtime.close(logout=True)
                     save_session({**session, 'gateway_url': gateway})
                     self.runtime = OwnerRuntime(gateway, session, lambda kind, value, epoch=epoch: self.emit(kind, value, epoch))
                     self.runtime.external_busy = lambda: bool(self.app.updater and self.app.updater.applying)
                     self.code = '';self.status.set('Owner verified. Choose local sessions to publish, or refresh remote sessions.')
+                    for button in (self.local_button, self.refresh, self.send_button, self.update_button): button.configure(state='normal')
+                    self._refresh()
+                elif kind == 'restored':
+                    gateway, session = value
+                    self.runtime = OwnerRuntime(gateway, session, lambda kind, value, epoch=self.auth_epoch: self.emit(kind, value, epoch))
+                    self.runtime.external_busy = lambda: bool(self.app.updater and self.app.updater.applying)
+                    self.code = ''
+                    self.status.set('Owner session restored. Choose local sessions to publish, or refresh remote sessions.')
+                    self.signin.configure(state='disabled')
                     for button in (self.local_button, self.refresh, self.send_button, self.update_button): button.configure(state='normal')
                     self._refresh()
                 elif kind == 'update_data':

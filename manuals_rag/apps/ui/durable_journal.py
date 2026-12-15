@@ -7,6 +7,8 @@ This module never creates, alters, or deletes PostgreSQL objects. The existing
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -14,6 +16,12 @@ import sqlite3
 from threading import RLock
 from typing import Any
 from uuid import NAMESPACE_URL, uuid5
+
+from manuals_rag_common.telemetry_privacy import (
+    TelemetryPrivacyPolicy,
+    redact_text,
+    sanitize_telemetry,
+)
 
 try:
     from .event_envelope import EventEnvelope, EventValidationError, make_event
@@ -44,11 +52,20 @@ class SQLiteEventJournal:
     journal safe to add without coupling to application PostgreSQL migrations.
     """
 
-    def __init__(self, path: str | Path, *, max_events_per_run: int = 2000) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        max_events_per_run: int = 2000,
+        privacy_policy: TelemetryPrivacyPolicy | None = None,
+    ) -> None:
         if max_events_per_run < 1:
             raise ValueError("max_events_per_run must be positive")
         self.path = Path(path)
         self.max_events_per_run = max_events_per_run
+        # Construction validates the deployment policy, so production cannot
+        # silently start a journal configured for raw-content telemetry.
+        self.privacy_policy = privacy_policy or TelemetryPrivacyPolicy.from_environment()
         self._lock = RLock()
         if self.path != Path(":memory:"):
             self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -89,6 +106,17 @@ class SQLiteEventJournal:
         return [EventEnvelope.from_mapping(json.loads(row["event_json"])) for row in rows]
 
     def append(self, event: EventEnvelope) -> EventEnvelope:
+        sanitized_payload = sanitize_telemetry(event.payload, policy=self.privacy_policy)
+        if not isinstance(sanitized_payload, dict):
+            raise JournalError("event payload did not normalize to an object")
+        safe_artifact_ref = (
+            redact_text(event.artifact_ref, max_chars=512)
+            if event.artifact_ref is not None
+            else None
+        )
+        event = replace(
+            event, payload=sanitized_payload, artifact_ref=safe_artifact_ref
+        )
         encoded = json.dumps(event.to_dict(), sort_keys=True, separators=(",", ":"))
         with self._lock, self._connection:
             existing = self._connection.execute(
@@ -116,6 +144,51 @@ class SQLiteEventJournal:
             )
         return event
 
+    def prune(
+        self,
+        *,
+        created_before: datetime,
+        run_id: str | None = None,
+        tenant_id: str | None = None,
+        dry_run: bool = True,
+    ) -> int:
+        """Count or delete expired rows, optionally scoped to one tenant/run."""
+        if created_before.tzinfo is None:
+            raise ValueError("created_before must include a timezone")
+        with self._lock:
+            rows = self._connection.execute(
+                "select rowid, run_id, event_json, created_at from events"
+                + (" where run_id = ?" if run_id is not None else ""),
+                (run_id,) if run_id is not None else (),
+            ).fetchall()
+            rowids: list[int] = []
+            for row in rows:
+                try:
+                    created_at = datetime.fromisoformat(
+                        str(row["created_at"]).replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    continue
+                if created_at.tzinfo is None or created_at.astimezone(
+                    timezone.utc
+                ) >= created_before.astimezone(timezone.utc):
+                    continue
+                if tenant_id is not None:
+                    try:
+                        payload = json.loads(row["event_json"]).get("payload") or {}
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                    if str(payload.get("tenant_id") or "") != tenant_id:
+                        continue
+                rowids.append(int(row["rowid"]))
+            if rowids and not dry_run:
+                with self._connection:
+                    self._connection.executemany(
+                        "delete from events where rowid = ?",
+                        ((rowid,) for rowid in rowids),
+                    )
+            return len(rowids)
+
     def publish(
         self,
         *,
@@ -134,6 +207,11 @@ class SQLiteEventJournal:
         event_id: str | None = None,
         timestamp: str | None = None,
     ) -> EventEnvelope:
+        safe_artifact_ref = (
+            redact_text(artifact_ref, max_chars=512)
+            if artifact_ref is not None
+            else None
+        )
         with self._lock:
             if event_id:
                 existing = self._connection.execute(
@@ -153,7 +231,7 @@ class SQLiteEventJournal:
                         "total": total,
                         "provisional": provisional,
                         "payload": payload or {},
-                        "artifact_ref": artifact_ref,
+                        "artifact_ref": safe_artifact_ref,
                     }
                     if any(getattr(saved, key) != value for key, value in requested.items()):
                         raise JournalConflictError("event_id already exists with different content")
@@ -173,7 +251,7 @@ class SQLiteEventJournal:
                 total=total,
                 provisional=provisional,
                 payload=payload,
-                artifact_ref=artifact_ref,
+                artifact_ref=safe_artifact_ref,
                 parent_run_id=parent_run_id,
                 event_id=event_id,
                 timestamp=timestamp,

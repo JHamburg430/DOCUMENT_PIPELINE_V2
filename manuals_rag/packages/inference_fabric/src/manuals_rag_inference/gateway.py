@@ -17,7 +17,7 @@ import threading
 import time
 import urllib.error
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.request import Request, urlopen
@@ -46,6 +46,41 @@ class InferencePhaseError(RuntimeError):
 
     def public(self):
         return {"detail": "model preparation failed" if self.phase in {"model_pull", "model_warm"} else "inference unavailable", "phase": self.phase, "model": self.model, "code": self.code, "node_id": self.node_id, "upstream_status": self.upstream_status}
+
+
+_INFERENCE_OPERATION_ALIASES = {
+    "chat": "chat",
+    "generate": "generate",
+    "completion": "generate",
+    "completions": "generate",
+    "embed": "embeddings",
+    "embedding": "embeddings",
+    "embeddings": "embeddings",
+}
+
+
+def normalize_inference_operation(operation: str) -> str:
+    """Normalize Ollama/OpenAI operation names at the gateway boundary.
+
+    Ollama exposes chat, generate, and embed APIs. OpenAI-compatible callers
+    commonly call the latter two completions and embeddings. Keeping aliases
+    here lets every caller share the same admission, capability, and routing
+    policy without expanding the scheduler's internal state space.
+    """
+    normalized = _INFERENCE_OPERATION_ALIASES.get(str(operation or "").strip().lower())
+    if normalized is None:
+        raise ValueError("unsupported inference operation")
+    return normalized
+
+
+def _request_for_operation(request: InferenceRequest, operation: str) -> InferenceRequest:
+    required = set(request.required_capabilities)
+    if operation == "embeddings":
+        required.discard("chat")
+        required.add("embeddings")
+    else:
+        required.add("chat")
+    return replace(request, required_capabilities=tuple(sorted(required)))
 
 
 def _log_phase_failure(error: InferencePhaseError):
@@ -300,9 +335,8 @@ class InferenceGateway:
         return body
 
     def infer(self, request: InferenceRequest, *, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if operation not in {"chat", "generate", "embeddings"}:
-            raise ValueError("unsupported inference operation")
-        request = self._authoritative_request(request)
+        operation = normalize_inference_operation(operation)
+        request = self._authoritative_request(_request_for_operation(request, operation))
         payload = dict(payload)
         payload_model = payload.get("model")
         if payload_model is not None and str(payload_model) != request.model:
@@ -345,9 +379,10 @@ class InferenceGateway:
 
     @contextmanager
     def stream_infer(self, request: InferenceRequest, *, operation: str, payload: dict[str, Any]):
+        operation = normalize_inference_operation(operation)
         if operation not in {"chat", "generate"}:
             raise ValueError("streaming is only supported for chat and generate")
-        request = self._authoritative_request(request)
+        request = self._authoritative_request(_request_for_operation(request, operation))
         if payload.get("model", request.model) != request.model:
             raise ValueError("payload model does not match request")
         decision = self.scheduler.choose_and_reserve(request)
@@ -528,6 +563,7 @@ def _request_from_payload(payload: dict[str, Any]) -> InferenceRequest:
 
 
 def _broker_request_from_payload(metadata: dict[str, Any], operation: str) -> InferenceRequest:
+    operation = normalize_inference_operation(operation)
     fields = {key: metadata[key] for key in ("request_id", "application", "model")}
     fields.update(workload=f"node_{operation}", model_size_bytes=0, min_vram_mb=0)
     for key, default, lower, upper in (("context_tokens", 0, 0, 1_000_000), ("priority", 50, 0, 100), ("max_latency_ms", 180000, 1, 900000)):
@@ -552,10 +588,15 @@ def _model_catalog_from_payload(payload: dict[str, Any]) -> dict[str, ModelSpec]
     for model, item in payload.items():
         if not isinstance(item, dict):
             raise ValueError(f"model catalog entry {model!r} must be an object")
+        capabilities = {str(value).strip().lower() for value in (item.get("capabilities") or []) if str(value).strip()}
+        if "embedding" in capabilities:
+            capabilities.add("embeddings")
+        if "completion" in capabilities:
+            capabilities.add("chat")
         catalog[str(model)] = ModelSpec(
             size_bytes=int(item.get("size_bytes") or 0),
             min_vram_mb=int(item.get("min_vram_mb") or 0),
-            capabilities=tuple(str(value) for value in (item.get("capabilities") or [])),
+            capabilities=tuple(sorted(capabilities)),
         )
     return catalog
 
@@ -589,6 +630,20 @@ def create_gateway_handler(gateway: InferenceGateway):
             elif self.path == "/v1/nodes":
                 gateway.authorize_operator(self.headers.get("X-Gateway-Token"))
                 self._send(200, {"nodes": [node.to_dict() for node in gateway.scheduler.snapshots()]})
+            elif self.path == "/v1/models":
+                gateway.authorize_operator(self.headers.get("X-Gateway-Token"))
+                self._send(200, {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": model,
+                            "object": "model",
+                            "owned_by": "provis-inference-gateway",
+                            "capabilities": list(spec.capabilities),
+                        }
+                        for model, spec in sorted(gateway.model_catalog.items())
+                    ],
+                })
             elif self.path.startswith('/v1/node-releases/'):
                 try:
                     updates = gateway.agent_link.updates if gateway.agent_link else None
@@ -639,9 +694,9 @@ def create_gateway_handler(gateway: InferenceGateway):
                             raise ValueError("application identity required")
                         gateway.authorize_application(application=metadata["application"], application_token=self.headers.get("X-Inference-Application-Token"))
                     metadata = payload["request"]
-                    operation = payload.get("operation")
+                    operation = normalize_inference_operation(str(payload.get("operation") or ""))
                     model_payload = payload.get("payload")
-                    if operation not in {"chat", "generate", "embeddings"} or not isinstance(model_payload, dict):
+                    if not isinstance(model_payload, dict):
                         raise ValueError("invalid inference operation or payload")
                     if "stream" in model_payload and not isinstance(model_payload["stream"], bool):
                         raise ValueError("stream must be a boolean")

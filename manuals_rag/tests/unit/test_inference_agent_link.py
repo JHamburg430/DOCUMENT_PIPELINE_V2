@@ -1,4 +1,5 @@
 import dataclasses
+import threading
 import time
 import uuid
 from types import SimpleNamespace
@@ -95,6 +96,28 @@ def test_owner_capability_is_private_and_expiring(tmp_path):
     value['expires_at_epoch'] = 1
     save_session(value, path)
     with pytest.raises(PermissionError): load_session(path)
+
+
+def test_owner_runtime_close_preserves_session_until_explicit_sign_out(monkeypatch):
+    from manuals_rag_inference import agent_link_runtime
+    from manuals_rag_inference.agent_link_runtime import OwnerRuntime
+
+    cleared = []
+    monkeypatch.setattr(agent_link_runtime, 'clear_session', lambda: cleared.append(True))
+
+    def runtime():
+        value = OwnerRuntime.__new__(OwnerRuntime)
+        value.stop_event = threading.Event()
+        value.codex = None
+        value.gateway = 'https://fixture.invalid'
+        value.session = {'session_token': 'fixture-token', 'expires_at_epoch': time.time() + 60}
+        return value
+
+    runtime().close()
+    assert cleared == []
+
+    runtime().close(clear_session_file=True)
+    assert cleared == [True]
 
 
 def test_busy_sessions_stay_queued_without_injection(link):

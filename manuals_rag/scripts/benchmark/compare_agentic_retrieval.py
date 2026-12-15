@@ -27,7 +27,14 @@ from manuals_rag_common.ollama import capture_ollama_usage, summarize_ollama_usa
 from manuals_rag_common.config import settings
 from manuals_rag_evals.agent_eval_schema import build_expected_evidence_graph
 from manuals_rag_evals.agent_eval import score_agent_run
+from manuals_rag_evals.corpus_preflight import preflight_cases
+from manuals_rag_evals.preflight_export import (
+    build_preflight_export_report,
+    preflight_exit_code,
+    should_run_case_evaluation,
+)
 from manuals_rag_evals.retrieval_eval import RetrievalEvalCase, score_search_results
+from manuals_rag_retrieval.qdrant_store import QdrantStore, collection_name
 from manuals_rag_retrieval.retriever import (
     assess_evidence_sufficiency,
     build_filters,
@@ -35,10 +42,31 @@ from manuals_rag_retrieval.retriever import (
     retrieve,
 )
 from manuals_rag_schemas.documents import SearchResult
+from qdrant_client.http.models import FieldCondition, Filter, MatchValue, Range
 
 
 ARTIFACT_SCHEMA_VERSION = "agentic-retrieval-matrix-v2"
 _PROGRESS_LOCK = Lock()
+
+
+class CorpusPreflightBlocked(RuntimeError):
+    """Raised when the selected benchmark is not grounded in the active corpus."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        self.report = report
+        summary = (
+            f"corpus preflight blocked: {report.get('corpus_mismatch_cases', 0)} corpus mismatches, "
+            f"{report.get('invalid_fixture_cases', 0)} invalid fixtures"
+        )
+        super().__init__(summary)
+
+
+def _preflight_export_report(
+    args: argparse.Namespace,
+    preflight: dict[str, Any],
+) -> dict[str, Any]:
+    """Compatibility wrapper for the pure, dependency-light report builder."""
+    return build_preflight_export_report(args, preflight, completed_at=_utc_now())
 
 
 def _utc_now() -> str:
@@ -82,6 +110,7 @@ def _build_provenance(args: argparse.Namespace, raw_cases: list[dict[str, Any]])
         getattr(args, "source_dirty_diff_sha256", None)
         or hashlib.sha256(dirty_diff).hexdigest()
     )
+    source_tree_sha256 = str(getattr(args, "source_tree_sha256", None) or "")
     missing_provenance = [
         field
         for field, value in (
@@ -110,6 +139,7 @@ def _build_provenance(args: argparse.Namespace, raw_cases: list[dict[str, Any]])
             "dirty": source_dirty,
             "dirty_status": dirty_status.splitlines(),
             "dirty_diff_sha256": dirty_diff_sha256,
+            "tree_sha256": source_tree_sha256,
             "untracked_paths": untracked_paths,
         },
         "provenance_complete": not missing_provenance,
@@ -181,6 +211,179 @@ def _read_cases(path: Path, *, limit: int, offset: int) -> list[dict[str, Any]]:
             if isinstance(case, dict):
                 cases.append(case)
     return cases[max(0, offset) : max(0, offset) + max(1, limit)]
+
+
+def _case_identity_values(raw_cases: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
+    document_ids: set[str] = set()
+    chunk_ids: set[str] = set()
+    for case in raw_cases:
+        for key in ("source_document_id", "document_id"):
+            if case.get(key):
+                document_ids.add(str(case[key]))
+        for key in ("source_chunk_id", "chunk_id"):
+            if case.get(key):
+                chunk_ids.add(str(case[key]))
+        for item in case.get("expected_evidence") or case.get("expected_facets") or []:
+            if not isinstance(item, dict):
+                continue
+            for key in ("source_document_id", "document_id"):
+                if item.get(key):
+                    document_ids.add(str(item[key]))
+            for key in ("chunk_id", "source_chunk_id"):
+                if item.get(key):
+                    chunk_ids.add(str(item[key]))
+            for key in ("expected_chunk_ids", "expected_source_chunk_ids"):
+                chunk_ids.update(str(value) for value in item.get(key) or [] if str(value).strip())
+    return document_ids, chunk_ids
+
+
+def _case_document_page_scope(raw_cases: list[dict[str, Any]]) -> dict[str, set[int]]:
+    """Collect the declared page scope used by the benchmark preflight.
+
+    The previous audit sampled one chunk per document whenever any expected
+    chunk IDs existed. That made missing-page and missing-term results depend
+    on the sample rather than the active corpus. This scope is still bounded
+    by the frozen cases, but asks Qdrant for every active chunk covering the
+    declared document/page combinations.
+    """
+    scope: dict[str, set[int]] = defaultdict(set)
+    for case in raw_cases:
+        documents = {str(case.get("source_document_id") or "").strip()}
+        pages: set[int] = set()
+        for key in ("page", "page_from", "page_to"):
+            value = case.get(key)
+            if value not in (None, ""):
+                try:
+                    pages.add(int(value))
+                except (TypeError, ValueError):
+                    pass
+        try:
+            page_from = int(case.get("page_from"))
+            page_to = int(case.get("page_to"))
+            pages.update(range(page_from, page_to + 1))
+        except (TypeError, ValueError):
+            pass
+        for item in (case.get("expected_evidence") or case.get("expected_facets") or []):
+            if not isinstance(item, dict):
+                continue
+            documents.update(str(item.get(key) or "").strip() for key in ("source_document_id", "document_id") if str(item.get(key) or "").strip())
+            try:
+                item_from = int(item.get("page_from"))
+                item_to = int(item.get("page_to"))
+                pages.update(range(item_from, item_to + 1))
+            except (TypeError, ValueError):
+                pass
+            for value in item.get("pages") or item.get("page_numbers") or []:
+                try:
+                    pages.add(int(value))
+                except (TypeError, ValueError):
+                    pass
+        for document_id in documents - {""}:
+            if pages:
+                scope[document_id].update(page for page in pages if page > 0)
+    return scope
+
+
+def _active_corpus_records(raw_cases: list[dict[str, Any]], corpus_ids: list[str]) -> list[dict[str, Any]]:
+    """Read only benchmark-relevant active Qdrant payloads for preflight."""
+    store = QdrantStore()
+    document_ids, chunk_ids = _case_identity_values(raw_cases)
+    document_page_scope = _case_document_page_scope(raw_cases)
+    records: list[dict[str, Any]] = []
+    for corpus_id in corpus_ids:
+        collection = collection_name(corpus_id)
+        points = []
+        if chunk_ids and store.client.collection_exists(collection):
+            points = store.client.retrieve(
+                collection_name=collection,
+                ids=list(chunk_ids),
+                with_payload=True,
+                with_vectors=False,
+            )
+        for point in points:
+            payload = dict(point.payload or {})
+            payload.setdefault("chunk_id", str(point.id))
+            if payload.get("is_active", True):
+                records.append(payload)
+        for document_id in sorted(document_ids):
+            pages = sorted(document_page_scope.get(document_id, set()))
+            if not pages:
+                batch, _ = store.client.scroll(
+                    collection_name=collection,
+                    scroll_filter=store._build_filter({"source_document_id": document_id, "is_active": True}),
+                    limit=1,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for point in batch:
+                    payload = dict(point.payload or {})
+                    payload.setdefault("chunk_id", str(point.id))
+                    records.append(payload)
+                continue
+            # Each page predicate is document/version-neutral and bounded to
+            # the benchmark's declared scope. Qdrant's should clauses provide
+            # OR across pages while each must clause requires the chunk to
+            # cover that page. Paginate instead of treating the first page as
+            # an exhaustive corpus read.
+            page_should = []
+            for page in pages:
+                must = [
+                    FieldCondition(key="source_document_id", match=MatchValue(value=document_id)),
+                    FieldCondition(key="is_active", match=MatchValue(value=True)),
+                ]
+                if page is not None:
+                    must.extend([
+                        FieldCondition(key="page_from", range=Range(lte=page)),
+                        FieldCondition(key="page_to", range=Range(gte=page)),
+                    ])
+                page_should.append(Filter(must=must))
+            scroll_filter = Filter(should=page_should) if len(page_should) > 1 else page_should[0]
+            offset = None
+            fetched = 0
+            while fetched < 20000:
+                batch, offset = store.client.scroll(
+                    collection_name=collection,
+                    scroll_filter=scroll_filter,
+                    limit=min(512, 20000 - fetched),
+                    offset=offset,
+                    with_payload=True,
+                    with_vectors=False,
+                )
+                for point in batch:
+                    payload = dict(point.payload or {})
+                    payload.setdefault("chunk_id", str(point.id))
+                    records.append(payload)
+                fetched += len(batch)
+                if not batch or offset is None:
+                    break
+    deduped: dict[str, dict[str, Any]] = {}
+    for record in records:
+        key = str(record.get("chunk_id") or record.get("id") or "")
+        if key:
+            deduped[key] = record
+    return list(deduped.values())
+
+
+def _run_corpus_preflight(raw_cases: list[dict[str, Any]], corpus_ids: list[str]) -> dict[str, Any]:
+    records = _active_corpus_records(raw_cases, corpus_ids)
+    active_ingestion_identities: set[str] = set()
+    for record in records:
+        containers = [record]
+        containers.extend(
+            value
+            for key in ("metadata", "payload", "metadata_json")
+            if isinstance((value := record.get(key)), dict)
+        )
+        for container in containers:
+            for key in ("ingest_run_id", "ingestion_run_id", "ingestion_id", "corpus_revision"):
+                value = str(container.get(key) or "").strip()
+                if value:
+                    active_ingestion_identities.add(value)
+    return preflight_cases(
+        raw_cases,
+        records,
+        corpus_identity=sorted(active_ingestion_identities),
+    )
 
 
 def _summary(items: list[dict[str, Any]], backend: str) -> dict[str, Any]:
@@ -276,9 +479,10 @@ def _evaluate_case(
         safe = {
             key: event[key]
             for key in (
-                "backend", "event", "hop_id", "objective", "planned_query", "executed_query",
+                "backend", "hop_id", "objective", "planned_query", "executed_query",
                 "planned_strategy", "strategy", "depends_on", "dependency_anchors", "recovery_for",
                 "attempt", "missing_facets", "sufficient", "stop_reason", "max_hops", "max_seconds",
+                "methods", "query_profile", "search_profile",
             )
             if key in event
         }
@@ -394,6 +598,24 @@ def _evaluate_case(
 def run(args: argparse.Namespace) -> dict[str, Any]:
     raw_cases = _read_cases(args.dataset, limit=args.limit, offset=args.offset)
     provenance = getattr(args, "provenance", None) or _build_provenance(args, raw_cases)
+    preflight = _run_corpus_preflight(raw_cases, list(args.corpus_id))
+    _emit_progress(
+        getattr(args, "progress_jsonl", False),
+        {
+            "event": "corpus_preflight",
+            "status": preflight["status"],
+            "case_count": preflight["case_count"],
+            "ready_cases": preflight["ready_cases"],
+            "corpus_mismatch_cases": preflight["corpus_mismatch_cases"],
+            "invalid_fixture_cases": preflight["invalid_fixture_cases"],
+        },
+    )
+    if not should_run_case_evaluation(preflight_only=getattr(args, "preflight_only", False)):
+        # This is intentionally before the blocked check and before any case
+        # executor is created: ready and blocked exports are both model-free.
+        return _preflight_export_report(args, preflight)
+    if not preflight["passed"]:
+        raise CorpusPreflightBlocked(preflight)
     items: list[dict[str, Any]] = []
     case_concurrency = max(1, int(getattr(args, "case_concurrency", 1)))
     max_workers = min(case_concurrency, len(raw_cases) or 1)
@@ -467,6 +689,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "limit": args.limit,
         "max_hops": args.max_hops,
         "planner": "heuristic" if args.no_llm else "ollama",
+        "corpus_preflight": preflight,
         "summary": {
             backend: _summary(items, backend) for backend in ("baseline", "langgraph", "llamaindex")
         },
@@ -500,14 +723,22 @@ def main() -> None:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--progress-jsonl", action="store_true")
     parser.add_argument("--quiet", action="store_true")
+    parser.add_argument(
+        "--preflight-only",
+        action="store_true",
+        help="Persist corpus admission details and exit before any model/backend evaluation.",
+    )
     parser.add_argument("--run-id", help="Immutable identifier shared by every artifact in this run.")
     parser.add_argument("--lock-file", type=Path, help="Exclusive writer lock path (defaults beside --output).")
     parser.add_argument("--source-revision", help="Source commit when Git metadata is unavailable at runtime.")
     parser.add_argument("--source-branch", help="Source branch when Git metadata is unavailable at runtime.")
     parser.add_argument("--source-dirty-diff-sha256", help="Hash of the launch-time dirty diff.")
+    parser.add_argument("--source-tree-sha256", help="Deterministic hash of the launch-time source tree.")
     parser.add_argument("--source-dirty", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--exit-file", type=Path, help="Write process exit status, including graceful timeout termination.")
     args = parser.parse_args()
+    if args.preflight_only and args.output is None:
+        parser.error("--preflight-only requires --output so the admission report is persisted")
     if max(1, args.case_concurrency) > 1 and max(1, args.backend_concurrency) > 1:
         parser.error(
             "case and backend concurrency cannot both exceed 1; compare them as separate bounded modes"
@@ -549,15 +780,34 @@ def main() -> None:
                 )
             report = run(args)
             report["completed_at"] = _utc_now()
-            report["process_exit_status"] = 0
+            exit_code = preflight_exit_code(
+                passed=report.get("status") != "blocked",
+                preflight_only=args.preflight_only,
+            )
+            report["process_exit_status"] = exit_code
             rendered = json.dumps(report, indent=2)
             if args.output:
                 _atomic_write_json(args.output, report)
             if not args.quiet:
                 print(rendered)
-            exit_code = 0
+            if exit_code:
+                raise SystemExit(exit_code)
         except SystemExit as exc:
             exit_code = exc.code if isinstance(exc.code, int) else 1
+            raise
+        except CorpusPreflightBlocked as exc:
+            # Persist the complete admission decision before exiting. The UI
+            # previously received only the aggregate progress event, which made
+            # the 25 mismatches impossible to classify after the process ended.
+            # The preflight payload contains IDs, pages, terms, and contract
+            # diagnostics only; it does not include retrieved content, prompts,
+            # credentials, or model responses.
+            blocked_report = _preflight_export_report(args, exc.report)
+            if args.output:
+                _atomic_write_json(args.output, blocked_report)
+            if not args.quiet:
+                print(json.dumps(blocked_report, indent=2), file=sys.stderr)
+            exit_code = 1
             raise
         finally:
             signal.signal(signal.SIGTERM, previous_handler)

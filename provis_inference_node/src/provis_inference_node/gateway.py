@@ -18,6 +18,7 @@ from dataclasses import asdict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable
 from urllib.request import Request, urlopen
+from dataclasses import replace
 
 from .models import InferenceRequest, ModelSpec, NodeSnapshot
 from .scheduler import InferenceScheduler, SchedulerPolicy
@@ -32,6 +33,34 @@ class AuthenticationError(PermissionError):
 
 class AuthorizationError(PermissionError):
     """The caller is authenticated but is not allowed for the operation."""
+
+
+_INFERENCE_OPERATION_ALIASES = {
+    "chat": "chat",
+    "generate": "generate",
+    "completion": "generate",
+    "completions": "generate",
+    "embed": "embeddings",
+    "embedding": "embeddings",
+    "embeddings": "embeddings",
+}
+
+
+def normalize_inference_operation(operation: str) -> str:
+    normalized = _INFERENCE_OPERATION_ALIASES.get(str(operation or "").strip().lower())
+    if normalized is None:
+        raise ValueError("unsupported inference operation")
+    return normalized
+
+
+def _request_for_operation(request: InferenceRequest, operation: str) -> InferenceRequest:
+    required = set(request.required_capabilities)
+    if operation == "embeddings":
+        required.discard("chat")
+        required.add("embeddings")
+    else:
+        required.add("chat")
+    return replace(request, required_capabilities=tuple(sorted(required)))
 
 
 def heartbeat_signature(payload: bytes, secret: bytes) -> str:
@@ -217,9 +246,8 @@ class InferenceGateway:
         return self.scheduler.choose(self._authoritative_request(request))
 
     def infer(self, request: InferenceRequest, *, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if operation not in {"chat", "generate", "embeddings"}:
-            raise ValueError("unsupported inference operation")
-        request = self._authoritative_request(request)
+        operation = normalize_inference_operation(operation)
+        request = self._authoritative_request(_request_for_operation(request, operation))
         payload = dict(payload)
         payload_model = payload.get("model")
         if payload_model is not None and str(payload_model) != request.model:
@@ -380,10 +408,15 @@ def _model_catalog_from_payload(payload: dict[str, Any]) -> dict[str, ModelSpec]
     for model, item in payload.items():
         if not isinstance(item, dict):
             raise ValueError(f"model catalog entry {model!r} must be an object")
+        capabilities = {str(value).strip().lower() for value in (item.get("capabilities") or []) if str(value).strip()}
+        if "embedding" in capabilities:
+            capabilities.add("embeddings")
+        if "completion" in capabilities:
+            capabilities.add("chat")
         catalog[str(model)] = ModelSpec(
             size_bytes=int(item.get("size_bytes") or 0),
             min_vram_mb=int(item.get("min_vram_mb") or 0),
-            capabilities=tuple(str(value) for value in (item.get("capabilities") or [])),
+            capabilities=tuple(sorted(capabilities)),
         )
     return catalog
 
@@ -415,6 +448,20 @@ def create_gateway_handler(gateway: InferenceGateway):
             elif self.path == "/v1/nodes":
                 gateway.authorize_operator(self.headers.get("X-Gateway-Token"))
                 self._send(200, {"nodes": [node.to_dict() for node in gateway.scheduler.snapshots()]})
+            elif self.path == "/v1/models":
+                gateway.authorize_operator(self.headers.get("X-Gateway-Token"))
+                self._send(200, {
+                    "object": "list",
+                    "data": [
+                        {
+                            "id": model,
+                            "object": "model",
+                            "owned_by": "provis-inference-gateway",
+                            "capabilities": list(spec.capabilities),
+                        }
+                        for model, spec in sorted(gateway.model_catalog.items())
+                    ],
+                })
             else:
                 self._send(404, {"detail": "not found"})
 
@@ -476,7 +523,7 @@ def create_gateway_handler(gateway: InferenceGateway):
                         application=request.application,
                         application_token=self.headers.get("X-Inference-Application-Token"),
                     )
-                    result = gateway.infer(request, operation=str(payload.get("operation") or "chat"), payload=dict(payload.get("payload") or {}))
+                    result = gateway.infer(request, operation=normalize_inference_operation(str(payload.get("operation") or "chat")), payload=dict(payload.get("payload") or {}))
                     self._send(200, result)
                     return
                 if self.path == "/v1/node-command":

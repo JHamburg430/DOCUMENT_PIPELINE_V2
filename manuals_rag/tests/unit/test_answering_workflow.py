@@ -79,7 +79,11 @@ def test_debug_workflow_keeps_stepwise_retrieval_path(monkeypatch):
     monkeypatch.setattr(workflow, "run_special_search", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(workflow, "run_table_search", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(workflow, "run_contextual_lexical_search", lambda *_args, **_kwargs: [])
-    monkeypatch.setattr(workflow, "fuse_results", lambda _store, result_sets, limit: [item for items in result_sets for item in items])
+    monkeypatch.setattr(
+        workflow,
+        "fuse_results",
+        lambda _store, result_sets, limit, **_kwargs: [item for items in result_sets for item in items],
+    )
     monkeypatch.setattr(workflow, "enrich_candidates_for_rerank", lambda results, _analysis, limit: results[:limit])
     monkeypatch.setattr(workflow, "rerank_results", lambda results, query, limit: results)
     monkeypatch.setattr(workflow, "_troubleshooting_table_siblings", lambda results, analysis: [])
@@ -96,3 +100,29 @@ def test_debug_workflow_keeps_stepwise_retrieval_path(monkeypatch):
     assert result["retrieval_results"][0]["chunk_id"] == "dense"
     assert "run_dense_search" in result["step_timings_ms"]
     assert "retrieve_documents" not in result["step_timings_ms"]
+
+
+def test_raw_and_expanded_workflow_lanes_keep_both_variants_bounded():
+    calls = []
+
+    def fake_search(query, corpus_ids, filters, limit):
+        calls.append((query, limit))
+        return [_result("raw-hit" if len(calls) == 1 else "expanded-hit")]
+
+    results = workflow._run_raw_and_expanded_lanes(
+        fake_search,
+        "dense",
+        "Which field accepts the pre-correction measurement data on the LJ-S8000?",
+        ["manuals"],
+        {},
+        lane_limit=3,
+        merged_limit=4,
+    )
+
+    assert len(calls) == 2
+    assert calls[0][0] != calls[1][0]
+    assert all(limit == 3 for _query, limit in calls)
+    assert {item.chunk_id for item in results} == {"raw-hit", "expanded-hit"}
+    by_id = {item.chunk_id: item for item in results}
+    assert by_id["raw-hit"].metadata["retrieval_lanes"] == ["dense_raw"]
+    assert by_id["expanded-hit"].metadata["retrieval_lanes"] == ["dense_expanded"]

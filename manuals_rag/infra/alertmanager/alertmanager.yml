@@ -1,0 +1,51 @@
+global:
+  resolve_timeout: 5m
+
+# Unmatched alerts are intentionally retained in Alertmanager but not delivered.
+# Only alerts with the repository's explicit owner/severity/escalation contract
+# can reach an external receiver.
+route:
+  receiver: unmatched-alerts
+  group_by: [alertname, service, owner, severity]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 4h
+  routes:
+    - receiver: manuals-rag-critical
+      matchers:
+        - service="manuals-rag"
+        - owner="manuals-rag-operations"
+        - severity="critical"
+        - escalation="immediate-page"
+      repeat_interval: 30m
+    - receiver: manuals-rag-warning
+      matchers:
+        - service="manuals-rag"
+        - owner="manuals-rag-operations"
+        - severity="warning"
+        - escalation="operations-ticket"
+      repeat_interval: 4h
+
+receivers:
+  - name: unmatched-alerts
+  - name: manuals-rag-critical
+    webhook_configs:
+      - url_file: /run/secrets/alertmanager_critical_webhook_url
+        send_resolved: true
+        max_alerts: 0
+  - name: manuals-rag-warning
+    webhook_configs:
+      - url_file: /run/secrets/alertmanager_warning_webhook_url
+        send_resolved: true
+        max_alerts: 0
+
+inhibit_rules:
+  - source_matchers:
+      - service="manuals-rag"
+      - owner="manuals-rag-operations"
+      - severity="critical"
+    target_matchers:
+      - service="manuals-rag"
+      - owner="manuals-rag-operations"
+      - severity="warning"
+    equal: [service]

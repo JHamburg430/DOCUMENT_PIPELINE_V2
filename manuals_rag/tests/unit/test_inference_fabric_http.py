@@ -5,16 +5,26 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import Request, urlopen
 
 from manuals_rag_inference.enrollment import EnrollmentManager
-from manuals_rag_inference.gateway import InferenceGateway, create_gateway_handler
+from manuals_rag_inference.gateway import InferenceGateway, create_gateway_handler, normalize_inference_operation
 from manuals_rag_inference.models import GpuSnapshot, ModelSpec
 from manuals_rag_inference.scheduler import InferenceScheduler, SchedulerPolicy
 from manuals_rag_inference.node_agent import OllamaNode, create_handler
 import manuals_rag_inference.node_agent as node_agent_module
 
 
+def test_gateway_normalizes_ollama_and_openai_operation_aliases():
+    assert normalize_inference_operation("chat") == "chat"
+    assert normalize_inference_operation("completion") == "generate"
+    assert normalize_inference_operation("completions") == "generate"
+    assert normalize_inference_operation("embed") == "embeddings"
+    assert normalize_inference_operation("embedding") == "embeddings"
+    assert normalize_inference_operation("embeddings") == "embeddings"
+
+
 class FakeOllama:
     def __init__(self):
-        self.models = set()
+        self.installed_models = set()
+        self.loaded_models = set()
         self.calls = []
 
     def handler(self):
@@ -33,8 +43,10 @@ class FakeOllama:
                 return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or "0")).decode())
 
             def do_GET(self):  # noqa: N802
-                if self.path == "/api/ps":
-                    self._send({"models": [{"name": model, "size_vram": 4_000_000_000} for model in owner.models]})
+                if self.path == "/api/tags":
+                    self._send({"models": [{"name": model} for model in owner.installed_models]})
+                elif self.path == "/api/ps":
+                    self._send({"models": [{"name": model, "size_vram": 4_000_000_000} for model in owner.loaded_models]})
                 else:
                     self.send_error(404)
 
@@ -42,12 +54,18 @@ class FakeOllama:
                 payload = self._body()
                 owner.calls.append((self.path, payload))
                 if self.path == "/api/pull":
-                    owner.models.add(payload["model"])
+                    owner.installed_models.add(payload["model"])
                     self._send({"status": "success"})
+                elif self.path == "/api/show":
+                    self._send({"capabilities": ["completion"]})
                 elif self.path == "/api/chat":
                     self._send({"model": payload["model"], "message": {"role": "assistant", "content": "grounded response"}})
                 elif self.path == "/api/generate":
-                    self._send({"model": payload["model"], "response": "generated response"})
+                    if payload.get("prompt") == "" and (payload.get("options") or {}).get("num_predict") == 0:
+                        owner.loaded_models.add(payload["model"])
+                        self._send({"model": payload["model"], "response": "", "done": True})
+                    else:
+                        self._send({"model": payload["model"], "response": "generated response"})
                 else:
                     self.send_error(404)
 
@@ -146,7 +164,12 @@ def test_enrollment_heartbeat_pull_and_inference_http_path(monkeypatch):
             generated = json.loads(response.read().decode())
         assert generated["routing"]["node_id"] == "gpu-a"
         assert generated["response"]["response"] == "generated response"
-        assert [path for path, _payload in fake_ollama.calls] == ["/api/pull", "/api/chat", "/api/generate"]
+        assert [path for path, _payload in fake_ollama.calls if path != "/api/show"] == [
+            "/api/pull",
+            "/api/generate",
+            "/api/chat",
+            "/api/generate",
+        ]
     finally:
         gateway_server.shutdown()
         node_server.shutdown()
@@ -162,8 +185,10 @@ def test_enrollment_heartbeat_pull_and_inference_http_path(monkeypatch):
 def test_two_node_http_failover_rejects_stale_node(monkeypatch):
     fake_a = FakeOllama()
     fake_b = FakeOllama()
-    fake_a.models.add("qwen3.5:9b")
-    fake_b.models.add("qwen3.5:9b")
+    fake_a.installed_models.add("qwen3.5:9b")
+    fake_a.loaded_models.add("qwen3.5:9b")
+    fake_b.installed_models.add("qwen3.5:9b")
+    fake_b.loaded_models.add("qwen3.5:9b")
     ollama_a = ThreadingHTTPServer(("127.0.0.1", 0), fake_a.handler())
     ollama_b = ThreadingHTTPServer(("127.0.0.1", 0), fake_b.handler())
     ollama_a_thread = _start(ollama_a)
@@ -235,8 +260,8 @@ def test_two_node_http_failover_rejects_stale_node(monkeypatch):
         with urlopen(request, timeout=5) as response:
             result = json.loads(response.read().decode())
         assert result["routing"]["node_id"] == "gpu-b"
-        assert [path for path, _payload in fake_a.calls] == []
-        assert [path for path, _payload in fake_b.calls] == ["/api/chat"]
+        assert [path for path, _payload in fake_a.calls if path != "/api/show"] == []
+        assert [path for path, _payload in fake_b.calls if path != "/api/show"] == ["/api/chat"]
     finally:
         gateway_server.shutdown()
         node_server_a.shutdown()

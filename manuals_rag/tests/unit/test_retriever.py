@@ -9,12 +9,460 @@ import pytest
 from manuals_rag_retrieval.document_metadata import enrich_document_metadata_with_chunk_signals
 from manuals_rag_retrieval.qdrant_store import QdrantStore
 from manuals_rag_retrieval import retriever
-from manuals_rag_retrieval.retriever import _resolve_rerank_device, fuse_results, rerank_results, run_dense_search, run_sparse_search, run_table_search
+from manuals_rag_retrieval.retriever import (
+    _resolve_rerank_device,
+    _exact_anchor_terms,
+    _preserve_exact_anchor_candidates,
+    _select_family_candidates,
+    _preserve_query_aligned_evidence,
+    expand_retrieval_query,
+    build_sparse_query_variants,
+    fuse_results,
+    merge_retrieval_lanes,
+    provenance_equivalent,
+    provenance_safe_hybrid_fusion,
+    rerank_results,
+    run_dense_search,
+    run_sparse_search,
+    run_table_search,
+)
 from manuals_rag_retrieval.query_analysis import QueryAnalysis, analyze_query
 from manuals_rag_schemas.documents import RetrievalChunk, SearchResult
 from manuals_rag_schemas.enums import ChunkType
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http.models import SparseVector
+
+
+def _hybrid_result(
+    chunk_id: str,
+    content: str,
+    *,
+    score: float = 0.5,
+    page: int = 10,
+    model: str | None = "AX-100",
+    stage: str = "dense",
+) -> SearchResult:
+    metadata = {"retrieval_stage": stage, "product_model": model} if model else {"retrieval_stage": stage}
+    return SearchResult(
+        chunk_id=chunk_id,
+        score=score,
+        title="AX manual",
+        document_version_id="version-1",
+        source_document_id="document-1",
+        pages=[page],
+        section_path=["Specifications"],
+        content=content,
+        metadata=metadata,
+    )
+
+
+def test_provenance_safe_hybrid_fusion_preserves_exact_term_recall_over_semantic_noise():
+    exact = _hybrid_result(
+        "exact-baud",
+        "AX-100 baud rate: 9600 bps.",
+        score=0.35,
+        stage="exact_anchor",
+    )
+    semantic_noise = _hybrid_result(
+        "semantic-noise",
+        "The controller supports general communication settings.",
+        score=0.98,
+        model=None,
+    )
+
+    fused = provenance_safe_hybrid_fusion(
+        [[semantic_noise], [exact]],
+        "For AX-100, what baud rate is specified?",
+    )
+
+    assert fused[0].chunk_id == "exact-baud"
+    assert fused[0].metadata["hybrid_exact_term_overlap"] >= 2
+
+
+def test_provenance_safe_hybrid_fusion_rejects_explicit_wrong_model():
+    wrong_model = _hybrid_result(
+        "wrong-model",
+        "AX-200 baud rate: 230400 bps.",
+        score=1.0,
+        model="AX-200",
+    )
+    correct_model = _hybrid_result(
+        "correct-model",
+        "AX-100 baud rate: 9600 bps.",
+        score=0.2,
+        stage="exact_anchor",
+    )
+
+    fused = provenance_safe_hybrid_fusion(
+        [[wrong_model], [correct_model]],
+        "For AX-100, what baud rate is specified?",
+    )
+
+    assert [item.chunk_id for item in fused] == ["correct-model"]
+
+
+def test_exact_anchor_terms_preserve_manual_ui_labels_and_diagnostic_phrases():
+    correction = _exact_anchor_terms(
+        "Which menu item opens the input screen for Correction Value 1?",
+        analyze_query("Which menu item opens the input screen for Correction Value 1?"),
+    )
+    plc = _exact_anchor_terms(
+        "Does the LJ-S8000 automatically try to reconnect after a PLC link failure?",
+        analyze_query("Does the LJ-S8000 automatically try to reconnect after a PLC link failure?"),
+    )
+    image = _exact_anchor_terms(
+        "How do I select the full image range on the LJ-S8000?",
+        analyze_query("How do I select the full image range on the LJ-S8000?"),
+    )
+
+    assert any("correction value 1" in term for term in correction)
+    assert any("plc link failure" in term for term in plc)
+    assert any("image range" in term or "full image range" in term for term in image)
+
+
+def test_exact_anchor_terms_expand_raw_measurement_correction_field_query():
+    query = "Where do I type the raw measurement for Correction Value 2?"
+    terms = _exact_anchor_terms(query, analyze_query(query))
+    expanded = expand_retrieval_query(query)
+
+    assert any("input meas" in term for term in terms)
+    assert any("before correction" in term for term in terms)
+    assert "Before Correction" in expanded
+
+
+def test_exact_anchor_terms_prioritize_source_labels_and_commands():
+    baud = _exact_anchor_terms(
+        "What baud rates are available for the LJ-S8000 RS-232C interface?",
+        analyze_query("What baud rates are available for the LJ-S8000 RS-232C interface?"),
+    )
+    command = _exact_anchor_terms(
+        "When should I use the EXW command to set the object number?",
+        analyze_query("When should I use the EXW command to set the object number?"),
+    )
+    menu = _exact_anchor_terms(
+        "Which menu item opens the input screen for Correction Value 1?",
+        analyze_query("Which menu item opens the input screen for Correction Value 1?"),
+    )
+
+    assert any("rs 232c" in term or "rs-232c" in term for term in baud)
+    assert any("exw" in term for term in command)
+    assert any("correction value 1" in term for term in menu)
+    assert menu.index(next(term for term in menu if "correction value 1" in term)) < len(menu)
+
+
+@pytest.mark.parametrize(
+    ("query", "expected"),
+    [
+        (
+            "Can I use EtherNet/IP with PROFINET on the LJ-S8000?",
+            "cannot be used in conjunction with",
+        ),
+        (
+            "Which measurement targets can I select on the LJ-S8000?",
+            "Point/Auxiliary Target",
+        ),
+        (
+            "Which field accepts the pre-correction measurement data on the LJ-S8000?",
+            "Before Correction",
+        ),
+        (
+            "Does the LJ-S8000 automatically try to reconnect after a PLC link failure?",
+            "initialization process",
+        ),
+    ],
+)
+def test_shared_retrieval_query_expansion_adds_source_language_anchors(query, expected):
+    assert expected.casefold() in expand_retrieval_query(query).casefold()
+
+
+def test_merge_retrieval_lanes_deduplicates_and_records_query_variant_provenance():
+    raw = _hybrid_result("shared", "RS-232C baud rate 9600", score=0.4).model_copy(
+        update={"metadata": {"chunk_type": "spec_record"}}
+    )
+    expanded = raw.model_copy(update={"score": 0.7})
+    expanded_only = _hybrid_result("expanded-only", "RS-232C interface settings", score=0.3)
+
+    merged = merge_retrieval_lanes(
+        [
+            ("dense_raw", "original question", [raw]),
+            ('dense_expanded', 'original question "RS-232C"', [expanded, expanded_only]),
+        ],
+        limit=4,
+    )
+
+    assert [item.chunk_id for item in merged] == ["shared", "expanded-only"]
+    assert merged[0].score == 0.7
+    assert merged[0].metadata["retrieval_lanes"] == ["dense_expanded", "dense_raw"]
+    assert merged[0].metadata["retrieval_lane_ranks"] == {"dense_raw": 1, "dense_expanded": 1}
+    assert len(merged[0].metadata["retrieval_query_variants"]) == 2
+
+
+def test_special_search_keeps_bounded_unfiltered_fallback(monkeypatch):
+    calls: list[dict[str, object]] = []
+
+    class FakeStore:
+        def search_dense(self, corpus_id, query, filters, limit=40):
+            calls.append({"kind": "dense", "filters": filters, "limit": limit})
+            return [_hybrid_result("dense-hit", "Voltage 24 V", score=0.5)]
+
+        def search_sparse(self, corpus_id, query, filters, limit=40):
+            calls.append({"kind": "sparse", "filters": filters, "limit": limit})
+            return [_hybrid_result("sparse-hit", "Voltage 24 V", score=0.4)]
+
+    analysis = analyze_query("What voltage applies to the AX-100?")
+    results = retriever.run_special_search(
+        FakeStore(),
+        "What voltage applies to the AX-100?",
+        ["manuals"],
+        {"is_active": True},
+        analysis,
+        limit=12,
+        fallback_limit=3,
+    )
+
+    assert results
+    assert any(call["filters"] == {"is_active": True} and call["limit"] == 3 for call in calls)
+    assert any("special_fallback" in lane for lane in results[0].metadata.get("retrieval_lanes", []))
+
+
+def test_exact_anchor_preservation_covers_distinct_query_facets():
+    query = "What baud rates are available for the AX-100 RS-232C interface?"
+    analysis = analyze_query(query)
+    baud = _hybrid_result(
+        "baud-record",
+        "AX-100 baud rates available: 9600, 19200, 38400 bps.",
+        score=0.3,
+        page=10,
+    ).model_copy(update={"metadata": {"chunk_type": "spec_record", "exact_anchor": "baud rates"}})
+    interface = _hybrid_result(
+        "interface-record",
+        "AX-100 RS-232C interface configuration and connector details.",
+        score=0.2,
+        page=11,
+    ).model_copy(update={"metadata": {"chunk_type": "atomic_text", "exact_anchor": "rs-232c interface"}})
+
+    preserved = _preserve_exact_anchor_candidates(
+        [],
+        [baud, interface],
+        analysis,
+        limit=4,
+    )
+
+    assert {item.chunk_id for item in preserved} == {"baud-record", "interface-record"}
+
+
+def test_family_selection_keeps_exact_field_evidence_before_broad_context():
+    query = "Which field accepts the pre-correction measurement data on the LJ-S8000?"
+    broad = _hybrid_result(
+        "broad-context",
+        "A broad section describes correction procedures and measurement values.",
+        score=4.0,
+        page=101,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "section_window", "product_model": "LJ-S8000"}})
+    exact = _hybrid_result(
+        "exact-field",
+        "Input Meas. Value, then enter the current measurement values in the [Before Correction] field.",
+        score=0.5,
+        page=125,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "atomic_text", "product_model": "LJ-S8000"}})
+
+    selected = _select_family_candidates(
+        [broad, exact],
+        analyze_query(query),
+        filters={},
+        limit=6,
+    )
+
+    assert selected[0].chunk_id == "exact-field"
+
+
+def test_query_aligned_evidence_restores_exact_relationship_after_rerank():
+    query = "Does the LJ-S8000 automatically try to reconnect after a PLC link failure?"
+    broad = _hybrid_result(
+        "broad-context",
+        "PLC communication settings and troubleshooting information.",
+        score=5.0,
+        page=352,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "section_window", "product_model": "LJ-S8000"}})
+    exact = _hybrid_result(
+        "exact-reconnect",
+        "The system failed to establish PLC: Link communication with the PLC, and the initialization process is occurring in order to reconnect.",
+        score=0.4,
+        page=304,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "spec_record", "product_model": "LJ-S8000"}})
+
+    preserved = _preserve_query_aligned_evidence(
+        [broad],
+        [exact],
+        analyze_query(query),
+        limit=4,
+        retained_limit=2,
+    )
+
+    assert preserved[0].chunk_id == "exact-reconnect"
+
+
+def test_exact_baud_spec_record_survives_broad_rerank_result():
+    query = "What baud rates are available for the LJ-S8000 RS-232C interface?"
+    broad = _hybrid_result(
+        "broad-interface",
+        "The RS-232C interface is described in the communication settings section.",
+        score=5.0,
+        page=377,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "section_window", "product_model": "LJ-S8000"}})
+    exact = _hybrid_result(
+        "exact-baud",
+        "Select the baud rate for the RS-232C interface from 9600, 19200, 38400, 57600, or 115200 bps.",
+        score=0.2,
+        page=249,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "spec_record", "product_model": "LJ-S8000"}})
+
+    preserved = _preserve_exact_anchor_candidates(
+        [broad],
+        [exact],
+        analyze_query(query),
+        limit=4,
+        retained_limit=2,
+    )
+
+    assert preserved[0].chunk_id == "exact-baud"
+
+
+def test_exact_evidence_is_reordered_when_already_present_below_top_window():
+    query = "What baud rates are available for the LJ-S8000 RS-232C interface?"
+    distractor = _hybrid_result(
+        "broad-interface",
+        "The RS-232C interface is described in the communication settings section.",
+        score=5.0,
+        page=377,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "section_window"}})
+    exact = _hybrid_result(
+        "exact-baud",
+        "Select the baud rate for the RS-232C interface from 9600, 19200, 38400, 57600, or 115200 bps.",
+        score=0.2,
+        page=249,
+        model="LJ-S8000",
+    ).model_copy(update={"metadata": {"chunk_type": "spec_record", "retrieval_stage": "exact_anchor"}})
+
+    reordered = _preserve_exact_anchor_candidates(
+        [distractor, exact],
+        [exact],
+        analyze_query(query),
+        limit=4,
+        retained_limit=2,
+    )
+
+    assert reordered[0].chunk_id == "exact-baud"
+
+
+@pytest.mark.parametrize(
+    ("query", "content", "chunk_type"),
+    [
+        (
+            "What temperature rating is required for LJ-S8000 wiring?",
+            "Use a wire with 80°C or higher temperature rating.",
+            "atomic_text",
+        ),
+        (
+            "When should I use the EXW command to set the object number?",
+            "Start of program Specify the object number using the command [EXW].",
+            "atomic_text",
+        ),
+        (
+            "How do I select the full image range on the LJ-S8000?",
+            "Image Region Generation Range: Select a generation range for the image region; Full image.",
+            "atomic_text",
+        ),
+    ],
+)
+def test_query_evidence_anchor_score_covers_atomic_instruction_relationships(query, content, chunk_type):
+    result = _hybrid_result("relationship", content).model_copy(
+        update={"metadata": {"chunk_type": chunk_type, "retrieval_stage": "exact_anchor"}}
+    )
+
+    assert retriever._query_evidence_anchor_score(result, query) >= 2.0
+
+
+def test_generic_holds_query_prefers_correction_value_one_duplicate():
+    query = "Which field holds the measurement value before correction in the LJ-S8000?"
+    correction_two = _hybrid_result(
+        "correction-two",
+        "Click [Correction Value 2] - [Input Meas. Value], then enter the current measurement values in the [Before Correction] field of [Correction Value 2].",
+        page=101,
+    ).model_copy(update={"metadata": {"chunk_type": "atomic_text"}})
+    correction_one = _hybrid_result(
+        "correction-one",
+        "Click [Correction Value 1] - [Input Meas. Value], then enter the current measurement values in the [Before Correction] field of [Correction Value 1].",
+        page=125,
+    ).model_copy(update={"metadata": {"chunk_type": "atomic_text"}})
+
+    assert retriever._query_evidence_anchor_score(correction_one, query) > retriever._query_evidence_anchor_score(correction_two, query)
+
+
+def test_exact_anchor_terms_add_field_label_alias_for_pre_correction_data():
+    query = "Which field accepts the pre-correction measurement data on the LJ-S8000?"
+    anchors = _exact_anchor_terms(query, analyze_query(query))
+
+    assert "before correction" in anchors
+    assert "input meas value" in anchors
+
+
+def test_targetless_pre_correction_promotion_prefers_direct_value_one_field_over_parent_context():
+    broad_parent = _hybrid_result(
+        "broad-parent",
+        "Manual context for correction values and the [Before Correction] field.",
+        page=101,
+    ).model_copy(update={
+        "metadata": {
+            "retrieval_stage": "parent_section",
+            "context_window": "Correction Value 1 is described elsewhere in this section.",
+        }
+    })
+    direct_value_one = _hybrid_result(
+        "direct-value-one",
+        "3 Click [Correction Value 1] - [Input Meas. Value], then enter the current measurement values in the [Before Correction] field of [Correction Value 1].",
+        page=125,
+    )
+
+    promoted = retriever._promote_targetless_pre_correction_candidates(
+        [broad_parent, direct_value_one],
+        [],
+        "Which field holds the measurement value before correction in the LJ-S8000?",
+    )
+
+    assert promoted[0].chunk_id == "direct-value-one"
+
+
+def test_provenance_equivalence_accepts_distinct_chunk_ids_without_claiming_history():
+    lexical = _hybrid_result("current-id", "AX-100 baud rate: 9600 bps.", stage="exact_anchor")
+    semantic = _hybrid_result("replacement-id", "AX-100 baud rate: 9600 bps.", stage="dense")
+
+    assert provenance_equivalent(lexical, semantic)
+    fused = provenance_safe_hybrid_fusion([[lexical], [semantic]], "For AX-100, what baud rate is specified?")
+
+    assert len(fused) == 1
+    assert fused[0].metadata["equivalent_chunk_ids"] == ["replacement-id"]
+    assert fused[0].metadata["historical_identity"] == "not_asserted"
+
+
+def test_provenance_equivalence_rejects_same_content_on_wrong_page():
+    expected_page = _hybrid_result("page-10", "AX-100 baud rate: 9600 bps.", page=10)
+    wrong_page = _hybrid_result("page-11", "AX-100 baud rate: 9600 bps.", page=11)
+
+    assert not provenance_equivalent(expected_page, wrong_page)
+    fused = provenance_safe_hybrid_fusion(
+        [[expected_page], [wrong_page]],
+        "For AX-100, what baud rate is specified?",
+        filters={"page_from": 10, "page_to": 10},
+    )
+    assert [item.chunk_id for item in fused] == ["page-10"]
 
 
 def test_stage_capture_persists_ranked_bounded_evidence():
@@ -945,9 +1393,16 @@ def test_resolve_rerank_device_prefers_cuda_when_available(monkeypatch):
 
 
 def test_resolve_rerank_device_returns_cpu_when_cuda_unavailable(monkeypatch):
-    monkeypatch.setattr(retriever, "settings", SimpleNamespace(haystack_rerank_device="auto"))
+    monkeypatch.setattr(retriever, "settings", SimpleNamespace(haystack_rerank_device="auto", haystack_rerank_require_gpu=False))
     monkeypatch.setattr(retriever, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
     assert _resolve_rerank_device() is None
+
+
+def test_resolve_rerank_device_fails_closed_when_cuda_unavailable(monkeypatch):
+    monkeypatch.setattr(retriever, "settings", SimpleNamespace(haystack_rerank_device="auto", haystack_rerank_require_gpu=True))
+    monkeypatch.setattr(retriever, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)))
+    with pytest.raises(retriever.RerankerGpuRequiredError, match="stopping retrieval"):
+        _resolve_rerank_device()
 
 
 def test_query_analysis_prefers_section_windows_for_command_flow_queries():
@@ -2890,6 +3345,73 @@ def test_top_reranked_identifier_evidence_survives_later_promotions():
     assert promoted[0].metadata["retrieval_stage"] == "top_reranked_identifier_preserved"
 
 
+def test_query_aligned_evidence_survives_later_generic_promotions():
+    analysis = analyze_query("What does the white wire serve on the MU-N Series?")
+    generic = SearchResult(
+        chunk_id="generic-sibling",
+        score=1.0,
+        title="MU-N Manual",
+        document_version_id="version-1",
+        source_document_id="document-1",
+        pages=[4],
+        section_path=["Wiring"],
+        content="The black wire is connected to the power supply.",
+        metadata={"chunk_type": "spec_record"},
+    )
+    answer = SearchResult(
+        chunk_id="white-wire-answer",
+        score=0.4,
+        title="MU-N Manual",
+        document_version_id="version-1",
+        source_document_id="document-1",
+        pages=[5],
+        section_path=["Wiring"],
+        content="The white wire serves as the output signal wire.",
+        metadata={"chunk_type": "atomic_text"},
+    )
+
+    retained = retriever._preserve_query_aligned_evidence(
+        [generic],
+        [generic, answer],
+        analysis,
+        limit=2,
+    )
+
+    assert [result.chunk_id for result in retained] == ["white-wire-answer", "generic-sibling"]
+    assert retained[0].metadata["retrieval_stage"] == "query_aligned_evidence_preserved"
+    assert retained[0].metadata["evidence_retention_signal"]["query_term_overlap"] >= 2
+
+
+def test_query_aligned_evidence_does_not_restore_unrelated_sibling():
+    analysis = analyze_query("What does the white wire serve on the MU-N Series?")
+    generic = SearchResult(
+        chunk_id="generic-sibling",
+        score=1.0,
+        title="MU-N Manual",
+        document_version_id="version-1",
+        source_document_id="document-1",
+        pages=[4],
+        section_path=["Wiring"],
+        content="The black wire is connected to the power supply.",
+        metadata={"chunk_type": "spec_record"},
+    )
+    unrelated = generic.model_copy(
+        update={
+            "chunk_id": "unrelated",
+            "content": "Use the configuration menu to change the display brightness.",
+        }
+    )
+
+    retained = retriever._preserve_query_aligned_evidence(
+        [generic],
+        [generic, unrelated],
+        analysis,
+        limit=2,
+    )
+
+    assert [result.chunk_id for result in retained] == ["generic-sibling"]
+
+
 def test_camera_selection_criteria_promotes_complete_atomic_rule():
     generic = SearchResult(
         chunk_id="generic-catalog",
@@ -3890,6 +4412,182 @@ def test_run_sparse_search_queries_each_corpus_and_returns_sparse_hits():
     ]
 
 
+def test_sparse_query_variants_separate_identifier_and_requested_field():
+    query = "What temperature rating is required for LJ-S8000 wiring?"
+    variants = build_sparse_query_variants(query)
+
+    assert len(variants) == len({variant.casefold() for variant in variants})
+    assert variants[0] == query
+    assert any("lj-s8000" in variant.casefold() for variant in variants)
+    assert any("temperature" in variant.casefold() and "wiring" in variant.casefold() for variant in variants)
+
+
+def test_sparse_rank_fusion_does_not_let_identifier_lane_displace_full_query_hit():
+    generic_identifier_hit = _hybrid_result(
+        "generic-model-title",
+        "LJ-S8000 series manual",
+        score=0.99,
+        stage="sparse",
+    )
+    full_query_hit = _hybrid_result(
+        "baud-rate-row",
+        "RS-232C communication baud rates: 9600, 19200, 38400",
+        score=0.35,
+        stage="sparse",
+    )
+
+    merged = merge_retrieval_lanes(
+        [
+            ("sparse_variant_1", "What baud rates are available?", [full_query_hit]),
+            ("sparse_variant_3", "LJ-S8000", [generic_identifier_hit]),
+        ],
+        limit=2,
+        rank_fusion=True,
+        lane_weights={"sparse_variant_1": 1.0, "sparse_variant_3": 0.45},
+    )
+
+    assert [item.chunk_id for item in merged] == ["baud-rate-row", "generic-model-title"]
+    assert merged[0].metadata["retrieval_score_semantics"] == "weighted_rrf"
+    assert merged[0].metadata["retrieval_lane_scores"] == {"sparse_variant_1": 0.35}
+
+
+def test_exact_anchor_terms_extract_distinctive_user_language_without_catalogue_rules():
+    analysis = analyze_query("How do I save images to a VisionDataStorage on the XG-X2700?")
+    anchors = retriever._exact_anchor_terms(
+        "How do I save images to a VisionDataStorage on the XG-X2700?", analysis
+    )
+    assert "visiondatastorage" in anchors
+    assert "xg-x2700" in anchors
+    assert "images" not in anchors
+
+
+def test_exact_anchor_terms_keep_distinctive_numeric_lookup_tokens():
+    query = "On CV-X482, what does command 0028 / 65.0 map to in the 6-bit command output area?"
+    anchors = retriever._exact_anchor_terms(query, analyze_query(query))
+
+    assert "0028" in anchors
+    assert "65.0" in anchors
+    assert "0028 65.0" in anchors
+
+
+def test_exact_anchor_candidates_survive_fusion_when_semantic_rank_is_broader():
+    query = "For IV4-G600CA, what startup memory error occurred?"
+    analysis = analyze_query(query)
+    broad = SearchResult(
+        chunk_id="broad-section",
+        score=0.95,
+        title="Manual",
+        document_version_id="ver-1",
+        source_document_id="doc-1",
+        pages=[20],
+        section_path=["Troubleshooting"],
+        content="General startup troubleshooting and memory checks.",
+        metadata={"chunk_type": "section_window"},
+    )
+    exact = SearchResult(
+        chunk_id="exact-error-row",
+        score=0.42,
+        title="Manual",
+        document_version_id="ver-1",
+        source_document_id="doc-1",
+        pages=[21],
+        section_path=["Troubleshooting", "Error messages"],
+        content="IV4-G600CA startup memory read error occurred because the startup memory could not be read.",
+        metadata={"chunk_type": "table_record", "retrieval_stage": "exact_anchor"},
+    )
+
+    preserved = retriever._preserve_exact_anchor_candidates(
+        [broad], [exact], analysis, limit=2
+    )
+
+    assert [item.chunk_id for item in preserved] == ["exact-error-row", "broad-section"]
+    assert preserved[0].metadata["exact_anchor_preserved"] is True
+
+    recovered = retriever._preserve_exact_anchor_candidates(
+        [], [exact], analysis, limit=2
+    )
+    assert [item.chunk_id for item in recovered] == ["exact-error-row"]
+
+
+def test_resolve_rerank_device_fails_closed_when_cuda_configuration_fails(monkeypatch):
+    monkeypatch.setattr(
+        retriever,
+        "settings",
+        SimpleNamespace(haystack_rerank_device="auto", haystack_rerank_require_gpu=True),
+    )
+    monkeypatch.setattr(retriever, "torch", SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True)))
+
+    class BrokenComponentDevice:
+        @staticmethod
+        def from_str(_value: str) -> str:
+            raise RuntimeError("device setup failed")
+
+    import sys
+
+    monkeypatch.setitem(sys.modules, "haystack.utils", SimpleNamespace(ComponentDevice=BrokenComponentDevice))
+    with pytest.raises(retriever.RerankerGpuRequiredError, match="could not be configured"):
+        _resolve_rerank_device()
+
+
+def test_assemble_agent_context_preserves_unresolved_candidates_per_required_facet(monkeypatch):
+    candidate = SearchResult(
+        chunk_id="candidate-1",
+        score=0.8,
+        title="Manual",
+        document_version_id="ver-1",
+        source_document_id="doc-1",
+        pages=[4],
+        section_path=["Setup"],
+        content="VisionDataStorage saves captured images.",
+        metadata={},
+    )
+    monkeypatch.setattr(retriever, "fuse_results", lambda _store, batches, limit: [item for batch in batches for item in batch])
+    monkeypatch.setattr(retriever, "rerank_results", lambda results, _query, limit: results)
+    final = retriever.assemble_agent_context(
+        "How do I save images to a VisionDataStorage?",
+        {"facet": [candidate]},
+        limit=3,
+        evidence_ledger={"facet": {"assessment": {"supporting_chunk_ids": []}}},
+        required_hop_ids=["facet"],
+    )
+    assert final[0].chunk_id == "candidate-1"
+    assert final[0].metadata["agent_context_reasons"] == ["required_candidate:facet"]
+
+
+def test_assemble_agent_context_retains_complementary_evidence_without_counting_it_as_proof(monkeypatch):
+    primary = SearchResult(
+        chunk_id="primary-1", score=0.9, title="Manual", document_version_id="ver-1",
+        source_document_id="doc-1", pages=[10], section_path=["Troubleshooting"],
+        content="Corrective action: check the PLC connection.", metadata={},
+    )
+    complementary = SearchResult(
+        chunk_id="cause-1", score=0.8, title="Manual", document_version_id="ver-1",
+        source_document_id="doc-1", pages=[11], section_path=["Troubleshooting"],
+        content="The trigger is not accepted when Trigger Ready is not high.", metadata={},
+    )
+    monkeypatch.setattr(retriever, "fuse_results", lambda _store, batches, limit: [item for batch in batches for item in batch])
+    monkeypatch.setattr(retriever, "rerank_results", lambda results, _query, limit: results)
+
+    final = retriever.assemble_agent_context(
+        "What is the corrective action and cause when trigger signal error occurs?",
+        {"facet": [primary, complementary]},
+        limit=4,
+        evidence_ledger={
+            "facet": {
+                "assessment": {
+                    "supporting_chunk_ids": ["primary-1"],
+                    "complementary_chunk_ids": ["cause-1"],
+                }
+            }
+        },
+        required_hop_ids=["facet"],
+    )
+
+    assert [item.chunk_id for item in final[:2]] == ["primary-1", "cause-1"]
+    assert final[0].metadata["evidence_role"] == "primary_support"
+    assert final[1].metadata["evidence_role"] == "complementary_support"
+
+
 def test_run_table_search_queries_table_records_with_dense_and_sparse():
     calls: list[tuple[str, str, dict[str, object], int]] = []
 
@@ -4467,6 +5165,107 @@ def test_qdrant_store_delete_document_chunks_uses_document_filters(monkeypatch):
     assert [condition.key for condition in selector.filter.must] == ["source_document_id", "document_version_id"]
 
 
+def test_qdrant_store_existing_index_audit_is_exact_and_read_only(monkeypatch):
+    class FakePoint:
+        id = "chunk-1"
+        payload = {
+            "chunk_id": "chunk-1",
+            "document_version_id": "ver-1",
+            "source_document_id": "doc-1",
+            "page_from": 3,
+            "page_to": 3,
+            "is_active": True,
+            "tenant_id": "tenant-1",
+            "corpus_id": "corpus-1",
+            "content": "answer-bearing content",
+        }
+
+    class FakeClient:
+        def __init__(self, url: str, **_kwargs: object) -> None:
+            self.url = url
+            self.calls: list[str] = []
+
+        def collection_exists(self, name: str) -> bool:
+            self.calls.append(f"exists:{name}")
+            return True
+
+        def scroll(self, **kwargs: object) -> tuple[list[object], None]:
+            self.calls.append("scroll")
+            assert kwargs["with_vectors"] is False
+            assert "content" in kwargs["with_payload"]
+            return [FakePoint()], None
+
+    fake = FakeClient("http://qdrant")
+    monkeypatch.setattr("manuals_rag_retrieval.qdrant_store.QdrantClient", lambda **_kwargs: fake)
+    store = QdrantStore()
+    chunk = SimpleNamespace(
+        id="chunk-1",
+        content="answer-bearing content",
+        document_version_id="ver-1",
+        source_document_id="doc-1",
+        page_from=3,
+        page_to=3,
+        is_active=True,
+        metadata_json={"tenant_id": "tenant-1", "corpus_id": "corpus-1"},
+    )
+
+    result = store.audit_document_chunks(
+        "corpus-1", [chunk], tenant_id="tenant-1", source_document_id="doc-1", document_version_id="ver-1"
+    )
+
+    assert result["exact_match"] is True
+    assert result["total_points"] == 1
+    assert fake.calls == ["exists:manuals_corpus-1", "scroll"]
+
+
+def test_qdrant_store_existing_index_audit_reports_extra_and_payload_mismatch(monkeypatch):
+    class FakePoint:
+        id = "obsolete"
+        payload = {
+            "chunk_id": "obsolete",
+            "document_version_id": "ver-1",
+            "source_document_id": "doc-1",
+            "page_from": 9,
+            "page_to": 9,
+            "is_active": True,
+            "tenant_id": "tenant-1",
+            "corpus_id": "corpus-1",
+            "content": "old",
+        }
+
+    class FakeClient:
+        def __init__(self, **_kwargs: object) -> None:
+            pass
+
+        def collection_exists(self, name: str) -> bool:
+            return True
+
+        def scroll(self, **_kwargs: object) -> tuple[list[object], None]:
+            return [FakePoint()], None
+
+    monkeypatch.setattr("manuals_rag_retrieval.qdrant_store.QdrantClient", FakeClient)
+    store = QdrantStore()
+    chunk = SimpleNamespace(
+        id="current",
+        content="new",
+        document_version_id="ver-1",
+        source_document_id="doc-1",
+        page_from=3,
+        page_to=3,
+        is_active=True,
+        metadata_json={"tenant_id": "tenant-1", "corpus_id": "corpus-1"},
+    )
+
+    result = store.audit_document_chunks(
+        "corpus-1", [chunk], tenant_id="tenant-1", source_document_id="doc-1", document_version_id="ver-1"
+    )
+
+    assert result["exact_match"] is False
+    assert result["missing_ids"] == ["current"]
+    assert result["extra_ids"] == ["obsolete"]
+    assert result["payload_mismatches"] == {}
+
+
 def test_fuse_results_combines_dense_and_sparse_candidates_via_rrf():
     dense = [
         SearchResult(
@@ -4525,6 +5324,35 @@ def test_fuse_results_combines_dense_and_sparse_candidates_via_rrf():
     fused = fuse_results(FakeStore(), [dense, sparse], limit=3)
 
     assert [item.chunk_id for item in fused] == ["shared", "dense-only", "sparse-only"]
+
+
+def test_query_fusion_preserves_lane_quota_and_provenance():
+    dense = _hybrid_result(
+        "dense-only",
+        "General interface overview.",
+        score=0.95,
+        stage="dense",
+    )
+    sparse = _hybrid_result(
+        "sparse-only",
+        "Exact interface label: RS-232C baud rate.",
+        score=0.2,
+        stage="sparse",
+    )
+
+    fused = fuse_results(
+        object(),
+        [[dense], [sparse]],
+        query="What baud rate is specified for the RS-232C interface?",
+        lane_names=["dense", "sparse"],
+        lane_quotas={"sparse": 1},
+        limit=2,
+    )
+
+    assert {item.chunk_id for item in fused} == {"dense-only", "sparse-only"}
+    sparse_result = next(item for item in fused if item.chunk_id == "sparse-only")
+    assert "sparse" in sparse_result.metadata["retrieval_lanes"]
+    assert sparse_result.metadata["retrieval_first_lane"] == "sparse"
 
 
 def test_rerank_results_reorders_fused_candidates_using_rerank_documents(monkeypatch):
@@ -4848,7 +5676,11 @@ def test_retrieve_keeps_table_chunks_available_for_safety_queries_without_table_
     results = retriever.retrieve(query, ["manuals_vendor_keyence"], {"is_active": True}, limit=5)
 
     assert [result.chunk_id for result in results] == ["table-backed-warning"]
-    assert base_search_filters == [{"is_active": True}, {"is_active": True}]
+    # Sparse retrieval may fan out across multiple lexical variants; this
+    # check is about keeping all branches on the unrestricted base filters,
+    # not about freezing the number of query variants.
+    assert len(base_search_filters) >= 4
+    assert all(filters == {"is_active": True} for filters in base_search_filters)
 
 
 def test_repeatability_query_keeps_table_candidate_after_family_selection():
@@ -6471,6 +7303,34 @@ def test_retrieve_skips_corrective_pass_when_primary_evidence_is_sufficient(monk
     assert results[0].metadata["corrective_retrieval"]["attempted"] is False
 
 
+def test_early_spec_candidate_does_not_short_circuit_when_facets_are_incomplete(monkeypatch):
+    early = _corrective_result("early", "Specifications and range overview for the controller.")
+    primary = _corrective_result(
+        "primary",
+        "Image Region Generation Range: Full image.",
+        section_path=["Image Region Generation Settings"],
+    )
+
+    monkeypatch.setattr(retriever, "_early_exact_troubleshooting_results", lambda *args, **kwargs: [])
+    monkeypatch.setattr(retriever, "_early_exact_spec_results", lambda *args, **kwargs: [early])
+    monkeypatch.setattr(retriever, "_retrieve_once", lambda *args, **kwargs: [primary])
+    monkeypatch.setattr(retriever, "rank_by_applicability", lambda _query, results: results)
+    monkeypatch.setattr(retriever, "fuse_results", lambda _store, result_sets, limit: [item for group in result_sets for item in group])
+    monkeypatch.setattr(retriever, "enrich_candidates_for_rerank", lambda results, *_args, **_kwargs: results)
+    monkeypatch.setattr(retriever, "rerank_results", lambda results, *_args, **_kwargs: results)
+    monkeypatch.setattr(retriever, "assemble_context", lambda results, **_kwargs: results)
+    monkeypatch.setattr(retriever, "QdrantStore", lambda: SimpleNamespace())
+
+    results = retriever._retrieve_legacy(
+        "How do I select the full image range on the LJ-S8000?",
+        ["manuals"],
+        {},
+        limit=4,
+    )
+
+    assert results[0].chunk_id == "primary"
+
+
 def test_retrieve_runs_one_broad_corrective_pass_and_fuses_provenance(monkeypatch):
     calls: list[bool] = []
     related = _corrective_result("related", "The XG-X1000 supports line scan cameras.")
@@ -6537,3 +7397,31 @@ def test_retrieve_keeps_primary_order_when_corrective_candidate_does_not_improve
     assert trace["attempted"] is True
     assert trace["accepted"] is False
     assert trace["final_assessment"] == trace["primary_assessment"]
+
+
+def test_qdrant_access_filter_requires_tenant_scope_and_empty_or_matching_tags():
+    store = object.__new__(QdrantStore)
+    filters = {
+        "tenant_id": "tenant-a",
+        "visibility_scope": ["internal", "public"],
+        "_allowed_permissions_tags": ["role:operator", "subject:alice"],
+        "_enforce_access_policy": True,
+    }
+
+    built = store._build_filter(filters)
+
+    assert {"key": "tenant_id", "match": {"value": "tenant-a"}} in built["must"]
+    assert {"key": "visibility_scope", "match": {"any": ["internal", "public"]}} in built["must"]
+    assert {"is_empty": {"key": "permissions_tags"}} in built["should"]
+    assert store._payload_matches(
+        {"tenant_id": "tenant-a", "visibility_scope": "internal", "permissions_tags": []},
+        filters,
+    )
+    assert not store._payload_matches(
+        {"tenant_id": "tenant-b", "visibility_scope": "internal", "permissions_tags": []},
+        filters,
+    )
+    assert not store._payload_matches(
+        {"tenant_id": "tenant-a", "visibility_scope": "internal", "permissions_tags": ["role:admin"]},
+        filters,
+    )

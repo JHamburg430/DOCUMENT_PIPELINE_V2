@@ -1,0 +1,14 @@
+global:
+  resolve_timeout: 1m
+
+# Local development is deliberately non-delivering. Use the repository's
+# verification harness to exercise delivery against an ephemeral loopback sink.
+route:
+  receiver: local-null
+  group_by: [alertname, service, owner, severity]
+  group_wait: 1s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: local-null

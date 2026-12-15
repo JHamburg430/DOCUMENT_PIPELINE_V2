@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import re
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import fitz
@@ -33,6 +35,12 @@ DOCLING_BATCH_SIZE_BY_PROFILE = {
 }
 
 DOCLING_DEVICE = os.getenv("DOCLING_DEVICE", "cuda")
+DOCLING_REQUIRE_GPU = os.getenv(
+    "DOCLING_REQUIRE_GPU",
+    "true" if os.getenv("APP_ENV", "local").strip().lower() in {"prod", "production"} else "false",
+).lower() not in {"0", "false", "no"}
+DOCLING_ALLOW_FALLBACK = os.getenv("DOCLING_ALLOW_FALLBACK", "false").lower() not in {"0", "false", "no"}
+DOCLING_ARTIFACTS_PATH = os.getenv("DOCLING_ARTIFACTS_PATH", "/models/docling").strip()
 DOCLING_NUM_THREADS = int(os.getenv("DOCLING_NUM_THREADS", "4"))
 DOCLING_LAYOUT_BATCH_SIZE = int(os.getenv("DOCLING_LAYOUT_BATCH_SIZE", "1"))
 DOCLING_TABLE_BATCH_SIZE = int(os.getenv("DOCLING_TABLE_BATCH_SIZE", "1"))
@@ -41,6 +49,53 @@ DOCLING_ENABLE_OCR = os.getenv("DOCLING_ENABLE_OCR", "false").lower() not in {"0
 DOCLING_FORCE_FULL_PAGE_OCR = os.getenv("DOCLING_FORCE_FULL_PAGE_OCR", "false").lower() not in {"0", "false", "no"}
 DOCLING_ENABLE_TABLE_STRUCTURE = os.getenv("DOCLING_ENABLE_TABLE_STRUCTURE", "true").lower() not in {"0", "false", "no"}
 DOCLING_TABLEFORMER_MODE = os.getenv("DOCLING_TABLEFORMER_MODE", "accurate").lower()
+
+
+class DoclingGpuRequiredError(RuntimeError):
+    """Raised when a production parser would otherwise continue on CPU."""
+
+
+class DoclingPreflightError(RuntimeError):
+    """Raised before parsing when the configured Docling runtime is unusable."""
+
+
+def validate_docling_runtime(*, require_table_structure: bool = DOCLING_ENABLE_TABLE_STRUCTURE) -> None:
+    """Fail before parsing if the required local Docling bundle is unusable."""
+    if DOCLING_REQUIRE_GPU and DOCLING_DEVICE.strip().lower() == "cpu":
+        raise DoclingGpuRequiredError("Docling GPU is required; refusing a CPU parser configuration")
+    if DocumentConverter is None or any(item is None for item in (DocumentStream, InputFormat, PdfPipelineOptions, PdfFormatOption)):
+        raise DoclingPreflightError(
+            "Docling runtime is unavailable; load the managed runtime or explicitly set DOCLING_ALLOW_FALLBACK=true."
+        )
+    root = Path(DOCLING_ARTIFACTS_PATH)
+    required = [
+        root / "docling-project--docling-models" / "config.json",
+        root / "docling-project--docling-layout-heron" / "config.json",
+        root / "docling-project--docling-layout-heron" / "model.safetensors",
+    ]
+    if require_table_structure:
+        required.extend(
+            [
+                root / "docling-project--docling-models" / "model_artifacts" / "tableformer" / "accurate" / "tm_config.json",
+                root / "docling-project--docling-models" / "model_artifacts" / "tableformer" / "accurate" / "tableformer_accurate.safetensors",
+            ]
+        )
+    missing = [str(path.name) for path in required if not path.is_file() or path.stat().st_size <= 0]
+    if missing:
+        raise DoclingPreflightError(
+            "Docling model bundle is missing or incomplete; required artifacts are unavailable: "
+            + ", ".join(missing)
+            + ". Repair the managed bundle or explicitly set DOCLING_ALLOW_FALLBACK=true."
+        )
+    try:
+        layout_config = json.loads((root / "docling-project--docling-layout-heron" / "config.json").read_text(encoding="utf-8"))
+        table_config = json.loads((root / "docling-project--docling-models" / "model_artifacts" / "tableformer" / "accurate" / "tm_config.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise DoclingPreflightError("Docling model configuration is unreadable or invalid JSON; repair the managed bundle.") from exc
+    if not isinstance(layout_config, dict) or not layout_config.get("model_type") or not layout_config.get("architectures"):
+        raise DoclingPreflightError("Docling layout model configuration is incompatible or incomplete; expected model_type and architectures.")
+    if require_table_structure and (not isinstance(table_config, dict) or not table_config.get("model") or not table_config.get("predict")):
+        raise DoclingPreflightError("Docling TableFormer configuration is incompatible or incomplete; expected model and predict sections.")
 
 
 def detect_document_kind(filename: str) -> DocumentKind:
@@ -184,6 +239,8 @@ def _make_logical_node(
     text: str,
     current_heading: str | None,
     seed_parts: tuple[Any, ...],
+    page_label: str | None = None,
+    page_label_source: str = "unknown",
 ) -> LogicalNode:
     node_type, classified = _classify_block(text)
     heading_text = classified.get("heading_text")
@@ -207,6 +264,8 @@ def _make_logical_node(
         section_path_json=section_path,
         page_from=page_num,
         page_to=page_num,
+        page_label=page_label,
+        page_label_source=page_label_source,
         text_raw=text.strip(),
         text_normalized=canonical_text,
         table_json=classified.get("table_json"),
@@ -228,6 +287,8 @@ def _make_table_node(
     table_json: dict[str, Any],
     current_heading: str | None,
     seed_parts: tuple[Any, ...],
+    page_label: str | None = None,
+    page_label_source: str = "unknown",
 ) -> LogicalNode:
     headers = [str(header).strip() for header in table_json.get("headers", [])]
     rows = [[str(cell).strip() for cell in row] for row in table_json.get("rows", [])]
@@ -243,6 +304,8 @@ def _make_table_node(
         section_path_json=[current_heading] if current_heading else [],
         page_from=page_num,
         page_to=page_num,
+        page_label=page_label,
+        page_label_source=page_label_source,
         text_raw=canonical_text,
         text_normalized=canonical_text,
         table_json=table_json,
@@ -408,6 +471,14 @@ def _normalize_label_text(text: str) -> str:
     return re.sub(r"\s+", " ", text.replace("\\_", "_")).strip()
 
 
+def _normalize_fallback_cell_text(text: str) -> str:
+    normalized = _normalize_label_text(text)
+    # Keep PDF footnote markers as distinct tokens without changing their
+    # meaning.  This applies to any fallback label, not a manual-specific
+    # phrase, and leaves the Docling path byte-for-byte compatible.
+    return re.sub(r"(?<=[\w)])(\*\s*\d+)", r" \1", normalized)
+
+
 def _compact_label_text(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", text.lower())
 
@@ -564,6 +635,191 @@ def _merge_docling_artifacts(filename: str, total_pages: int, batches: list[dict
     }
 
 
+def replay_docling_artifact(
+    document_version_id: str,
+    filename: str,
+    data: bytes,
+    artifact: dict[str, Any],
+    *,
+    expected_source_sha256: str | None = None,
+    expected_page_count: int | None = None,
+    expected_logical_node_count: int | None = None,
+) -> ParseResult:
+    """Reconstruct parser output from retained Docling batch exports.
+
+    This is deliberately separate from :func:`parse_document`: it performs no
+    Docling inference, model loading, network access, or persistence.  The
+    retained artifact contains the exported per-batch Docling documents; the
+    source PDF is used only to validate page coordinates/labels and to apply
+    the same page matching and table-label enrichment used by a live parse.
+
+    ``expected_source_sha256`` and ``expected_page_count`` are optional guards
+    for recovery callers.  When omitted, the source and artifact still have to
+    agree internally (including a complete, non-overlapping physical page
+    manifest).  A replay result records the source digest and replay contract
+    in its artifact metadata so downstream code cannot mistake it for a fresh
+    parse.
+    """
+    if not isinstance(artifact, dict):
+        raise ValueError("retained Docling artifact must be an object")
+    if artifact.get("parser") != "docling_batched":
+        raise ValueError("retained artifact is not a Docling batched artifact")
+    if not str(document_version_id).strip():
+        raise ValueError("document_version_id is required for artifact replay")
+    if not isinstance(data, (bytes, bytearray)) or not data:
+        raise ValueError("source PDF bytes are required for artifact replay")
+
+    source_sha256 = hashlib.sha256(bytes(data)).hexdigest()
+    if expected_source_sha256 and source_sha256 != expected_source_sha256.lower():
+        raise ValueError(
+            "source PDF SHA-256 does not match the replay guard: "
+            f"expected {expected_source_sha256}, got {source_sha256}"
+        )
+
+    pdf = fitz.open(stream=bytes(data), filetype="pdf")
+    try:
+        actual_page_count = pdf.page_count
+        page_labels = _page_labels(pdf)
+    finally:
+        pdf.close()
+
+    recorded_page_count = artifact.get("original_page_count")
+    if not isinstance(recorded_page_count, int) or recorded_page_count <= 0:
+        raise ValueError("retained artifact must contain a positive original_page_count")
+    if recorded_page_count != actual_page_count:
+        raise ValueError(
+            "retained artifact page count does not match source PDF: "
+            f"artifact={recorded_page_count}, source={actual_page_count}"
+        )
+    if expected_page_count is not None and actual_page_count != expected_page_count:
+        raise ValueError(
+            "source PDF page count does not match the replay guard: "
+            f"expected {expected_page_count}, got {actual_page_count}"
+        )
+
+    batches = artifact.get("batches")
+    if not isinstance(batches, list) or not batches:
+        raise ValueError("retained artifact must contain non-empty batches")
+    recorded_batch_count = artifact.get("batch_count")
+    if recorded_batch_count is not None and recorded_batch_count != len(batches):
+        raise ValueError(
+            "retained artifact batch count does not match its batch manifest: "
+            f"recorded={recorded_batch_count}, actual={len(batches)}"
+        )
+    recorded_filename = artifact.get("source_filename")
+    if recorded_filename and Path(str(recorded_filename)).name != Path(str(filename)).name:
+        raise ValueError(
+            "retained artifact source filename does not match replay filename: "
+            f"artifact={recorded_filename}, source={filename}"
+        )
+    coordinate_contract = artifact.get("page_coordinate_contract")
+    if coordinate_contract is not None and coordinate_contract != "physical_1_based":
+        raise ValueError("retained artifact does not use the physical_1_based page contract")
+    validated_batches: list[tuple[int, int, dict[str, Any]]] = []
+    seen_pages: set[int] = set()
+    for index, batch in enumerate(batches):
+        if not isinstance(batch, dict) or not isinstance(batch.get("page_range"), list) or len(batch["page_range"]) != 2:
+            raise ValueError(f"retained artifact batch {index} has no valid page_range")
+        try:
+            batch_start, batch_end = (int(batch["page_range"][0]), int(batch["page_range"][1]))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"retained artifact batch {index} has non-integer page_range") from exc
+        if batch_start < 1 or batch_end < batch_start or batch_end > actual_page_count:
+            raise ValueError(f"retained artifact batch {index} page_range is outside the source PDF")
+        overlap = seen_pages.intersection(range(batch_start, batch_end + 1))
+        if overlap:
+            raise ValueError(f"retained artifact batches overlap physical pages: {sorted(overlap)[:3]}")
+        exported = batch.get("document")
+        if not isinstance(exported, dict):
+            raise ValueError(f"retained artifact batch {index} has no exported document")
+        seen_pages.update(range(batch_start, batch_end + 1))
+        validated_batches.append((batch_start, batch_end, exported))
+
+    expected_pages = set(range(1, actual_page_count + 1))
+    if seen_pages != expected_pages:
+        missing = sorted(expected_pages - seen_pages)
+        raise ValueError(f"retained artifact batch manifest is incomplete; missing pages {missing[:5]}")
+    if [start for start, _, _ in validated_batches] != sorted(start for start, _, _ in validated_batches):
+        raise ValueError("retained artifact batches are not in physical page order")
+
+    logical_nodes: list[LogicalNode] = []
+    current_heading = "Document"
+    for batch_start, batch_end, exported in validated_batches:
+        page_texts = _page_texts_for_range(bytes(data), batch_start=batch_start, batch_end=batch_end)
+        page_words, page_heights = _page_words_for_range(bytes(data), batch_start=batch_start, batch_end=batch_end)
+        table_child_refs = _docling_table_child_refs(exported)
+        for page_num, table_json in _docling_table_blocks(
+            exported,
+            batch_start=batch_start,
+            batch_end=batch_end,
+            page_words=page_words,
+            page_heights=page_heights,
+        ):
+            ordinal = len(logical_nodes) + 1
+            logical_nodes.append(
+                _make_table_node(
+                    document_version_id=str(document_version_id),
+                    ordinal=ordinal,
+                    page_num=page_num,
+                    table_json=table_json,
+                    current_heading=current_heading,
+                    seed_parts=(page_num, ordinal, "docling-table", table_json.get("row_count"), table_json.get("column_count")),
+                    page_label=page_labels.get(page_num, (None, "unknown"))[0],
+                    page_label_source=page_labels.get(page_num, (None, "unknown"))[1],
+                )
+            )
+        for page_num, block_text in _docling_text_blocks(
+            exported,
+            batch_start=batch_start,
+            batch_end=batch_end,
+            page_texts=page_texts,
+            excluded_refs=table_child_refs,
+        ):
+            ordinal = len(logical_nodes) + 1
+            node = _make_logical_node(
+                document_version_id=str(document_version_id),
+                ordinal=ordinal,
+                page_num=page_num,
+                text=block_text,
+                current_heading=current_heading,
+                seed_parts=(page_num, ordinal, block_text[:80]),
+                page_label=page_labels.get(page_num, (None, "unknown"))[0],
+                page_label_source=page_labels.get(page_num, (None, "unknown"))[1],
+            )
+            if node.node_type == NodeType.section and node.heading_text:
+                current_heading = node.heading_text
+            logical_nodes.append(node)
+
+    if expected_logical_node_count is not None and len(logical_nodes) != expected_logical_node_count:
+        raise ValueError(
+            "retained artifact replay logical-node count does not match the replay guard: "
+            f"expected {expected_logical_node_count}, got {len(logical_nodes)}"
+        )
+
+    replay_artifact = {
+        **artifact,
+        "replay": {
+            "mode": "retained_docling_artifact",
+            "source_sha256": source_sha256,
+            "artifact_input_sha256": hashlib.sha256(
+                json.dumps(artifact, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
+            "source_page_count": actual_page_count,
+            "batch_manifest_validated": True,
+            "logical_node_count_validated": expected_logical_node_count is not None,
+            "inference_performed": False,
+        },
+    }
+    return ParseResult(
+        profile=select_parse_profile(detect_document_kind(filename)),
+        page_count=actual_page_count,
+        docling_artifact=replay_artifact,
+        logical_nodes=logical_nodes,
+        parse_warnings=[],
+        quality_score=0.85 if logical_nodes else 0.2,
+    )
+
+
 def _docling_pipeline_options(profile: ParseProfile, *, device: str) -> PdfPipelineOptions:
     pipeline_options = PdfPipelineOptions()
     pipeline_options.do_ocr = DOCLING_ENABLE_OCR
@@ -589,9 +845,33 @@ def _is_cuda_oom_error(exc: Exception) -> bool:
     return "cuda" in message and "out of memory" in message
 
 
+def _page_labels(pdf: Any) -> dict[int, tuple[str, str]]:
+    """Return physical-page keyed labels without guessing printed numbering.
+
+    PyMuPDF versions differ: some expose ``get_page_label`` while others only
+    expose page-label rules.  The safe fallback is the physical one-based page
+    number, explicitly marked as such; it is never presented as a printed
+    label.
+    """
+    labels: dict[int, tuple[str, str]] = {}
+    getter = getattr(pdf, "get_page_label", None)
+    for index in range(getattr(pdf, "page_count", 0)):
+        label: str | None = None
+        if callable(getter):
+            try:
+                candidate = getter(index)
+                if candidate not in (None, ""):
+                    label = str(candidate)
+            except (AttributeError, RuntimeError, TypeError, ValueError):
+                label = None
+        labels[index + 1] = (label or str(index + 1), "pdf_page_label" if label else "physical_fallback")
+    return labels
+
+
 def _fallback_parse(document_version_id: str, data: bytes) -> ParseResult:
     document_version_id = str(document_version_id)
     pdf = fitz.open(stream=data, filetype="pdf")
+    page_labels = _page_labels(pdf)
     logical_nodes: list[LogicalNode] = []
     total_chars = 0
     current_heading: str | None = None
@@ -609,37 +889,148 @@ def _fallback_parse(document_version_id: str, data: bytes) -> ParseResult:
                     text=block,
                     current_heading=current_heading,
                     seed_parts=(page_index + 1, block_index, block[:80]),
+                    page_label=page_labels.get(page_index + 1, (None, "unknown"))[0],
+                    page_label_source=page_labels.get(page_index + 1, (None, "unknown"))[1],
                 )
             )
             if logical_nodes[-1].node_type == NodeType.section and logical_nodes[-1].heading_text:
                 current_heading = logical_nodes[-1].heading_text
+        # Some selectable PDFs contain table geometry in the text layer but
+        # have no Docling model available.  Preserve those tables as structured
+        # nodes instead of forcing retrieval to depend on a broad paragraph.
+        for table_index, table_json in enumerate(_fallback_layout_tables(page)):
+            logical_nodes.append(
+                _make_table_node(
+                    document_version_id=document_version_id,
+                    ordinal=len(logical_nodes) + 1,
+                    page_num=page_index + 1,
+                    table_json=table_json,
+                    current_heading=current_heading,
+                    seed_parts=(page_index + 1, "pymupdf-layout-table", table_index, table_json.get("row_count"), table_json.get("column_count")),
+                    page_label=page_labels.get(page_index + 1, (None, "unknown"))[0],
+                    page_label_source=page_labels.get(page_index + 1, (None, "unknown"))[1],
+                )
+            )
     quality_score = min(1.0, 0.2 + (total_chars / max(pdf.page_count, 1)) / 2000.0)
     return ParseResult(
         profile=ParseProfile.standard_manual,
         page_count=pdf.page_count,
-        docling_artifact={"parser": "pymupdf_fallback", "pages": pdf.page_count},
+        docling_artifact={
+            "parser": "pymupdf_fallback",
+            "pages": pdf.page_count,
+            "page_coordinate_contract": "physical_1_based",
+            "page_label_sources": sorted({source for _, source in page_labels.values()}),
+        },
         logical_nodes=logical_nodes,
         parse_warnings=["Docling unavailable; used PyMuPDF fallback parser."],
         quality_score=quality_score,
     )
 
 
+def _fallback_layout_tables(page: fitz.Page) -> list[dict[str, Any]]:
+    """Recover tables from selectable text using PyMuPDF's table detector.
+
+    The fallback must be conservative: it may preserve cells that the PDF
+    text layer exposes, but it must never invent labels, values, or table
+    boundaries from a filename or a manual-specific phrase.  Docling remains
+    the production parser whenever it is available; this branch is only the
+    documented degraded-mode path.
+    """
+    try:
+        detected = page.find_tables().tables
+    except (AttributeError, RuntimeError, ValueError):
+        return []
+
+    tables: list[dict[str, Any]] = []
+    for table in detected:
+        try:
+            extracted = table.extract()
+        except (AttributeError, RuntimeError, ValueError):
+            continue
+        rows = [
+            [_normalize_fallback_cell_text(str(value)) if value is not None else "" for value in row]
+            for row in extracted
+            if isinstance(row, list)
+        ]
+        width = max((len(row) for row in rows), default=0)
+        if len(rows) < 2 or width < 2:
+            continue
+        rows = [row + [""] * (width - len(row)) for row in rows]
+        non_empty = sum(bool(value) for row in rows for value in row)
+        # find_tables can mistake image annotations and sparse diagrams for
+        # tables.  Require a minimum occupancy so degraded-mode retrieval does
+        # not publish mostly-empty fabricated grids as table evidence.
+        occupancy = non_empty / max(len(rows) * width, 1)
+        if non_empty < 8 or occupancy < 0.15:
+            continue
+
+        headers = rows[0]
+        first_row_data_columns = [index for index, value in enumerate(headers) if value]
+        data_start = min(first_row_data_columns[1:], default=1) if first_row_data_columns else 1
+        cells: list[dict[str, Any]] = []
+        for row_index, row in enumerate(rows):
+            for column, text in enumerate(row):
+                if not text:
+                    continue
+                cells.append(
+                    {
+                        "row": row_index,
+                        "column": column,
+                        "row_span": 1,
+                        "col_span": 1,
+                        "text": text,
+                        "column_header": row_index == 0,
+                        "row_header": row_index > 0 and column < data_start,
+                    }
+                )
+        table_json: dict[str, Any] = {
+            "headers": headers,
+            "rows": rows[1:],
+            "cells": cells,
+            "row_count": len(rows) - 1,
+            "column_count": width,
+            "provenance": {"detector": "pymupdf_find_tables", "text_layer": True},
+        }
+        try:
+            table_json["bbox"] = {
+                "l": float(table.bbox[0]),
+                "t": float(table.bbox[1]),
+                "r": float(table.bbox[2]),
+                "b": float(table.bbox[3]),
+                "coord_origin": "TOPLEFT",
+            }
+        except (AttributeError, IndexError, TypeError, ValueError):
+            pass
+        tables.append(table_json)
+    return tables
+
+
 def parse_document(document_version_id: str, filename: str, data: bytes) -> ParseResult:
     document_version_id = str(document_version_id)
     kind = detect_document_kind(filename)
     profile = select_parse_profile(kind)
-    if DocumentConverter is None:
+    try:
+        validate_docling_runtime(require_table_structure=DOCLING_ENABLE_TABLE_STRUCTURE and profile != ParseProfile.fast_text)
+    except (DoclingGpuRequiredError, DoclingPreflightError) as exc:
+        if not DOCLING_ALLOW_FALLBACK:
+            raise
         result = _fallback_parse(document_version_id, data)
-        return result.model_copy(update={"profile": profile})
+        return result.model_copy(
+            update={
+                "profile": profile,
+                "parse_warnings": [f"Explicit fallback mode enabled: {exc}", *result.parse_warnings],
+            }
+        )
 
     try:
         pdf = fitz.open(stream=data, filetype="pdf")
         total_pages = pdf.page_count
+        page_labels = _page_labels(pdf)
         pdf.close()
         batch_size = DOCLING_BATCH_SIZE_BY_PROFILE[profile]
         page_batches = _docling_page_batches(total_pages, batch_size)
         parse_warnings: list[str] = []
-        for device in (DOCLING_DEVICE, "cpu"):
+        for device in (DOCLING_DEVICE,):
             try:
                 converter = DocumentConverter(
                     format_options={
@@ -674,6 +1065,8 @@ def parse_document(document_version_id: str, filename: str, data: bytes) -> Pars
                                 table_json=table_json,
                                 current_heading=current_heading,
                                 seed_parts=(page_num, ordinal, "docling-table", table_json.get("row_count"), table_json.get("column_count")),
+                                page_label=page_labels.get(page_num, (None, "unknown"))[0],
+                                page_label_source=page_labels.get(page_num, (None, "unknown"))[1],
                             )
                         )
                     for page_num, block_text in _docling_text_blocks(
@@ -691,6 +1084,8 @@ def parse_document(document_version_id: str, filename: str, data: bytes) -> Pars
                             text=block_text,
                             current_heading=current_heading,
                             seed_parts=(page_num, ordinal, block_text[:80]),
+                            page_label=page_labels.get(page_num, (None, "unknown"))[0],
+                            page_label_source=page_labels.get(page_num, (None, "unknown"))[1],
                         )
                         if node.node_type == NodeType.section and node.heading_text:
                             current_heading = node.heading_text
@@ -698,21 +1093,35 @@ def parse_document(document_version_id: str, filename: str, data: bytes) -> Pars
                 return ParseResult(
                     profile=profile,
                     page_count=total_pages,
-                    docling_artifact=_merge_docling_artifacts(filename, total_pages, artifacts),
+                    docling_artifact={
+                        **_merge_docling_artifacts(filename, total_pages, artifacts),
+                        "page_coordinate_contract": "physical_1_based",
+                        "page_label_sources": sorted({source for _, source in page_labels.values()}),
+                    },
                     logical_nodes=logical_nodes,
                     parse_warnings=parse_warnings,
                     quality_score=0.85 if logical_nodes else 0.2,
                 )
             except Exception as exc:
-                if device == DOCLING_DEVICE and device != "cpu" and _is_cuda_oom_error(exc):
-                    parse_warnings.append(f"Docling GPU parse failed: {exc}")
-                    continue
                 raise
     except Exception as exc:  # pragma: no cover - integration path
+        if DOCLING_REQUIRE_GPU:
+            if isinstance(exc, DoclingGpuRequiredError):
+                raise
+            raise DoclingGpuRequiredError(
+                "Docling GPU parsing failed; refusing CPU fallback in GPU-required mode"
+            ) from exc
+        if not DOCLING_ALLOW_FALLBACK:
+            if isinstance(exc, DoclingPreflightError):
+                raise
+            raise DoclingPreflightError(
+                "Docling parsing failed; refusing implicit PyMuPDF fallback. "
+                "Repair the Docling runtime or explicitly set DOCLING_ALLOW_FALLBACK=true."
+            ) from exc
         fallback = _fallback_parse(document_version_id, data)
         return fallback.model_copy(
             update={
                 "profile": profile,
-                "parse_warnings": [f"Docling parse failed: {exc}", *fallback.parse_warnings],
+                "parse_warnings": [f"Explicit fallback mode enabled after Docling parse failure: {exc}", *fallback.parse_warnings],
             }
         )

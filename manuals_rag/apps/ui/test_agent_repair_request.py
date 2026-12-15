@@ -42,6 +42,27 @@ class AgentRepairRequestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "valid Agent run ID"):
             repair_store.validate_run_id("../../etc/passwd")
 
+    def test_feedback_requires_issue_or_other_text_and_normalizes_other(self):
+        with self.assertRaisesRegex(ValueError, "at least one issue"):
+            repair_store.validate_question_feedback([], "")
+        with self.assertRaisesRegex(ValueError, "Describe the issue"):
+            repair_store.validate_question_feedback(["other"], "")
+        codes, text = repair_store.validate_question_feedback(["wrong_answer"], "The answer omitted the voltage.")
+        self.assertEqual(codes, ["wrong_answer", "other"])
+        self.assertEqual(text, "The answer omitted the voltage.")
+
+    @patch.object(server, "_db_save_agent_repair_case")
+    @patch.object(server, "_db_get_agent_repair_case", return_value=None)
+    def test_feedback_is_sent_with_server_owned_run(self, _read, save):
+        save.return_value = {"request_id": f"repair-{self.job_id}"}
+        server._save_agent_repair_request(
+            self.job_id,
+            issue_codes=["missing_relevant_evidence"],
+            other_feedback="The relevant table was not retained.",
+        )
+        self.assertEqual(save.call_args.kwargs["issue_codes"], ["missing_relevant_evidence"])
+        self.assertEqual(save.call_args.kwargs["other_feedback"], "The relevant table was not retained.")
+
     def test_regression_contract_requires_measurable_assertion(self):
         with self.assertRaises(ValueError):
             repair_store.validate_regression_spec({})

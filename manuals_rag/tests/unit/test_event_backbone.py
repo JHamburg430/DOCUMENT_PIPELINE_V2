@@ -104,6 +104,52 @@ def test_sqlite_journal_rejects_event_id_and_sequence_conflicts(tmp_path):
         journal.append(_event(1))
 
 
+def test_sqlite_journal_redacts_content_and_prunes_by_tenant_and_run(tmp_path):
+    journal = SQLiteEventJournal(tmp_path / "events.sqlite3")
+    old = "2026-01-01T00:00:00.000Z"
+    first = journal.publish(
+        run_id="run-a",
+        workflow="evaluation",
+        phase="model_completed",
+        entity_type="question",
+        entity_id="q1",
+        status="completed",
+        payload={"tenant_id": "tenant-a", "raw_response": "private model output"},
+        artifact_ref="https://objects.invalid/result?token=private-token",
+        timestamp=old,
+    )
+    journal.publish(
+        run_id="run-b",
+        workflow="evaluation",
+        phase="model_completed",
+        entity_type="question",
+        entity_id="q2",
+        status="completed",
+        payload={"tenant_id": "tenant-a", "raw_response": "other private output"},
+        timestamp=old,
+    )
+    saved = journal.replay("run-a").events[0]
+    assert "private model output" not in json.dumps(saved.to_dict())
+    assert "private-token" not in saved.artifact_ref
+    assert saved.artifact_ref == first.artifact_ref
+    assert saved.payload["raw_response"]["telemetry_content"] == "redacted"
+
+    cutoff = datetime(2026, 2, 1, tzinfo=timezone.utc)
+    assert journal.prune(
+        created_before=cutoff, run_id="run-a", tenant_id="tenant-a"
+    ) == 1
+    assert journal.replay("run-a").events
+    assert journal.prune(
+        created_before=cutoff,
+        run_id="run-a",
+        tenant_id="tenant-a",
+        dry_run=False,
+    ) == 1
+    assert journal.replay("run-a").events == ()
+    assert journal.replay("run-b").events
+    journal.close()
+
+
 def test_progress_jsonl_bridge_is_deterministic_and_fail_closed(tmp_path):
     journal = SQLiteEventJournal(tmp_path / "events.sqlite3")
     bridge = ProgressJsonlBridge(journal, run_id="cli-run", workflow="evaluation")
@@ -126,6 +172,68 @@ def test_registry_tracks_subscribers_without_claiming_artifact_authority():
     assert completed.terminal is True
     assert completed.metadata == {}
     assert registry.subscriber_closed("run-1").subscribers == 0
+
+
+def test_activity_log_reconciles_stale_nonterminal_events_without_rewriting_journal(
+    monkeypatch, tmp_path
+):
+    journal = SQLiteEventJournal(tmp_path / "events.sqlite3")
+    stale = _event(1, run_id="agent-run-stale")
+    journal.append(stale)
+    monkeypatch.setattr(ui_server, "_component_run_snapshot", lambda _run_id: None)
+
+    projected, active_run_ids = ui_server._activity_log_projection(journal.recent())
+
+    assert active_run_ids == []
+    assert projected[0]["status"] == "running"
+    assert projected[0]["active"] is False
+    assert projected[0]["current_status"] == "inactive"
+    assert projected[0]["run_activity"] == {
+        "active": False,
+        "current_status": "inactive",
+        "recorded_status": "running",
+        "authority": "no_live_controller_or_lock",
+        "reconciled": True,
+    }
+    assert journal.replay(stale.run_id).events == (stale,)
+    journal.close()
+
+
+def test_activity_log_only_reports_controller_authorized_nonterminal_run_active(monkeypatch):
+    events = [
+        _event(1, run_id="agent-run-live"),
+        _event(1, run_id="agent-run-finished"),
+    ]
+    snapshots = {
+        "agent-run-live": {"id": "agent-run-live", "status": "running"},
+        "agent-run-finished": {"id": "agent-run-finished", "status": "completed"},
+    }
+    monkeypatch.setattr(ui_server, "_component_run_snapshot", snapshots.get)
+
+    projected, active_run_ids = ui_server._activity_log_projection(events)
+
+    by_run = {item["run_id"]: item for item in projected}
+    assert active_run_ids == ["agent-run-live"]
+    assert by_run["agent-run-live"]["active"] is True
+    assert by_run["agent-run-live"]["run_activity"]["authority"] == "controller_or_lock"
+    assert by_run["agent-run-finished"]["active"] is False
+    assert by_run["agent-run-finished"]["current_status"] == "completed"
+    assert by_run["agent-run-finished"]["run_activity"]["reconciled"] is True
+
+
+def test_activity_log_authority_failure_fails_closed(monkeypatch):
+    event = _event(1, run_id="agent-run-lookup-error")
+    monkeypatch.setattr(
+        ui_server,
+        "_component_run_snapshot",
+        lambda _run_id: (_ for _ in ()).throw(RuntimeError("authority unavailable")),
+    )
+
+    projected, active_run_ids = ui_server._activity_log_projection([event])
+
+    assert active_run_ids == []
+    assert projected[0]["active"] is False
+    assert projected[0]["run_activity"]["authority"] == "no_live_controller_or_lock"
 
 
 def test_replay_cursor_prefers_last_event_id_and_fails_closed():
@@ -178,6 +286,11 @@ class EventHandler(ui_server.ManualsRagUiHandler):
 
 def _serve():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), EventHandler)
+    # These tests exercise replay/SSE semantics rather than authentication.
+    # Opt into the production code's explicit loopback-only development mode
+    # instead of relying on the pre-hardening anonymous route behavior.
+    httpd.ui_unsafe_local_mode = True
+    httpd.ui_bind_host = "127.0.0.1"
     thread = Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
     return httpd

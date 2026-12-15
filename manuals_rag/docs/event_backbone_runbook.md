@@ -74,13 +74,23 @@ database, model, retrieval, or shared-stack latency.
 The SQLite schema belongs only to this module. Do not point the journal at an
 application database or treat it as result authority.
 
+`GET /local/activity-log` preserves each recorded envelope and adds a
+`run_activity` projection. Consumers must use `run_activity.active` (or the
+response's `active_run_ids`) for current liveness, never the envelope's
+historical `status`. Liveness is fail-closed and comes from the current
+controller or validated persisted lock/artifact snapshot. A nonterminal event
+with no such authority is returned as `current_status: "inactive"` and
+`reconciled: true`; the journal row is not rewritten or deleted.
+
 ## Progress-JSONL bridge
 
 `ProgressJsonlBridge` accepts one external CLI progress JSON object per line,
 requires a non-empty `event`, derives a deterministic UUID from the canonical
 line, and publishes to SQLite. Re-reading the same line is idempotent. Invalid
-JSON or malformed objects are rejected. The bridge stores the complete source
-object in `payload` and only references immutable output through `artifact_ref`.
+JSON or malformed objects are rejected. Before serialization, the bridge
+replaces content-bearing payload values with bounded hashes/size metadata and
+redacts credential-like strings. Immutable output is referenced through
+`artifact_ref`; it is not copied into the journal.
 
 This lane intentionally does not modify the frozen benchmark evaluator. A
 future launcher can consume its `--progress-jsonl` stdout and feed each line to

@@ -4,6 +4,7 @@ import pytest
 
 from manuals_rag_evals.retrieval_eval import (
     RetrievalEvalCase,
+    score_evidence_contract,
     USER_STYLE_QUERY_FEW_SHOT_EXAMPLES,
     USER_STYLE_QUERY_REVIEW_SYSTEM_PROMPT,
     build_eval_cases_from_chunks,
@@ -32,6 +33,20 @@ from manuals_rag_evals.retrieval_eval import (
 )
 
 
+@pytest.fixture(autouse=True)
+def _disable_environment_configured_inference_gateway(monkeypatch):
+    """Keep direct-client unit cases independent of the runner environment.
+
+    Gateway-specific cases opt in explicitly by overriding this patch. Without
+    this boundary, a production-like ``INFERENCE_GATEWAY_URL`` causes the
+    generation tests' fake HTTP clients to be silently bypassed.
+    """
+    monkeypatch.setattr(
+        "manuals_rag_evals.retrieval_eval.inference_gateway.enabled",
+        lambda: False,
+    )
+
+
 def test_question_generation_uses_inference_gateway_when_enabled(monkeypatch):
     captured = {}
     monkeypatch.setattr(
@@ -54,6 +69,7 @@ def test_question_generation_uses_inference_gateway_when_enabled(monkeypatch):
             "prompt": "generate one question",
             "stream": False,
             "think": False,
+            "format": "json",
             "options": {"num_ctx": 32768, "num_predict": 700},
         },
         trace_event="question_generation_model_stream",
@@ -64,6 +80,7 @@ def test_question_generation_uses_inference_gateway_when_enabled(monkeypatch):
     assert captured["model"] == "qwen3.5:27b"
     assert captured["purpose"] == "question_generation_model_stream"
     assert captured["options"]["num_ctx"] == 32768
+    assert captured["response_format"] == "json"
 
 
 def test_question_quality_static_check_rejects_concatenated_source_fragments():
@@ -73,6 +90,15 @@ def test_question_quality_static_check_rejects_concatenated_source_fragments():
     )
     assert result is not None
     assert result[0] == "mechanical_source_copy"
+
+
+def test_question_quality_static_check_rejects_mechanical_generic_label_question():
+    result = _question_quality_static_check(
+        "What must match the valid number for a tool to run on LJ-S8000?",
+        "The currently valid execute number determines whether the tool runs.",
+    )
+    assert result is not None
+    assert result[0] == "mechanical_question"
 
 
 def test_question_quality_static_check_accepts_novice_support_question():
@@ -322,6 +348,59 @@ def test_answer_scoring_uses_the_query_relevant_source_clause():
     assert source == "query_relevant_expected_snippet_terms"
     assert "explosion-proof" in terms
     assert not {"danger", "purpose", "protect"}.intersection(terms)
+
+
+def test_evidence_contract_reports_facet_recall_and_provenance_failures_together():
+    case = RetrievalEvalCase(
+        case_id="case-measurement-facet",
+        query="Which field contains the pre-correction measurement?",
+        source_document_id="doc-lj-s8000",
+        document_version_id="ver-lj-s8000",
+        source_chunk_id="chunk-pre-correction",
+        source_title="Manual",
+        source_filename="manual.pdf",
+        chunk_type="spec_record",
+        section_path="Measurement data",
+        page_from=12,
+        page_to=12,
+        expected_terms=["pre-correction", "measurement"],
+        expected_snippet="Pre-correction measurement value is stored in MeasurementValueBeforeCorrection.",
+        generation_method="unit_test",
+        source_metadata={},
+        expected_pages=[12],
+        expected_evidence=[{
+            "chunk_id": "chunk-pre-correction",
+            "source_document_id": "doc-lj-s8000",
+            "document_version_id": "ver-lj-s8000",
+            "field": "pre-correction measurement",
+            "expected_terms": ["pre-correction", "measurementvaluebeforecorrection"],
+            "expected_pages": [12],
+        }],
+        require_provenance=True,
+        min_recall_at_k=1.0,
+    )
+
+    scored = score_evidence_contract(case, [{
+        "chunk_id": "wrong-chunk",
+        "source_document_id": "doc-lj-s8000",
+        "document_version_id": "ver-lj-s8000",
+        "pages": [13],
+        "content": "Measurement settings are shown here, but this is not the pre-correction field.",
+    }])
+
+    assert scored["passed"] is False
+    assert {"required_facet_missing", "minimum_recall_not_met"}.issubset(set(scored["failure_reasons"]))
+
+    wrong_page = score_evidence_contract(case, [{
+        "chunk_id": "chunk-pre-correction",
+        "source_document_id": "doc-lj-s8000",
+        "document_version_id": "ver-lj-s8000",
+        "pages": [13],
+        "field": "pre-correction measurement",
+        "content": "Pre-correction measurement value is stored in MeasurementValueBeforeCorrection.",
+    }])
+    assert wrong_page["passed"] is False
+    assert "provenance_missing_or_wrong_page" in wrong_page["failure_reasons"]
 
 
 def test_answer_scoring_requires_the_complete_named_alternative_phrase():
@@ -5716,7 +5795,7 @@ def test_llm_generation_prompt_uses_generic_few_shot_examples(monkeypatch):
     assert request_bodies[0]["think"] is False
     assert request_bodies[0]["model"] == "qwen3.5:27b"
     assert request_bodies[0]["options"]["num_ctx"] == 32768
-    assert "format" not in request_bodies[0]
+    assert request_bodies[0]["format"] == "json"
 
 
 def test_parse_generated_queries_accepts_common_model_json_wrappers():
@@ -5755,6 +5834,14 @@ def test_parse_generated_queries_accepts_top_level_query_arrays():
 def test_parse_generated_queries_rejects_empty_model_response():
     with pytest.raises(ValueError, match="empty generated-query response"):
         _parse_generated_queries("")
+
+
+def test_question_generation_accepts_json_encoded_none_sentinel():
+    from manuals_rag_evals.retrieval_eval import _generated_query_response_is_none
+
+    assert _generated_query_response_is_none('"NONE"') is True
+    assert _generated_query_response_is_none("NONE") is True
+    assert _generated_query_response_is_none('{"queries":[]}') is False
 
 
 def test_parse_query_review_accepts_structured_categories():
