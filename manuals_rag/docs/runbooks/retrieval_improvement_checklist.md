@@ -181,6 +181,99 @@ this sample. Existing LangGraph, Qdrant, and MRV mechanisms are retained.
   questions. Preserve them in the frozen benchmark and distinguish genuine
   dependency testing in a separate clean set.
 
+### Document-disjoint held-out pilot — 2026-09-23
+
+- Question generation now accepts repeatable tuning datasets and excludes every
+  referenced source document before deterministic holdout selection. The current
+  corpus has 53 indexed manuals; 10 are used by the tuning matrix and 43 remain
+  eligible for held-out generation.
+- A fail-closed freezer verifies active persisted source chunks, exact expected
+  snippets, document/version identity, expected terms, unique case IDs, and zero
+  tuning-document overlap. It records immutable dataset/source hashes and labels
+  assistant source verification with `human_reviewed=false`.
+- The first frozen pilot is intentionally one case. It proves the generation,
+  freeze, provenance, and gate contracts; it does **not** satisfy T9 or the
+  200-case production minimum.
+- Clean smoke `heldout-pilot-contract-20260923-02` reconciled on revision
+  `f795303` with exit 0. Both agents retrieved and retained the exact answer
+  evidence but invented an unasked minimum-clearance requirement, rejected the
+  valid source, and abstained without citations. LangGraph used 5,983 tokens at
+  54.4 s; LlamaIndex used 16,404 tokens at 95.3 s. Both exceed the 4,000-token
+  policy for this simple single-hop control.
+- The acceptance gate correctly rejected the pilot for size, category,
+  evidence-sufficiency, and claim/citation failures. Production remains disabled.
+- Qualitative explanation repair on revision `561a7e9` preserves the original
+  question as one hybrid lookup and permits deterministic confirmation only for
+  a scoped passage with sufficient term overlap and explicit causal/risk text.
+  Focused answering tests pass: 110/110.
+- Final immutable smoke `heldout-pilot-contract-20260923-04` is complete with
+  clean provenance and exact dataset order. Both LangGraph and LlamaIndex pass
+  all seven cells, cite the answer-bearing equivalent source window, use one
+  retrieval call and zero model calls, and finish in 27.8 s and 25.9 s.
+- The strict acceptance gate now rejects only because the frozen bank has 1 case
+  instead of the required 200. This validates the pilot contract, not production
+  readiness; deterministic hybrid/structural retrieval remains the default.
+- Bank-expansion smoke accepted 25 questions after reviewing 114 source chunks.
+  Revision after `ce91c8e` re-anchors generated cases to answer-bearing model
+  rows, input/output qualifiers, categorical values, code causes, and complete
+  short procedures before freezing. Retrieval-only validation passed 24/25; the
+  one miss was an ambiguous generated question that dropped an X-axis qualifier
+  while another manual carried a different valid unqualified value. That
+  immutable bank was quarantined. The retained 24-case bank is source verified,
+  document-disjoint across 9 held-out documents, and still explicitly
+  non-human-reviewed. The production minimum remains 200 cases.
+
+### Full 200-case matrix repair and bank revalidation — 2026-09-25
+
+- Immutable v102 matrix artifact `agent_matrix_v102-full-200-1d4b87a` reconciled
+  cleanly at revision `1d4b87a` and exact dataset SHA-256
+  `841825c4f2a48f9dbd6e822ec0788e7c8bbca857b878614c98b5b7d28ea6f978`.
+  LangGraph passed 193/200 and LlamaIndex passed 190/200. The independent
+  audit accepted the artifact for diagnostic adjudication only.
+- Source-backed routing, deterministic verification, and guarded equivalent-
+  evidence scoring repairs were committed as `7890691`, `d5be261`, and
+  `337d87f`. The affected answering/evaluation suite passed 454/454. Focused
+  immutable replays recovered every repairable failed case on both backends;
+  the final IV4 dual-unit temperature replay passed 1/1 on both backends and
+  was independently accepted for diagnostic adjudication.
+- Re-freezing v102 through the supported bank validator produced additive v103
+  with 198 retained cases and two explicit rejections. The known unqualified
+  LJ-S8000 movable-range question is ambiguous between stage and non-stage
+  ranges. Revalidation also rejected an MU-N11 analog-output question that
+  omits the selection criterion. Frozen v102 was not modified.
+- v103 is document-disjoint and source-verified but remains
+  `human_reviewed=false` and below the 200-case minimum. A new full acceptance
+  matrix is intentionally deferred until two source-reviewed replacement cases
+  are added. Production remains disabled, with the separate frozen-bank and
+  human visual-PDF gates still open.
+- Additive v104 restores the immutable bank to 200 cases without modifying
+  v102 or v103. The two replacement queries retain the original source anchors
+  while explicitly disambiguating the LJ-S8000 non-stage movable range and
+  asking for the MU-N11's documented analog-output range inventory instead of
+  an unsupported recommendation. The supported freezer accepted 200/200 cases
+  with dataset SHA-256
+  `1e4b8a22eaa913c810e001c5cab34e8891c07808bcbdd1b263ac10fae75cdc6d`;
+  its focused unit suite passed 173/173. Assistant visual review of the two
+  source PDF pages is recorded separately and remains `human_reviewed=false`.
+  Production stays disabled pending a clean full v104 matrix, independent
+  audit, and explicit human visual-PDF sign-off.
+- The v104 replacement-only live matrix subsequently rejected both replacement
+  anchors: the LJ-S8000 answer selected the separate 52 mm stage range, and the
+  MU-N11 answer did not preserve the complete current-and-voltage range
+  contract. v104 remains immutable historical evidence and is not an
+  acceptance candidate.
+- Additive v112 supersedes v104 as the next acceptance candidate. It retains
+  the 198 source-verified v103 cases and adds two distinct, source-qualified
+  structured lookups: CA-U5 rated output voltage (24 VDC) and XT-060 60 mm type
+  Z range (plus or minus 6 mm / 0.24 in). The supported freezer accepted
+  200/200 cases with dataset SHA-256
+  `87201400df4e1b5a4863459b6c0e7af4309a64a43bba4b83c89cdbb86ea476dd`.
+  A provisional replacement-only matrix passed 2/2 on both LangGraph and
+  LlamaIndex, and assistant visual review confirmed both values on their PDF
+  pages. These checks remain `human_reviewed=false`; v112 still requires a
+  clean immutable full matrix, independent audit, and explicit human visual-PDF
+  sign-off before production enablement.
+
 ### Latest checkpoint
 
 - Pipeline v3 adds explicit claim-ID verification decisions and rejects source text

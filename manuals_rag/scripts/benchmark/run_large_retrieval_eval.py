@@ -90,8 +90,26 @@ def timeout_evaluation(case: dict[str, Any], *, elapsed_seconds: float, timeout_
     }
 
 
+def error_evaluation(case: dict[str, Any], *, elapsed_seconds: float, exc: Exception) -> dict[str, Any]:
+    return {
+        "passed": False,
+        "rank": None,
+        "matched_terms": [],
+        "missing_terms": list(case.get("expected_terms") or []),
+        "candidate_recall": False,
+        "failure_category": "eval_error",
+        "elapsed_seconds": round(elapsed_seconds, 3),
+        "error_type": type(exc).__name__,
+        "error_message": str(exc)[:500],
+    }
+
+
 def is_query_timeout_exception(exc: Exception) -> bool:
-    if isinstance(exc, QueryTimeoutError):
+    if isinstance(exc, TimeoutError):
+        return True
+    exception_module = type(exc).__module__
+    exception_name = type(exc).__name__
+    if exception_module.startswith(("httpx", "httpcore")) and exception_name.endswith("Timeout"):
         return True
     return "Search exceeded per-query timeout" in str(exc)
 
@@ -208,6 +226,34 @@ def select_held_out_documents(
         return digest, document_id
 
     return sorted(documents, key=partition_key)[:count]
+
+
+def source_document_ids_from_datasets(paths: list[Path]) -> set[str]:
+    """Collect every expected source document referenced by evaluation datasets."""
+    document_ids: set[str] = set()
+    for path in paths:
+        for record in read_jsonl(path):
+            case = record.get("case") if isinstance(record.get("case"), dict) else record
+            source_document_id = str(case.get("source_document_id") or "").strip()
+            if source_document_id:
+                document_ids.add(source_document_id)
+            expected_evidence = case.get("expected_evidence")
+            if isinstance(expected_evidence, list):
+                for item in expected_evidence:
+                    if not isinstance(item, dict):
+                        continue
+                    document_id = str(item.get("source_document_id") or "").strip()
+                    if document_id:
+                        document_ids.add(document_id)
+            graph = case.get("expected_evidence_graph")
+            if isinstance(graph, dict):
+                for node in graph.get("nodes") or []:
+                    if not isinstance(node, dict):
+                        continue
+                    document_id = str(node.get("source_document_id") or "").strip()
+                    if document_id:
+                        document_ids.add(document_id)
+    return document_ids
 
 
 def create_corpus(corpus_id: str) -> None:
@@ -580,6 +626,13 @@ def write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     with path.open("w", encoding="utf-8") as handle:
         for record in records:
             handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+
+
+def append_jsonl(path: Path, record: dict[str, Any]) -> None:
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record, ensure_ascii=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -1036,6 +1089,16 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--exclude-document-dataset",
+        type=Path,
+        action="append",
+        default=[],
+        help=(
+            "Exclude every expected source document referenced by this JSONL dataset from "
+            "held-out question generation. Repeat for multiple tuning datasets."
+        ),
+    )
+    parser.add_argument(
         "--dataset-path",
         type=Path,
         default=None,
@@ -1196,9 +1259,17 @@ def main() -> int:
             print(json.dumps({"ingesting": path.name, "size_bytes": path.stat().st_size}, indent=2), flush=True)
             ingested_docs.append(upload_and_ingest(path, corpus_id=corpus_id))
 
+    excluded_document_ids = source_document_ids_from_datasets(args.exclude_document_dataset)
+    eligible_generation_docs = [
+        item
+        for item in ingested_docs
+        if str(item.get("document_id") or item.get("id") or "") not in excluded_document_ids
+    ]
+    if args.exclude_document_dataset and not eligible_generation_docs:
+        raise SystemExit("No documents remain after excluding tuning-dataset source documents.")
     try:
         generation_docs = select_held_out_documents(
-            ingested_docs,
+            eligible_generation_docs,
             count=args.held_out_document_count,
             seed=args.seed,
         )
@@ -1215,6 +1286,10 @@ def main() -> int:
         "seed": args.seed,
         "requested_count": args.held_out_document_count,
         "searchable_document_count": len(ingested_docs),
+        "eligible_generation_document_count": len(eligible_generation_docs),
+        "excluded_document_count": len(excluded_document_ids),
+        "excluded_document_ids": sorted(excluded_document_ids),
+        "exclusion_datasets": [str(path) for path in args.exclude_document_dataset],
         "generation_document_count": len(generation_docs),
         "generation_documents": [
             {
@@ -1332,10 +1407,12 @@ def main() -> int:
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     dataset_path = OUTPUT_DIR / f"retrieval_eval_dataset_{timestamp}.jsonl"
     results_path = OUTPUT_DIR / f"retrieval_eval_results_{timestamp}.jsonl"
+    progress_path = OUTPUT_DIR / f"retrieval_eval_results_{timestamp}.partial.jsonl"
     summary_path = OUTPUT_DIR / f"retrieval_eval_summary_{timestamp}.json"
     manifest_path = OUTPUT_DIR / f"retrieval_eval_manifest_{timestamp}.json"
 
     write_jsonl(dataset_path, cases)
+    write_jsonl(progress_path, [])
     if args.skip_evaluation:
         summary = {
             "total_questions": len(cases),
@@ -1400,7 +1477,10 @@ def main() -> int:
                     )
             search_results = search_payload.get("top_results", [])
             eval_case = RetrievalEvalCase(**case)
-            evaluation = score_search_results(eval_case, search_results)
+            # Score the configured retrieval result set.  The prior default of
+            # five hid candidates that the production retriever returns in its
+            # ten-result budget.
+            evaluation = score_search_results(eval_case, search_results, top_k=10)
             evaluation["elapsed_seconds"] = round(time.time() - start_time, 3)
             if args.response_mode == "answer_with_citations":
                 answer = dict(search_payload.get("answer") or {})
@@ -1420,19 +1500,26 @@ def main() -> int:
             if answer_evaluation is not None:
                 answer_evaluation["elapsed_seconds"] = evaluation["elapsed_seconds"]
         except Exception as exc:
-            if not is_query_timeout_exception(exc):
-                raise
             search_results = []
-            evaluation = timeout_evaluation(
-                case,
-                elapsed_seconds=time.time() - start_time,
-                timeout_seconds=args.per_query_timeout_seconds,
-            )
+            if is_query_timeout_exception(exc):
+                evaluation = timeout_evaluation(
+                    case,
+                    elapsed_seconds=time.time() - start_time,
+                    timeout_seconds=args.per_query_timeout_seconds,
+                )
+                failure_reason = "eval_timeout"
+            else:
+                evaluation = error_evaluation(
+                    case,
+                    elapsed_seconds=time.time() - start_time,
+                    exc=exc,
+                )
+                failure_reason = "eval_error"
             if args.response_mode == "answer_with_citations":
                 answer = {}
                 answer_evaluation = {
                     "passed": False,
-                    "failure_reasons": ["eval_timeout"],
+                    "failure_reasons": [failure_reason],
                     "expected_document_used": False,
                     "elapsed_seconds": evaluation["elapsed_seconds"],
                 }
@@ -1442,6 +1529,7 @@ def main() -> int:
             result_record["answer"] = answer or {}
             result_record["answer_evaluation"] = answer_evaluation or {}
         results.append(result_record)
+        append_jsonl(progress_path, result_record)
         print(
             json.dumps(
                 {
@@ -1494,6 +1582,7 @@ def main() -> int:
                 "rejected_cases": rejected_cases,
                 "dataset_path": str(dataset_path),
                 "results_path": str(results_path),
+                "progress_path": str(progress_path),
                 "summary_path": str(summary_path),
                 "selected_documents": [str(path) for path in selected_docs],
             },

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
+import re
+import time
+from threading import Lock
 from typing import Any
 
 import httpx
 from qdrant_client import QdrantClient
-from qdrant_client.http.exceptions import UnexpectedResponse
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 from qdrant_client.http.models import (
     Distance,
     FieldCondition,
@@ -13,6 +16,7 @@ from qdrant_client.http.models import (
     FilterSelector,
     HasIdCondition,
     MatchAny,
+    MatchText,
     MatchValue,
     Modifier,
     NamedSparseVector,
@@ -88,6 +92,43 @@ class QdrantStore:
     def __init__(self, *, timeout: float | None = None) -> None:
         options = {"timeout": timeout} if timeout is not None else {}
         self.client = QdrantClient(url=settings.qdrant_url, **options)
+        self._dense_query_cache: dict[tuple[str, str], tuple[float, ...]] = {}
+        self._dense_query_lock = Lock()
+        # Dense retrieval is optional when sparse/lexical lanes are available.
+        # Remember a request-local embedding outage so one failed endpoint does
+        # not multiply latency across metadata, table, and chunk searches.
+        self._dense_query_error: Exception | None = None
+
+    def _dense_query_vector(self, query: str, *, instruction: str | None = None) -> list[float]:
+        """Embed each query/instruction pair once per retrieval request.
+
+        A retrieval pass reuses one store across metadata routing, broad search,
+        table search, and document-balanced fallback lanes. Re-embedding the
+        same query in every lane adds latency and can overload a local embedding
+        server without changing the vector.
+        """
+        key = (query, instruction or "")
+        if self._dense_query_error is not None:
+            raise RuntimeError("dense query unavailable for this retrieval request") from self._dense_query_error
+        cached = self._dense_query_cache.get(key)
+        if cached is None:
+            with self._dense_query_lock:
+                if self._dense_query_error is not None:
+                    raise RuntimeError("dense query unavailable for this retrieval request") from self._dense_query_error
+                cached = self._dense_query_cache.get(key)
+                if cached is None:
+                    try:
+                        vector = (
+                            embed_query_dense(query, instruction=instruction)
+                            if instruction
+                            else embed_dense([query])[0]
+                        )
+                    except Exception as exc:
+                        self._dense_query_error = exc
+                        raise
+                    cached = tuple(float(value) for value in vector)
+                    self._dense_query_cache[key] = cached
+        return list(cached)
 
     def ensure_collection(self, corpus_id: str, vector_size: int) -> None:
         name = collection_name(corpus_id)
@@ -158,6 +199,66 @@ class QdrantStore:
             )
         for index in range(0, len(points), 64):
             self.client.upsert(collection_name(corpus_id), points[index : index + 64])
+
+    def refresh_document_chunk_payload(
+        self,
+        corpus_id: str,
+        *,
+        source_document_id: str,
+        payload: dict[str, Any],
+    ) -> None:
+        """Update document-level payload fields without recomputing unchanged vectors."""
+        selector = Filter(
+            must=[
+                FieldCondition(
+                    key="source_document_id",
+                    match=MatchValue(value=source_document_id),
+                )
+            ]
+        )
+        names = [collection_name(corpus_id)]
+        if settings.indexed_bm25_enabled:
+            names.append(bm25_collection_name(corpus_id))
+        for name in names:
+            if not self.client.collection_exists(name):
+                continue
+            attempts = max(0, int(getattr(settings, "qdrant_payload_refresh_retries", 3)))
+            backoff = max(0.0, float(getattr(settings, "qdrant_payload_refresh_backoff_seconds", 2.0)))
+            for attempt in range(attempts + 1):
+                try:
+                    self.client.set_payload(
+                        collection_name=name,
+                        payload=payload,
+                        points=selector,
+                        wait=True,
+                    )
+                    break
+                except (httpx.ReadTimeout, httpx.ConnectError, ResponseHandlingException) as error:
+                    cause = (
+                        error.__cause__ or (error.args[0] if error.args else None)
+                        if isinstance(error, ResponseHandlingException)
+                        else error
+                    )
+                    if not isinstance(cause, (httpx.ReadTimeout, httpx.ConnectError)):
+                        raise
+                    if attempt >= attempts:
+                        logger.error(
+                            "Qdrant payload refresh exhausted retries collection=%s attempts=%s",
+                            name,
+                            attempt + 1,
+                        )
+                        raise
+                    delay = backoff * (2**attempt)
+                    logger.warning(
+                        "Qdrant payload refresh transient failure collection=%s attempt=%s/%s retry_in=%.1fs error=%s",
+                        name,
+                        attempt + 1,
+                        attempts + 1,
+                        delay,
+                        error.__class__.__name__,
+                    )
+                    if delay:
+                        time.sleep(delay)
 
     def upsert_bm25_chunks(self, corpus_id: str, chunks: list[RetrievalChunk]) -> None:
         """Index true BM25 vectors in an isolated collection using Qdrant server inference."""
@@ -352,11 +453,7 @@ class QdrantStore:
         *,
         query_instruction: str | None = None,
     ) -> list[SearchResult]:
-        dense = (
-            embed_query_dense(query, instruction=query_instruction)
-            if query_instruction
-            else embed_dense([query])[0]
-        )
+        dense = self._dense_query_vector(query, instruction=query_instruction)
         name = collection_name(corpus_id)
         if hasattr(self.client, "collection_exists") and not self.client.collection_exists(name):
             return []
@@ -392,7 +489,7 @@ class QdrantStore:
         name = document_metadata_collection_name(corpus_id)
         if not self.client.collection_exists(name):
             return []
-        dense = embed_dense([query])[0]
+        dense = self._dense_query_vector(query)
         query_filter = self._build_filter(filters)
         try:
             dense_hits = self._query_vector(
@@ -419,6 +516,69 @@ class QdrantStore:
         ]
         sparse_results = self._search_document_metadata_sparse(corpus_id, query, filters, limit=max(limit * 4, 20))
         return self._fuse_document_metadata_hits([dense_results, sparse_results], limit=limit)
+
+    def search_document_metadata_exact_references(
+        self,
+        corpus_id: str,
+        references: list[str],
+        filters: dict[str, Any],
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        """Resolve explicit manual/document codes against title metadata.
+
+        Vector metadata routing can omit a short, exact document code when a
+        large family manual dominates the candidate pool.  This bounded scan
+        only accepts references that occur contiguously in the title or source
+        filename after punctuation normalization.
+        """
+        normalized_references = {
+            re.sub(r"[^a-z0-9]+", "", str(reference).lower())
+            for reference in references
+            if str(reference).strip()
+        }
+        normalized_references.discard("")
+        if not normalized_references:
+            return []
+        name = document_metadata_collection_name(corpus_id)
+        if not self.client.collection_exists(name):
+            return []
+        query_filter = self._build_filter(filters)
+        matches: list[dict[str, Any]] = []
+        offset = None
+        while True:
+            batch, offset = self.client.scroll(
+                collection_name=name,
+                scroll_filter=query_filter,
+                limit=256,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for point in batch:
+                payload = point.payload or {}
+                candidate_references = {
+                    re.sub(r"[^a-z0-9]+", "", match.group(0).lower())
+                    for match in re.finditer(
+                        r"\b[A-Z]{2,8}[_-]\d{4,10}(?!\d)",
+                        f"{payload.get('title') or ''} {payload.get('source_filename') or ''}",
+                        flags=re.IGNORECASE,
+                    )
+                }
+                if normalized_references.isdisjoint(candidate_references):
+                    continue
+                matches.append(
+                    {
+                        "source_document_id": str(payload.get("source_document_id") or point.id),
+                        "score": 2.0,
+                        "retrieval_stage": "metadata_exact_reference",
+                        "payload": payload,
+                    }
+                )
+                if len(matches) >= limit:
+                    return matches
+            if offset is None or not batch:
+                break
+        return matches
 
     def search_sparse(self, corpus_id: str, query: str, filters: dict[str, Any], limit: int = 40) -> list[SearchResult]:
         if settings.indexed_bm25_enabled:
@@ -573,6 +733,24 @@ class QdrantStore:
             payload = hit.payload or {}
             results.append(self._payload_to_result(chunk_id=str(hit.id), payload=payload, score=float(hit.score)))
         return results
+
+    def search_text(self, corpus_id: str, text: str, filters: dict[str, Any], *, limit: int = 20) -> list[SearchResult]:
+        """Read-only exact text-match lookup used by bounded corrective retrieval."""
+        name = collection_name(corpus_id)
+        if not self.client.collection_exists(name):
+            return []
+        points, _ = self.client.scroll(
+            collection_name=name,
+            scroll_filter=Filter(must=[FieldCondition(key="content", match=MatchText(text=text))]),
+            limit=limit,
+            with_payload=True,
+            with_vectors=False,
+        )
+        return [
+            self._payload_to_result(chunk_id=str(point.id), payload=point.payload or {}, score=1.0)
+            for point in points
+            if self._payload_matches(point.payload or {}, filters)
+        ]
 
     def _payload_to_result(self, *, chunk_id: str, payload: dict[str, Any], score: float) -> SearchResult:
         return SearchResult(

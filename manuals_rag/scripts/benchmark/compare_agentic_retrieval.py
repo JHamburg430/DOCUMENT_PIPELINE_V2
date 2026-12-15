@@ -12,10 +12,12 @@ import subprocess
 import sys
 import uuid
 from collections import Counter, defaultdict
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from statistics import mean
+from threading import Lock
 from time import perf_counter
 from typing import Any
 
@@ -36,6 +38,7 @@ from manuals_rag_schemas.documents import SearchResult
 
 
 ARTIFACT_SCHEMA_VERSION = "agentic-retrieval-matrix-v2"
+_PROGRESS_LOCK = Lock()
 
 
 def _utc_now() -> str:
@@ -132,6 +135,11 @@ def _build_provenance(args: argparse.Namespace, raw_cases: list[dict[str, Any]])
             "rerank_model": settings.haystack_rerank_model,
             "rerank_device": settings.haystack_rerank_device,
             "result_limit": settings.agentic_retrieval_result_limit,
+            "retrieval_branch_max_workers": settings.retrieval_branch_max_workers,
+            "retrieval_qdrant_max_concurrency": settings.retrieval_qdrant_max_concurrency,
+            "case_concurrency": int(getattr(args, "case_concurrency", 1)),
+            "backend_concurrency": int(getattr(args, "backend_concurrency", 1)),
+            "answer_concurrency": 2,
         },
     }
 
@@ -235,79 +243,116 @@ def _category_summary(items: list[dict[str, Any]], backend: str) -> dict[str, An
     return {category: _summary(category_items, backend) for category, category_items in grouped.items()}
 
 
-def run(args: argparse.Namespace) -> dict[str, Any]:
-    raw_cases = _read_cases(args.dataset, limit=args.limit, offset=args.offset)
-    provenance = getattr(args, "provenance", None) or _build_provenance(args, raw_cases)
-    items: list[dict[str, Any]] = []
-    for raw_case in raw_cases:
-        case = RetrievalEvalCase(**raw_case)
-        if getattr(args, "progress_jsonl", False):
-            print(json.dumps({"event": "agent_case_started", "case_id": case.case_id,
-                              "question_number": len(items) + 1}), flush=True)
-        evidence_graph = build_expected_evidence_graph(raw_case)
-        filters = build_filters(case.query, {})
-        baseline_started = perf_counter()
-        with capture_retrieval_stages() as baseline_stage_snapshots:
-            baseline_results = retrieve(case.query, args.corpus_id, filters)
-        baseline_elapsed_ms = round((perf_counter() - baseline_started) * 1000, 2)
-        baseline_evaluation = score_search_results(
-            case,
-            [result.model_dump() for result in baseline_results],
-            top_k=10,
-        )
-        baseline_sufficiency = assess_evidence_sufficiency(case.query, baseline_results)
-        comparison = compare_agentic_backends(
-            case.query,
-            args.corpus_id,
-            filters,
-            max_hops=args.max_hops,
-            use_llm=not args.no_llm,
-        )
-        item: dict[str, Any] = {
-            "case_id": case.case_id,
-            "query": case.query,
-            "retrieval_task": case.retrieval_task,
-            "agent_case_category": evidence_graph.category,
-            "expected_evidence_graph": evidence_graph.model_dump(),
-            "expected_document_ids": sorted(
-                {
-                    case.source_document_id,
-                    *[
-                        str(evidence.get("source_document_id") or "")
-                        for evidence in case.expected_evidence or []
-                        if evidence.get("source_document_id")
-                    ],
-                }
-            ),
-            "equivalent_result_chunks": comparison["equivalent_result_chunks"],
-            "baseline": {
-                "elapsed_ms": baseline_elapsed_ms,
-                "sufficient": baseline_sufficiency.sufficient,
-                "stop_reason": "single_pass",
-                "result_chunk_ids": [result.chunk_id for result in baseline_results],
-                "result_document_ids": sorted({result.source_document_id for result in baseline_results}),
-                "results": [result.model_dump() for result in baseline_results],
-                "stage_snapshots": baseline_stage_snapshots,
-                "trace": {"completed_hops": ["baseline"]},
-                "evaluation": baseline_evaluation,
-            },
+def _emit_progress(enabled: bool, payload: dict[str, Any]) -> None:
+    if not enabled:
+        return
+    with _PROGRESS_LOCK:
+        print(json.dumps(payload), flush=True)
+
+
+def _evaluate_case(
+    args: argparse.Namespace,
+    raw_case: dict[str, Any],
+    question_number: int,
+) -> dict[str, Any]:
+    case = RetrievalEvalCase(**raw_case)
+    _emit_progress(
+        getattr(args, "progress_jsonl", False),
+        {"event": "agent_case_started", "case_id": case.case_id, "question_number": question_number},
+    )
+    evidence_graph = build_expected_evidence_graph(raw_case)
+    filters = build_filters(case.query, {})
+    baseline_started = perf_counter()
+    with capture_retrieval_stages() as baseline_stage_snapshots:
+        baseline_results = retrieve(case.query, args.corpus_id, filters)
+    baseline_elapsed_ms = round((perf_counter() - baseline_started) * 1000, 2)
+    baseline_evaluation = score_search_results(
+        case,
+        [result.model_dump() for result in baseline_results],
+        top_k=10,
+    )
+    baseline_sufficiency = assess_evidence_sufficiency(case.query, baseline_results)
+    def controller_progress(event: dict[str, Any]) -> None:
+        safe = {
+            key: event[key]
+            for key in (
+                "backend", "event", "hop_id", "objective", "planned_query", "executed_query",
+                "planned_strategy", "strategy", "depends_on", "dependency_anchors", "recovery_for",
+                "attempt", "missing_facets", "sufficient", "stop_reason", "max_hops", "max_seconds",
+            )
+            if key in event
         }
-        for backend in ("langgraph", "llamaindex"):
-            if getattr(args, "progress_jsonl", False):
-                print(json.dumps({"event": "answer_started", "case_id": case.case_id,
-                                  "backend": backend}), flush=True)
+        _emit_progress(
+            getattr(args, "progress_jsonl", False),
+            {"event": "controller_stage", "case_id": case.case_id, "stage": event.get("event"), **safe},
+        )
+
+    comparison = compare_agentic_backends(
+        case.query,
+        args.corpus_id,
+        filters,
+        max_hops=args.max_hops,
+        use_llm=not args.no_llm,
+        backend_concurrency=max(1, int(getattr(args, "backend_concurrency", 1))),
+        event_callback=controller_progress,
+    )
+    item: dict[str, Any] = {
+        "case_id": case.case_id,
+        "query": case.query,
+        "retrieval_task": case.retrieval_task,
+        "agent_case_category": evidence_graph.category,
+        "expected_evidence_graph": evidence_graph.model_dump(),
+        "expected_document_ids": sorted(
+            {
+                case.source_document_id,
+                *[
+                    str(evidence.get("source_document_id") or "")
+                    for evidence in case.expected_evidence or []
+                    if evidence.get("source_document_id")
+                ],
+            }
+        ),
+        "equivalent_result_chunks": comparison["equivalent_result_chunks"],
+        "baseline": {
+            "elapsed_ms": baseline_elapsed_ms,
+            "sufficient": baseline_sufficiency.sufficient,
+            "stop_reason": "single_pass",
+            "result_chunk_ids": [result.chunk_id for result in baseline_results],
+            "result_document_ids": sorted({result.source_document_id for result in baseline_results}),
+            "results": [result.model_dump() for result in baseline_results],
+            "stage_snapshots": baseline_stage_snapshots,
+            "trace": {"completed_hops": ["baseline"]},
+            "evaluation": baseline_evaluation,
+        },
+    }
+    backends = ("langgraph", "llamaindex")
+
+    def generate_backend_answer(backend: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        output = comparison[backend]
+        with capture_ollama_usage() as answer_usage_events:
+            answer = (
+                generate_answer(
+                    case.query,
+                    [SearchResult.model_validate(result) for result in output["results"]],
+                )
+                if output["sufficient"]
+                else insufficient_agent_answer(case.query, output["trace"])
+            ).model_dump()
+        return answer, summarize_ollama_usage(answer_usage_events)
+
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="agent-answer") as answer_executor:
+        answer_futures = {}
+        for backend in backends:
+            _emit_progress(
+                getattr(args, "progress_jsonl", False),
+                {"event": "answer_started", "case_id": case.case_id, "backend": backend},
+            )
+            answer_futures[backend] = answer_executor.submit(generate_backend_answer, backend)
+
+        for backend in backends:
             output = comparison[backend]
             evaluation = score_search_results(case, output["results"], top_k=10)
-            with capture_ollama_usage() as answer_usage_events:
-                answer = (
-                    generate_answer(
-                        case.query,
-                        [SearchResult.model_validate(result) for result in output["results"]],
-                    )
-                    if output["sufficient"]
-                    else insufficient_agent_answer(case.query, output["trace"])
-                ).model_dump()
-            answer_usage = summarize_ollama_usage(answer_usage_events)
+            answer, answer_usage = answer_futures[backend].result()
             retrieval_cost = dict(output["trace"].get("cost") or {})
             retrieval_by_purpose = dict(retrieval_cost.get("by_purpose") or {})
             answer_by_purpose = dict(answer_usage.get("by_purpose") or {})
@@ -338,42 +383,75 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 answer=answer,
                 elapsed_ms=output["elapsed_ms"],
             )
-            item[backend] = {
-                key: value for key, value in output.items()
-            } | {
+            item[backend] = dict(output) | {
                 "evaluation": evaluation,
                 "answer": answer,
                 "agent_evaluation": agent_evaluation,
             }
-        items.append(item)
-        if getattr(args, "output", None):
-            partial = args.output.with_suffix(".partial.json")
-            _atomic_write_json(
-                partial,
+    return item
+
+
+def run(args: argparse.Namespace) -> dict[str, Any]:
+    raw_cases = _read_cases(args.dataset, limit=args.limit, offset=args.offset)
+    provenance = getattr(args, "provenance", None) or _build_provenance(args, raw_cases)
+    items: list[dict[str, Any]] = []
+    case_concurrency = max(1, int(getattr(args, "case_concurrency", 1)))
+    max_workers = min(case_concurrency, len(raw_cases) or 1)
+    executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="matrix-case")
+    active: dict[int, Future[dict[str, Any]]] = {}
+    next_to_submit = 0
+    try:
+        while next_to_submit < min(max_workers, len(raw_cases)):
+            active[next_to_submit] = executor.submit(
+                _evaluate_case,
+                args,
+                raw_cases[next_to_submit],
+                next_to_submit + 1,
+            )
+            next_to_submit += 1
+        for case_index, _raw_case in enumerate(raw_cases):
+            future = active.pop(case_index)
+            item = future.result()
+            items.append(item)
+            if getattr(args, "output", None):
+                _atomic_write_json(
+                    args.output.with_suffix(".partial.json"),
+                    {
+                        "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
+                        "run_id": provenance["run_id"],
+                        "complete": False,
+                        "completed_cases": len(items),
+                        "expected_cases": len(raw_cases),
+                        "completed_case_keys": provenance["dataset"]["ordered_case_keys"][: len(items)],
+                        "provenance": provenance,
+                        "items": items,
+                    },
+                )
+            _emit_progress(
+                getattr(args, "progress_jsonl", False),
                 {
-                    "artifact_schema_version": ARTIFACT_SCHEMA_VERSION,
-                    "run_id": provenance["run_id"],
-                    "complete": False,
-                    "completed_cases": len(items),
-                    "expected_cases": len(raw_cases),
-                    "completed_case_keys": provenance["dataset"]["ordered_case_keys"][: len(items)],
-                    "provenance": provenance,
-                    "items": items,
+                    "event": "agent_case_completed",
+                    "case_id": item["case_id"],
+                    "question_number": case_index + 1,
+                    "langgraph": item["langgraph"]["agent_evaluation"],
+                    "llamaindex": item["llamaindex"]["agent_evaluation"],
                 },
             )
-        if getattr(args, "progress_jsonl", False):
-            print(
-                json.dumps(
-                    {
-                        "event": "agent_case_completed",
-                        "case_id": case.case_id,
-                        "question_number": len(items),
-                        "langgraph": item["langgraph"]["agent_evaluation"],
-                        "llamaindex": item["llamaindex"]["agent_evaluation"],
-                    }
-                ),
-                flush=True,
-            )
+            if next_to_submit < len(raw_cases):
+                active[next_to_submit] = executor.submit(
+                    _evaluate_case,
+                    args,
+                    raw_cases[next_to_submit],
+                    next_to_submit + 1,
+                )
+                next_to_submit += 1
+    except BaseException:
+        for future in active.values():
+            future.cancel()
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
 
     dataset_bytes = args.dataset.read_bytes()
     return {
@@ -406,6 +484,18 @@ def main() -> None:
     parser.add_argument("--limit", type=int, default=10)
     parser.add_argument("--offset", type=int, default=0)
     parser.add_argument("--max-hops", type=int, default=4)
+    parser.add_argument(
+        "--case-concurrency",
+        type=int,
+        default=int(os.getenv("AGENT_MATRIX_CASE_CONCURRENCY", "2")),
+        help="Maximum cases evaluated concurrently; artifacts are still written in dataset order.",
+    )
+    parser.add_argument(
+        "--backend-concurrency",
+        type=int,
+        default=int(os.getenv("AGENT_MATRIX_BACKEND_CONCURRENCY", "1")),
+        help="Maximum agent backends evaluated concurrently within a case.",
+    )
     parser.add_argument("--no-llm", action="store_true", help="Use the deterministic fallback planner/refiner.")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--progress-jsonl", action="store_true")
@@ -418,6 +508,10 @@ def main() -> None:
     parser.add_argument("--source-dirty", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--exit-file", type=Path, help="Write process exit status, including graceful timeout termination.")
     args = parser.parse_args()
+    if max(1, args.case_concurrency) > 1 and max(1, args.backend_concurrency) > 1:
+        parser.error(
+            "case and backend concurrency cannot both exceed 1; compare them as separate bounded modes"
+        )
     args.run_id = args.run_id or uuid.uuid4().hex
     args.started_at = _utc_now()
     lock_path = args.lock_file or (args.output.with_suffix(".lock") if args.output else None)

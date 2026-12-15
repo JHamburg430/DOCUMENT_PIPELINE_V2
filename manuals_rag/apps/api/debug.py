@@ -16,7 +16,9 @@ from manuals_rag_answering.generator import (
     SYSTEM_PROMPT,
     _evidence_text,
     _direct_evidence_summary,
+    _concise_allowed_character_answer,
     _concise_conditioned_measurement_answer,
+    _concise_correction_field_answer,
     _concise_contamination_action_answer,
     _concise_capability_answer,
     _concise_alignment_components_answer,
@@ -970,6 +972,46 @@ def _stream_generate_answer_with_trace(
         return answer, trace
     results = _scope_answer_results_to_query_models(query, results)
     prioritized_results = _scope_answer_results_to_query_models(query, prioritized_results)
+    correction_field_answer, correction_field_results = _concise_correction_field_answer(query, results)
+    if correction_field_answer:
+        answer = validate_answer(
+            _fallback_answer(query, correction_field_results),
+            correction_field_results,
+            query=query,
+        )
+        answer.answer = correction_field_answer
+        answer.insufficient_evidence = False
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "correction_field",
+                "answer_source": "deterministic_correction_field",
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    allowed_character_answer, allowed_character_results = _concise_allowed_character_answer(query, results)
+    if allowed_character_answer:
+        answer = validate_answer(
+            _fallback_answer(query, allowed_character_results),
+            allowed_character_results,
+            query=query,
+        )
+        answer.answer = allowed_character_answer
+        answer.insufficient_evidence = False
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "allowed_characters",
+                "answer_source": "deterministic_allowed_characters",
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
     specialized_action_query = bool(
         (
             re.search(r"\bresponse[- ]time\b", query, flags=re.IGNORECASE)

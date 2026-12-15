@@ -2,8 +2,10 @@ const API_BASE = "/api";
 const AUTH = "Bearer admin-token";
 const DEFAULT_CORPUS = "manuals_vendor_keyence";
 const STORAGE_KEY = "manuals-rag-last-eval-result";
-const ASSET_VERSION = "20260911-agent-chat";
+const ASSET_VERSION = "20261106-prompt-values-wrap-2";
+const EVALUATION_REALTIME_FIXTURE = "/fixtures/evaluation-realtime.json";
 const MATRIX_GENERATION_DEFAULTS_KEY = "manuals-rag-matrix-generation-defaults";
+const AGENT_EVAL_SELECTIONS_KEY = "manuals-rag-agent-evaluation-selections";
 const MATRIX_GENERATION_DEFAULT_NUM_CTX = "4096";
 const MATRIX_GENERATION_LEGACY_DEFAULT_NUM_CTX = new Set(["32768"]);
 const MATRIX_GENERATION_DEFAULT_PROMPT = "Generate realistic engineer, technician, sales, support, or manager questions that are specific to the supplied source content. First use the document context to identify the product/device, parent article, feature area, and source-backed answer. Prefer concrete procedures, specs, limits, warnings, settings, table row subjects, units, symptoms, and user-visible product anchors when the source supports them. Optimize for useful retrieval questions, not exhaustive coverage of every parseable cell. Avoid vague questions, filename/document artifacts, and questions about storage format, display precision, parser coordinates, or internal representation unless clearly user-facing. If the source window cannot support a specific non-duplicative user-style question, return NONE.";
@@ -13,9 +15,12 @@ const MATRIX_GENERATION_LEGACY_DEFAULT_PROMPTS = new Set([
 ]);
 const FETCH_RETRY_DELAYS_MS = [500, 1500, 3000];
 const MATRIX_JOB_POLL_MS = 1000;
+const INGESTION_FALLBACK_POLL_MS = 1000;
+const INGESTION_DISCOVERY_POLL_MS = 5000;
 
 const state = {
   documents: [],
+  corpora: [],
   latestRun: null,
   activeRun: null,
   currentEval: null,
@@ -25,9 +30,14 @@ const state = {
   questionMatrix: null,
   matrixJob: null,
   matrixJobTimer: null,
+  questionMatrixRefreshTimer: null,
+  questionMatrixLoadVersion: 0,
+  externalEvalTimer: null,
   matrixSort: { key: "number", direction: "asc" },
   matrixFilters: { text: "", run: "", type: "", anyStatus: "", stages: {} },
   matrixVisibleColumns: null,
+  matrixVisibleColumnsCustomized: false,
+  matrixScoredStageKeys: new Set(),
   running: false,
   runDebug: null,
   runDebugTimer: null,
@@ -37,6 +47,7 @@ const state = {
     selectedDocumentIds: new Set(),
     selectedRunId: null,
     selectedStepKey: null,
+    followProgress: false,
   },
   agentLab: {
     runs: {},
@@ -47,14 +58,24 @@ const state = {
     turns: [],
     job: null,
     timer: null,
+    sessionId: null,
+    memoryCount: 0,
+    repairRequests: {},
   },
   agentMatrix: {
     payload: null,
     job: null,
     timer: null,
+    replayVersion: 0,
     selectedCaseId: null,
   },
+  realtimeStreams: {},
   evalRuntime: null,
+  productionReadiness: null,
+  promptAnalysis: {
+    prompts: [],
+    flow: [],
+  },
 };
 
 const MATRIX_STAGES = [
@@ -190,6 +211,94 @@ function splitList(value) {
     .filter(Boolean);
 }
 
+function readinessStatusLabel(status) {
+  return ({ complete: "Complete", running: "Live", blocked: "Blocked", pending: "Pending" })[status] || "Pending";
+}
+
+function renderProductionReadiness(payload = state.productionReadiness) {
+  if (!payload) return;
+  state.productionReadiness = payload;
+  const milestones = payload.milestones || [];
+  const completeCount = milestones.filter((item) => item.status === "complete").length;
+  const active = milestones.find((item) => item.id === payload.active_milestone_id)
+    || milestones.find((item) => item.status !== "complete");
+  $("production-readiness-summary").textContent = [
+    `${completeCount}/${milestones.length} gates complete`,
+    active ? `Now: ${active.label}` : "Ready",
+    payload.observed_at ? `updated ${new Date(payload.observed_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}` : "",
+  ].filter(Boolean).join(" · ");
+  $("production-readiness-timeline").innerHTML = milestones.map((milestone, index) => {
+    const completed = Math.max(0, Number(milestone.completed || 0));
+    const total = Math.max(1, Number(milestone.total || 1));
+    const percent = Math.min(100, Math.round((completed / total) * 100));
+    const progressText = total > 1 ? `${completed}/${total}` : readinessStatusLabel(milestone.status);
+    return `
+      <button class="readiness-step ${escapeHtml(milestone.status || "pending")}" type="button"
+        data-readiness-target="${escapeHtml(milestone.target || "evaluation")}" aria-label="Step ${index + 1}: ${escapeHtml(milestone.label)}. ${escapeHtml(readinessStatusLabel(milestone.status))}">
+        <span class="readiness-node" aria-hidden="true">${milestone.status === "complete" ? "✓" : index + 1}</span>
+        <span class="readiness-copy">
+          <span class="readiness-step-meta"><span>${escapeHtml(readinessStatusLabel(milestone.status))}</span><strong>${escapeHtml(progressText)}</strong></span>
+          <strong>${escapeHtml(milestone.label)}</strong>
+          <small>${escapeHtml(milestone.detail || "")}</small>
+          <span class="readiness-progress" aria-hidden="true"><span style="width:${percent}%"></span></span>
+        </span>
+      </button>`;
+  }).join("");
+  const agentReleaseStatus = $("agent-chat-release-status");
+  if (agentReleaseStatus) {
+    const validation = milestones.find((item) => item.id === "agent-validation");
+    const enablement = milestones.find((item) => item.id === "production-enable");
+    const releaseGates = milestones.find((item) => item.id === "release-gates");
+    const validationText = validation?.status === "complete"
+      ? `Accepted ${validation.completed}/${validation.total} on LangGraph and LlamaIndex`
+      : validation?.detail || "Agent validation pending";
+    const enablementText = enablement?.status === "complete" ? "Agentic retrieval enabled" : "Agentic retrieval disabled";
+    const releaseText = releaseGates?.status === "complete" ? "Production gates complete" : releaseGates?.detail;
+    agentReleaseStatus.textContent = [validationText, enablementText, releaseText].filter(Boolean).join(" · ");
+  }
+  document.querySelectorAll("[data-readiness-target]").forEach((node) => node.addEventListener("click", () => {
+    const target = node.dataset.readinessTarget;
+    const tabName = ["ingestion", "agent-chat"].includes(target) ? target : "evaluation";
+    document.querySelector(`.tab[data-tab="${tabName}"]`)?.click();
+    requestAnimationFrame(() => document.getElementById(target)?.scrollIntoView({ behavior: "smooth", block: "start" }));
+  }));
+}
+
+async function loadProductionReadiness() {
+  const payload = await localJson("/local/production-readiness");
+  renderProductionReadiness(payload);
+}
+
+function updateProductionReadinessAgentProgress(job, payload = state.agentMatrix.payload) {
+  const readiness = state.productionReadiness;
+  if (!readiness || !job) return;
+  const milestone = (readiness.milestones || []).find((item) => item.id === "agent-validation");
+  if (!milestone) return;
+  const completed = Number(job.completed_questions ?? job.completed ?? 0);
+  const total = Number(job.limit ?? job.total ?? payload?.rows?.length ?? 200);
+  milestone.completed = completed;
+  milestone.total = total;
+  milestone.run_id = job.artifact_run_id || job.id || milestone.run_id;
+  const status = String(job.status || "pending").toLowerCase();
+  if (["queued", "running"].includes(status)) {
+    milestone.status = "running";
+    milestone.detail = `${completed}/${total} cases complete; results remain provisional until reconciliation.`;
+  } else if (status === "completed") {
+    const summary = payload?.summary || {};
+    const langgraphPassed = Number(summary.langgraph?.agent_matrix_passed || 0);
+    const llamaindexPassed = Number(summary.llamaindex?.agent_matrix_passed || 0);
+    const fullyPassed = completed === total && Math.min(langgraphPassed, llamaindexPassed) === total;
+    milestone.status = fullyPassed ? "complete" : "blocked";
+    milestone.detail = `Reconciled ${completed}/${total}; LangGraph ${langgraphPassed}/${total}, LlamaIndex ${llamaindexPassed}/${total}.`;
+  } else if (["failed", "cancelled", "canceled", "stopped"].includes(status)) {
+    milestone.status = "blocked";
+    milestone.detail = `Latest full-matrix run stopped with status ${status} at ${completed}/${total}.`;
+  }
+  readiness.observed_at = new Date().toISOString();
+  readiness.active_milestone_id = (readiness.milestones.find((item) => item.status !== "complete") || readiness.milestones.at(-1))?.id;
+  renderProductionReadiness(readiness);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -237,8 +346,10 @@ async function apiFetch(path, options = {}) {
   const response = await fetchWithRetry(`${API_BASE}${path}`, {
     ...fetchOptions,
     method,
+    cache: fetchOptions.cache || (shouldRetryRequest(method) ? "no-store" : undefined),
     headers: {
       Authorization: AUTH,
+      ...(shouldRetryRequest(method) ? { "Cache-Control": "no-cache" } : {}),
       ...(fetchOptions.body instanceof FormData ? {} : { "Content-Type": "application/json" }),
       ...(options.headers || {}),
     },
@@ -253,6 +364,53 @@ async function apiFetch(path, options = {}) {
 async function apiJson(path, options = {}) {
   const response = await apiFetch(path, options);
   return response.json();
+}
+
+function formatCorpusTimestamp(value) {
+  if (!value) return "unknown";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+  return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+function corpusOptionLabel(corpus) {
+  return `${corpus.name || corpus.id} · created ${formatCorpusTimestamp(corpus.created_at)} · updated ${formatCorpusTimestamp(corpus.last_updated_at || corpus.updated_at)}`;
+}
+
+async function loadCorpora() {
+  try {
+    const payload = await apiJson("/corpora");
+    const corpora = Array.isArray(payload) ? payload : payload.corpora;
+    state.corpora = (Array.isArray(corpora) ? corpora : [])
+      .filter((corpus) => corpus && String(corpus.id || "").trim())
+      .sort((left, right) => {
+        const leftTime = Date.parse(left.last_updated_at || left.updated_at || left.created_at || "") || 0;
+        const rightTime = Date.parse(right.last_updated_at || right.updated_at || right.created_at || "") || 0;
+        return rightTime - leftTime || String(left.name || left.id).localeCompare(String(right.name || right.id));
+      });
+    document.querySelectorAll("[data-corpus-selector]").forEach((select) => {
+      const previous = select.value || DEFAULT_CORPUS;
+      select.innerHTML = "";
+      state.corpora.forEach((corpus) => {
+        const option = document.createElement("option");
+        option.value = String(corpus.id);
+        option.textContent = corpusOptionLabel(corpus);
+        option.title = `${corpus.name || corpus.id} (${corpus.id})`;
+        select.appendChild(option);
+      });
+      if (!state.corpora.length) {
+        const option = document.createElement("option");
+        option.value = DEFAULT_CORPUS;
+        option.textContent = "No corpora available";
+        select.appendChild(option);
+      }
+      select.value = state.corpora.some((corpus) => String(corpus.id) === previous)
+        ? previous
+        : String(state.corpora[0]?.id || DEFAULT_CORPUS);
+    });
+  } catch (error) {
+    console.error("Unable to load corpora", error);
+  }
 }
 
 async function localJson(path) {
@@ -275,6 +433,81 @@ async function localPostJson(path, payload = {}) {
     throw new Error(`${response.status} ${response.statusText}: ${body}`);
   }
   return response.json();
+}
+
+function closeRunEventStream(streamKey) {
+  const active = state.realtimeStreams[streamKey];
+  if (!active) return;
+  active.source.close();
+  delete state.realtimeStreams[streamKey];
+}
+
+function isTerminalRunEnvelope(envelope) {
+  return Boolean(envelope?.completed) && [
+    "eval_completed",
+    "eval_failed",
+    "job_completed",
+    "job_failed",
+    "job_cancelled",
+    "job_stopped_on_answer_failure",
+  ].includes(envelope.phase);
+}
+
+function streamRunEvents(runId, {
+  streamKey = runId,
+  after = 0,
+  onSnapshot = () => {},
+  onEvent = () => {},
+  reconcile = async () => {},
+  fallback = async () => {},
+} = {}) {
+  closeRunEventStream(streamKey);
+  return new Promise((resolve, reject) => {
+    let finished = false;
+    let consecutiveErrors = 0;
+    let lastSequence = Number(after) || 0;
+    const source = new EventSource(
+      `/local/run-events/subscribe?run_id=${encodeURIComponent(runId)}&after=${lastSequence}&limit=1000`,
+    );
+    state.realtimeStreams[streamKey] = { source, runId };
+
+    const finish = async (callback) => {
+      if (finished) return;
+      finished = true;
+      closeRunEventStream(streamKey);
+      try {
+        await callback();
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+    };
+
+    source.addEventListener("snapshot", (message) => {
+      consecutiveErrors = 0;
+      const snapshot = JSON.parse(message.data);
+      onSnapshot(snapshot);
+      if (snapshot.terminal && Number(snapshot.last_sequence || 0) <= lastSequence) {
+        finish(reconcile);
+      }
+    });
+    source.addEventListener("run-event", (message) => {
+      consecutiveErrors = 0;
+      const envelope = JSON.parse(message.data);
+      lastSequence = Math.max(lastSequence, Number(envelope.sequence) || 0);
+      onEvent(envelope);
+      if (isTerminalRunEnvelope(envelope)) finish(reconcile);
+    });
+    source.onerror = () => {
+      if (finished) return;
+      consecutiveErrors += 1;
+      // Native EventSource reconnects with Last-Event-ID. Poll only after the
+      // stream is permanently closed or repeated reconnects fail.
+      if (source.readyState === EventSource.CLOSED || consecutiveErrors >= 3) {
+        finish(fallback);
+      }
+    };
+  });
 }
 
 function setStatus(message, mode = "idle") {
@@ -428,7 +661,8 @@ function summarizeMatrixRows(items = []) {
   const rows = items.map((item, index) => {
     const cells = matrixCellsForItem(item);
     for (const stage of MATRIX_STAGES) {
-      const status = cells[stage.key]?.status || "blank";
+      const cell = cells[stage.key] || {};
+      const status = cell.status === "provisional" ? (cell.final_status || "blank") : (cell.status || "blank");
       totals[stage.key][status] += 1;
     }
     return { item, index, cells };
@@ -616,8 +850,49 @@ function matrixStatusLabel(cell = {}) {
   return "";
 }
 
+function matrixCellClass(cell = {}) {
+  const status = cell.status || "blank";
+  const provisionalResult = status === "provisional" && ["pass", "fail"].includes(cell.final_status)
+    ? ` provisional-${cell.final_status}`
+    : "";
+  return `${status}${provisionalResult}`;
+}
+
 function matrixVisibleColumns() {
   return { ...MATRIX_DEFAULT_VISIBLE_COLUMNS, ...(state.matrixVisibleColumns || {}) };
+}
+
+function scoredMatrixStageKeys(items = []) {
+  const scored = new Set();
+  for (const item of items) {
+    const cells = matrixCellsForItem(item);
+    for (const stage of MATRIX_STAGES) {
+      if (["pass", "fail", "provisional"].includes(cells[stage.key]?.status)) scored.add(stage.key);
+    }
+  }
+  return scored;
+}
+
+function applyMatrixDefaultColumnVisibility(items = []) {
+  if (!items.length) {
+    state.matrixScoredStageKeys = new Set();
+    return;
+  }
+  const scoredStages = scoredMatrixStageKeys(items);
+  state.matrixScoredStageKeys = scoredStages;
+  if (state.matrixVisibleColumnsCustomized) {
+    renderMatrixColumnControls();
+    return;
+  }
+  state.matrixVisibleColumns = {
+    ...Object.fromEntries(MATRIX_BASE_COLUMNS.map((column) => [column.key, true])),
+    ...Object.fromEntries(MATRIX_STAGES.map((stage) => [stage.key, scoredStages.has(stage.key)])),
+  };
+  renderMatrixColumnControls();
+}
+
+function isMatrixStageScored(key) {
+  return state.matrixScoredStageKeys?.has(key) === true;
 }
 
 function isMatrixColumnVisible(key) {
@@ -628,7 +903,7 @@ function matrixColumnDefinitions() {
   return [
     ...MATRIX_BASE_COLUMNS,
     ...MATRIX_STAGES.map((stage) => ({ ...stage, stage: true })),
-  ].filter((column) => isMatrixColumnVisible(column.key));
+  ].filter((column) => isMatrixColumnVisible(column.key) && (!column.stage || isMatrixStageScored(column.key)));
 }
 
 function normalizedMatrixText(row) {
@@ -752,10 +1027,10 @@ function renderMatrixColumnControls() {
       ${MATRIX_STAGES.map((stage) => `
         <label>
           <span class="matrix-column-filter-label">
-            <input type="checkbox" data-matrix-visible="${escapeHtml(stage.key)}"${visible[stage.key] !== false ? " checked" : ""} />
+            <input type="checkbox" data-matrix-visible="${escapeHtml(stage.key)}"${visible[stage.key] !== false && isMatrixStageScored(stage.key) ? " checked" : ""}${isMatrixStageScored(stage.key) ? "" : " disabled"} />
             ${escapeHtml(stage.label)}
           </span>
-          <select data-matrix-stage-filter="${escapeHtml(stage.key)}">${statusOptions(stageFilters[stage.key] || "")}</select>
+          <select data-matrix-stage-filter="${escapeHtml(stage.key)}"${isMatrixStageScored(stage.key) ? "" : " disabled"}>${statusOptions(stageFilters[stage.key] || "")}</select>
         </label>
       `).join("")}
     </div>
@@ -777,7 +1052,13 @@ function renderMatrixSummary(totals = {}, totalRows = 0) {
     return;
   }
   node.className = "matrix-summary";
-  node.innerHTML = MATRIX_STAGES.map((stage) => {
+  const visibleStages = MATRIX_STAGES.filter((stage) => isMatrixStageScored(stage.key) && isMatrixColumnVisible(stage.key));
+  if (!visibleStages.length) {
+    node.className = "matrix-summary empty-state";
+    node.textContent = "This run has no scored question-pipeline stages.";
+    return;
+  }
+  node.innerHTML = visibleStages.map((stage) => {
     const counts = totals[stage.key] || { pass: 0, fail: 0, blank: 0 };
     const denominator = counts.pass + counts.fail;
     const passRate = denominator ? (counts.pass / denominator) * 100 : 0;
@@ -796,16 +1077,97 @@ function renderMatrixSummary(totals = {}, totalRows = 0) {
   }).join("");
 }
 
+function renderMatrixRunOverview(job = state.matrixJob, currentRun = state.questionMatrix?.current_run) {
+  const node = $("matrix-run-overview");
+  if (!node) return;
+  const status = String(job?.status || currentRun?.status || "idle");
+  const active = ["queued", "running", "stopping"].includes(status);
+  if (!job && !active) {
+    node.className = "matrix-run-overview idle";
+    node.innerHTML = `
+      <div class="run-overview-primary">
+        <span class="run-overview-eyebrow">Current activity</span>
+        <strong>No evaluation is running</strong>
+        <small>The matrix below shows the latest reconciled results.</small>
+      </div>
+    `;
+    return;
+  }
+  // `dataset_count` is the number of input artifacts (usually 1), not the
+  // number of questions in an evaluation.  Using it here made a 100-question
+  // run display "0 of 1" and "Question N of 1". Prefer the question count
+  // exposed by the job, then the loaded matrix rows, and only use dataset
+  // count as a last resort for generation jobs.
+  const questionRows = Array.isArray(state.questionMatrix?.rows) ? state.questionMatrix.rows : [];
+  const currentQuestion = Number(job?.current_question_number || 0);
+  const totalQuestions = Number(job?.total_questions || currentRun?.total_questions || questionRows.length || 0);
+  const datasetTotal = Number(job?.dataset_count ?? currentRun?.total ?? 0);
+  const total = totalQuestions || datasetTotal;
+  const completedQuestions = Number(job?.completed_questions ?? 0);
+  const progressValue = totalQuestions
+    ? Math.min(totalQuestions, Math.max(completedQuestions, currentQuestion ? currentQuestion - 1 : 0))
+    : Number(job?.completed_datasets ?? currentRun?.completed ?? 0);
+  const percent = total ? Math.min(100, Math.max(0, (progressValue / total) * 100)) : 0;
+  const stageKey = job?.mode === "column" && job?.column && job.column !== "all"
+    ? job.column
+    : job?.current_stage_key || (job?.response_mode === "answer_with_citations" ? "answer" : "retrieval");
+  const stageIndex = MATRIX_STAGES.findIndex((stage) => stage.key === stageKey);
+  const stage = MATRIX_STAGES[stageIndex];
+  const modeLabel = job?.mode === "generate_questions"
+    ? "Question generation"
+    : job?.mode === "column"
+      ? `${stage?.label || job?.column || "Column"} evaluation`
+      : "Full evaluation matrix";
+  const positionLabel = totalQuestions
+    ? `${progressValue} of ${totalQuestions} questions in progress`
+    : total
+      ? `${Number(job?.completed_datasets ?? currentRun?.completed ?? 0)} of ${total} complete`
+    : currentQuestion
+      ? `Question ${currentQuestion}`
+      : "Preparing run";
+  const nextLabel = currentQuestion
+    ? `Question ${currentQuestion}${total ? ` of ${total}` : ""}`
+    : (progressValue < total ? `Next question ${progressValue + 1}` : "Finalizing artifacts");
+  const dataset = String(job?.current_dataset || currentRun?.artifact_run_id || "");
+  node.className = `matrix-run-overview ${active ? "running" : status === "failed" ? "failed" : "complete"}`;
+  node.innerHTML = `
+    <div class="run-overview-primary">
+      <span class="run-overview-eyebrow">${active ? "Currently running" : "Latest run"}</span>
+      <strong>${escapeHtml(modeLabel)}</strong>
+      <small>${escapeHtml(dataset ? shortText(dataset, 110) : "Synchronizing run metadata")}</small>
+    </div>
+    <div class="run-overview-metric">
+      <span>Overall matrix</span>
+      <strong>${escapeHtml(positionLabel)}</strong>
+      <div class="run-overview-bar" role="progressbar" aria-label="Overall matrix progress" aria-valuemin="0" aria-valuemax="${total || 0}" aria-valuenow="${progressValue}"><i style="width:${percent.toFixed(2)}%"></i></div>
+    </div>
+    <div class="run-overview-metric">
+      <span>Now processing</span>
+      <strong>${escapeHtml(nextLabel)}</strong>
+      <small>${escapeHtml(stage ? `Stage ${stageIndex + 1} of ${MATRIX_STAGES.length}: ${stage.label}` : status)}</small>
+    </div>
+    <span class="status-pill ${active ? "running" : status === "failed" ? "fail" : "pass"}">${escapeHtml(status)}</span>
+  `;
+}
+
 function renderQuestionMatrix(payload) {
   const baseItems = payload?.rows || [];
   const liveItems = liveGeneratedQuestionRows();
   const items = [...baseItems, ...liveItems];
   const loaded = Number(payload?.loaded_questions || baseItems.length || 0) + liveItems.length;
   const official = Number(payload?.official_total_questions || 0);
-  const countText = official && official !== loaded
+  const currentRun = payload?.current_run;
+  applyMatrixDefaultColumnVisibility(items);
+  renderMatrixRunOverview(state.matrixJob, currentRun);
+  const countText = currentRun?.status === "running"
+    ? `${Number(currentRun.completed || 0)} / ${Number(currentRun.total || loaded || 0)} current-run questions`
+    : official && official !== loaded
     ? `${loaded} loaded / ${official} official`
     : `${loaded || official || 0} questions`;
-  $("matrix-run-id").textContent = payload ? `${countText} from ${payload.manifest_path || "question-bank manifest"}` : "Loading question-bank matrix...";
+  const sourceText = currentRun
+    ? `${currentRun.status === "running" ? "current" : "latest completed"} run ${currentRun.artifact_run_id}`
+    : payload?.manifest_path || "question-bank manifest";
+  $("matrix-run-id").textContent = payload ? `${countText} from ${sourceText}` : "Loading question-bank matrix...";
   if (!items.length) {
     renderMatrixSummary({}, 0);
     $("matrix-table").innerHTML = "";
@@ -816,6 +1178,7 @@ function renderQuestionMatrix(payload) {
   const selectedRow = syncSelectedMatrixRow(rows);
   renderMatrixSummary(totals, rows.length);
   const columns = matrixColumnDefinitions();
+  const activeStage = currentMatrixStageKey();
   const hiddenCount = MATRIX_BASE_COLUMNS.length + MATRIX_STAGES.length - columns.length;
   const filterBits = [
     state.matrixFilters.text ? `text: ${state.matrixFilters.text}` : "",
@@ -825,12 +1188,12 @@ function renderQuestionMatrix(payload) {
     ...Object.entries(state.matrixFilters.stages || {}).filter(([, value]) => value).map(([key, value]) => `${MATRIX_STAGES.find((stage) => stage.key === key)?.label || key}: ${value}`),
     hiddenCount ? `${hiddenCount} hidden column(s)` : "",
   ].filter(Boolean);
-  $("matrix-run-id").textContent = `${countText} from ${payload.manifest_path || "question-bank manifest"}${filterBits.length ? ` | showing ${rows.length} filtered | ${filterBits.join(" | ")}` : ""}`;
+  $("matrix-run-id").textContent = `${countText} from ${sourceText}${filterBits.length ? ` | showing ${rows.length} filtered | ${filterBits.join(" | ")}` : ""}`;
   $("matrix-table").innerHTML = `
     <table class="matrix-grid">
       <thead>
         <tr>
-          ${columns.map((column) => `<th>${matrixSortButton(column)}</th>`).join("")}
+          ${columns.map((column) => `<th class="${column.key === activeStage ? "current-stage-column" : ""}">${matrixSortButton(column)}</th>`).join("")}
         </tr>
       </thead>
       <tbody>
@@ -838,12 +1201,11 @@ function renderQuestionMatrix(payload) {
           const selected = item.key === selectedRow?.item.key ? " selected" : "";
           const caseData = item.case || {};
           const typeInfo = questionTypeInfo(item);
-          const activeStage = currentMatrixStageKey();
           const activeRow = isCurrentMatrixJobRow(item);
           return `
             <tr class="clickable${selected}${activeRow ? " current-run-row" : ""}" data-matrix-index="${index}" data-matrix-key="${escapeHtml(item.key || "")}">
               ${columns.map((column) => {
-                if (column.key === "number") return `<td data-label="#">${index + 1}</td>`;
+                if (column.key === "number") return `<td data-label="#"><span>${index + 1}</span>${activeRow ? '<small class="matrix-current-badge">Running</small>' : ""}</td>`;
                 if (column.key === "question") {
                   const questionContext = [
                     caseData.product_model,
@@ -873,7 +1235,7 @@ function renderQuestionMatrix(payload) {
                 const stage = column;
                 const cell = cells[stage.key] || matrixCell("blank");
                 const current = activeRow && stage.key === activeStage ? " current-run-cell" : "";
-                return `<td data-label="${escapeHtml(stage.label)}" title="${escapeHtml(cell.detail || stage.description)}"><span class="matrix-cell ${escapeHtml(cell.status)}${current}" data-matrix-stage="${escapeHtml(stage.key)}">${escapeHtml(matrixStatusLabel(cell))}</span></td>`;
+                return `<td data-label="${escapeHtml(stage.label)}" title="${escapeHtml(cell.detail || stage.description)}"><span class="matrix-cell ${escapeHtml(matrixCellClass(cell))}${current}" data-matrix-stage="${escapeHtml(stage.key)}">${escapeHtml(matrixStatusLabel(cell))}</span></td>`;
               }).join("")}
             </tr>
           `;
@@ -939,7 +1301,7 @@ function updateQuestionMatrixLiveState() {
       const cell = cells[stage.key] || matrixCell("blank");
       const cellElement = rowElement.querySelector(`[data-matrix-stage="${stage.key}"]`);
       if (!cellElement) continue;
-      cellElement.className = `matrix-cell ${cell.status || "blank"}${activeRow && stage.key === activeStage ? " current-run-cell" : ""}`;
+      cellElement.className = `matrix-cell ${matrixCellClass(cell)}${activeRow && stage.key === activeStage ? " current-run-cell" : ""}`;
       cellElement.textContent = matrixStatusLabel(cell);
       cellElement.closest("td")?.setAttribute("title", cell.detail || stage.description);
     }
@@ -1043,6 +1405,11 @@ function updateMatrixGenerationControlVisibility() {
 }
 
 function setupMatrixControls() {
+  const savedAgentSelections = (() => { try { return JSON.parse(localStorage.getItem(AGENT_EVAL_SELECTIONS_KEY) || "{}"); } catch { return {}; } })();
+  for (const [id, key] of [["agent-matrix-dataset", "dataset"], ["agent-matrix-limit", "limit"], ["agent-matrix-hops", "max_hops"], ["agent-matrix-corpus", "corpus_id"]]) {
+    const node = $(id);
+    if (node && savedAgentSelections[key] != null) node.value = String(savedAgentSelections[key]);
+  }
   const select = $("matrix-column");
   if (select) {
     select.innerHTML = MATRIX_STAGES.map((stage) => `<option value="${escapeHtml(stage.key)}">${escapeHtml(stage.label)}</option>`).join("");
@@ -1060,7 +1427,16 @@ function setupMatrixControls() {
     });
   });
   updateMatrixGenerationControlVisibility();
+  ["agent-matrix-dataset", "agent-matrix-limit", "agent-matrix-hops", "agent-matrix-corpus", "agent-matrix-no-llm"].forEach((id) => {
+    $(id)?.addEventListener("change", () => {
+      const value = {};
+      for (const [field, key] of [["agent-matrix-dataset", "dataset"], ["agent-matrix-limit", "limit"], ["agent-matrix-hops", "max_hops"], ["agent-matrix-corpus", "corpus_id"]]) value[key] = $(field)?.value || "";
+      value.no_llm = Boolean($("agent-matrix-no-llm")?.checked);
+      localStorage.setItem(AGENT_EVAL_SELECTIONS_KEY, JSON.stringify({ ...savedAgentSelections, ...value }));
+    });
+  });
   state.matrixVisibleColumns = { ...MATRIX_DEFAULT_VISIBLE_COLUMNS };
+  state.matrixVisibleColumnsCustomized = false;
   renderMatrixColumnControls();
   $("matrix-run-all-bank")?.addEventListener("click", () => startMatrixJob({ mode: "all_bank" }));
   $("matrix-run-column")?.addEventListener("click", () => startMatrixJob({ mode: "column", column: $("matrix-column")?.value || "retrieval" }));
@@ -1068,6 +1444,14 @@ function setupMatrixControls() {
   $("matrix-clear-questions")?.addEventListener("click", clearGeneratedQuestions);
   $("matrix-reset-bank")?.addEventListener("click", resetQuestionBank);
   $("matrix-refresh")?.addEventListener("click", loadQuestionMatrix);
+  // Reconcile even when a job starts after this page was opened. The SSE
+  // watcher can only be attached after an active job is discovered; without
+  // this watchdog an already-open page remained on the previous run forever.
+  if (!state.questionMatrixRefreshTimer) {
+    state.questionMatrixRefreshTimer = setInterval(() => {
+      loadQuestionMatrix().catch(console.error);
+    }, 3000);
+  }
   $("matrix-clear-results")?.addEventListener("click", clearMatrixResults);
   $("matrix-stop")?.addEventListener("click", stopMatrixJob);
   ["matrix-filter-text", "matrix-filter-run", "matrix-filter-type", "matrix-filter-status"].forEach((id) => {
@@ -1093,6 +1477,7 @@ function setupMatrixControls() {
     const stageFilterKey = event.target.dataset.matrixStageFilter;
     if (visibleKey) {
       state.matrixVisibleColumns[visibleKey] = event.target.checked;
+      state.matrixVisibleColumnsCustomized = true;
     }
     if (stageFilterKey) {
       state.matrixFilters.stages[stageFilterKey] = event.target.value;
@@ -1118,6 +1503,7 @@ function setMatrixControlsBusy(busy) {
 function renderMatrixJobStatus(job) {
   const node = $("matrix-action-status");
   if (!node) return;
+  renderMatrixRunOverview(job);
   if (!job) {
     node.className = "empty-state";
     node.textContent = "No matrix job running.";
@@ -1217,6 +1603,54 @@ async function pollMatrixJob(jobId) {
   }
 }
 
+function applyQuestionMatrixEnvelope(envelope) {
+  const job = state.matrixJob;
+  if (!job || job.id !== envelope.run_id) return;
+  const payload = envelope.payload || {};
+  job.status = envelope.status || job.status;
+  if (envelope.phase === "matrix_cell") {
+    const caseId = String(payload.case_id || "");
+    const matrixKey = String(payload.matrix_key || "");
+    if (caseId && matrixKey) {
+      job.live_cells ||= {};
+      job.live_cells[caseId] ||= {};
+      job.live_cells[caseId][matrixKey] = {
+        ...(payload.cell || {}),
+        status: "provisional",
+        final_status: ["pass", "fail"].includes(payload.cell?.status) ? payload.cell.status : undefined,
+        label: ["pass", "fail"].includes(payload.cell?.status) ? `${payload.cell.status.toUpperCase()}*` : "LIVE",
+        detail: `${payload.cell?.detail || payload.cell?.label || matrixKey} · provisional until terminal reconciliation`,
+      };
+      job.current_row_key = caseId;
+      job.current_stage_key = matrixKey;
+    }
+  } else if (payload.event) {
+    job.events = [...(job.events || []), payload].slice(-200);
+    if (payload.case_id != null) job.current_case_id = payload.case_id;
+    if (payload.dataset != null) job.current_dataset = payload.dataset;
+    if (payload.matrix_key != null) job.current_stage_key = payload.matrix_key;
+    if (payload.question_number != null) job.current_question_number = payload.question_number;
+  }
+  renderMatrixJobStatus(job);
+  if (state.questionMatrix) updateQuestionMatrixLiveState();
+}
+
+function watchMatrixJob(jobId) {
+  if (state.matrixJobTimer) clearTimeout(state.matrixJobTimer);
+  state.matrixJobTimer = null;
+  return streamRunEvents(jobId, {
+    streamKey: "question-matrix",
+    onEvent: applyQuestionMatrixEnvelope,
+    reconcile: async () => {
+      state.matrixJob = await localJson(`/local/question-matrix/jobs/${encodeURIComponent(jobId)}`);
+      renderMatrixJobStatus(state.matrixJob);
+      if (state.matrixJob.current_row_key) state.selectedMatrixKey = state.matrixJob.current_row_key;
+      await loadQuestionMatrix();
+    },
+    fallback: async () => pollMatrixJob(jobId),
+  });
+}
+
 async function startMatrixJob({ mode, column = "retrieval" }) {
   if (state.matrixJob && ["queued", "running", "stopping"].includes(state.matrixJob.status)) {
     renderMatrixJobStatus(state.matrixJob);
@@ -1230,7 +1664,7 @@ async function startMatrixJob({ mode, column = "retrieval" }) {
     const job = await localPostJson("/local/question-matrix/run", { mode, column, use_model_judge: useModelJudge, stop_on_answer_failure: stopOnAnswerFailure });
     state.matrixJob = job;
     renderMatrixJobStatus(job);
-    pollMatrixJob(job.id);
+    watchMatrixJob(job.id).catch((error) => renderMatrixJobStatus({ ...job, status: "failed", error: error.message }));
   } catch (error) {
     renderMatrixJobStatus({ status: "failed", mode, column, use_model_judge: useModelJudge, stop_on_answer_failure: stopOnAnswerFailure, error: error.message, dataset_count: 0, completed_datasets: 0 });
   }
@@ -1272,7 +1706,7 @@ async function startQuestionGenerationJob() {
     const job = await localPostJson("/local/question-matrix/generate", payload);
     state.matrixJob = job;
     renderMatrixJobStatus(job);
-    pollMatrixJob(job.id);
+    watchMatrixJob(job.id).catch((error) => renderMatrixJobStatus({ ...job, status: "failed", error: error.message }));
   } catch (error) {
     renderMatrixJobStatus({ status: "failed", mode: "generate_questions", generation: payload, error: error.message, dataset_count: 1, completed_datasets: 0 });
   }
@@ -1285,7 +1719,7 @@ async function stopMatrixJob() {
     const job = await localPostJson(`/local/question-matrix/jobs/${encodeURIComponent(jobId)}/stop`, {});
     state.matrixJob = job;
     renderMatrixJobStatus(job);
-    pollMatrixJob(jobId);
+    watchMatrixJob(jobId).catch((error) => renderMatrixJobStatus({ ...job, status: "failed", error: error.message }));
   } catch (error) {
     renderMatrixJobStatus({ ...state.matrixJob, status: "failed", error: error.message });
   }
@@ -1497,28 +1931,71 @@ function renderMatrixDetail(row) {
   `;
 }
 
+function scheduleExternalEvaluationRefresh() {
+  if (state.externalEvalTimer) clearTimeout(state.externalEvalTimer);
+  state.externalEvalTimer = setTimeout(() => {
+    state.externalEvalTimer = null;
+    loadQuestionMatrix().catch(console.error);
+  }, 50);
+}
+
+async function pollExternalEvaluation(runId) {
+  const payload = await localJson("/local/question-matrix");
+  state.questionMatrix = payload;
+  renderQuestionMatrix(payload);
+  const currentRun = payload.current_run;
+  if (currentRun?.id === runId && currentRun.status === "running") {
+    state.externalEvalTimer = setTimeout(() => pollExternalEvaluation(runId).catch(console.error), MATRIX_JOB_POLL_MS);
+  }
+}
+
+function watchExternalEvaluation(runId) {
+  return streamRunEvents(runId, {
+    streamKey: "external-evaluation",
+    onEvent: scheduleExternalEvaluationRefresh,
+    reconcile: async () => loadQuestionMatrix(),
+    fallback: async () => pollExternalEvaluation(runId),
+  });
+}
+
 async function loadQuestionMatrix() {
-  $("matrix-summary").className = "matrix-summary empty-state";
-  $("matrix-summary").textContent = "Loading question bank matrix...";
+  const loadVersion = ++state.questionMatrixLoadVersion;
+  // Keep the currently rendered cards visible while a background refresh is
+  // in flight. Replacing them with a loading label every few seconds made
+  // live status cards visibly flicker.
+  if (!state.questionMatrix) {
+    $("matrix-summary").className = "matrix-summary empty-state";
+    $("matrix-summary").textContent = "Loading question bank matrix...";
+  }
   try {
     const payload = await localJson("/local/question-matrix");
+    if (loadVersion !== state.questionMatrixLoadVersion) return;
     state.questionMatrix = payload;
     if (payload.active_job) {
       const wasDifferentJob = state.matrixJob?.id !== payload.active_job.id;
       state.matrixJob = payload.active_job;
       renderMatrixJobStatus(payload.active_job);
-      if (["queued", "running", "stopping"].includes(payload.active_job.status) && (wasDifferentJob || !state.matrixJobTimer)) {
+      if (["queued", "running", "stopping"].includes(payload.active_job.status) && (wasDifferentJob || !state.realtimeStreams["question-matrix"])) {
         if (state.matrixJobTimer) clearTimeout(state.matrixJobTimer);
-        pollMatrixJob(payload.active_job.id);
+        watchMatrixJob(payload.active_job.id).catch(console.error);
       }
-    } else if (!state.matrixJob) {
+    } else {
+      // The server payload is authoritative. Do not retain a prior job in
+      // memory when the server reports no active job; retaining it made the
+      // page display an old completed run as if it were current.
       state.matrixJob = null;
       renderMatrixJobStatus(null);
-    } else {
-      renderMatrixJobStatus(state.matrixJob);
     }
     renderQuestionMatrix(payload);
+    const currentRun = payload.current_run;
+    const activeExternalStream = state.realtimeStreams["external-evaluation"];
+    if (currentRun?.status === "running" && activeExternalStream?.runId !== currentRun.id) {
+      watchExternalEvaluation(currentRun.id).catch(console.error);
+    } else if (currentRun?.status !== "running" && activeExternalStream) {
+      closeRunEventStream("external-evaluation");
+    }
   } catch (error) {
+    if (loadVersion !== state.questionMatrixLoadVersion) return;
     $("matrix-summary").className = "matrix-summary empty-state";
     $("matrix-summary").innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
     $("matrix-table").innerHTML = "";
@@ -2117,6 +2594,39 @@ async function pollRunToCompletion(runtime) {
   throw new Error(`Timed out waiting for persisted run ${runtime.runId}`);
 }
 
+async function streamEvalRunToCompletion(runtime) {
+  appendRunDebug("Opening persisted run EventSource", {
+    runId: runtime.runId,
+    after: runtime.lastEventIndex,
+  });
+  await streamRunEvents(runtime.runId, {
+    streamKey: "evaluation",
+    after: runtime.lastEventIndex,
+    onSnapshot: (snapshot) => {
+      updateRunDebug({ httpStatus: "SSE connected" });
+      appendRunDebug("SSE snapshot", {
+        status: snapshot.status,
+        lastSequence: snapshot.last_sequence,
+      });
+    },
+    onEvent: (envelope) => {
+      processEvalEvent(envelope.payload, runtime, "sse", envelope.sequence);
+    },
+    reconcile: async () => {
+      appendRunDebug("SSE terminal event; reconciling persisted result", {
+        after: runtime.lastEventIndex,
+      });
+      await pollRunToCompletion(runtime);
+    },
+    fallback: async () => {
+      appendRunDebug("SSE unavailable; falling back to polling", {
+        after: runtime.lastEventIndex,
+      });
+      await pollRunToCompletion(runtime);
+    },
+  });
+}
+
 async function resumeEvalRun(runId) {
   if (!runId || state.running) return;
   state.running = true;
@@ -2144,7 +2654,7 @@ async function resumeEvalRun(runId) {
     if (run.progress_json?.event) {
       processEvalEvent(run.progress_json, runtime, "progress");
     }
-    await pollRunToCompletion(runtime);
+    await streamEvalRunToCompletion(runtime);
   } catch (error) {
     appendRunDebug("Resume failed", { message: error.message, name: error.name });
     setStatus("Failed", "error");
@@ -2289,7 +2799,7 @@ async function runEval() {
     updateRunDebug({ runId: runtime.runId, httpStatus: "started" });
     appendRunDebug("Persisted run started", started);
     processEvalEvent({ event: "eval_queued", run_id: runtime.runId, scope: { corpus_ids: payload.corpus_ids, document_id: payload.document_id }, sample_limit: sampleLimit }, runtime, "start");
-    await pollRunToCompletion(runtime);
+    await streamEvalRunToCompletion(runtime);
   } catch (error) {
     appendRunDebug("Run failed", { message: error.message, name: error.name });
     if (runtime.runId) {
@@ -2493,6 +3003,11 @@ function agentEventLabel(event) {
     answer_completed: "Answer generated",
     run_completed: "Run complete",
     run_failed: "Run failed",
+    react_started: "ReAct loop started",
+    tool_call_started: "Tool call started",
+    tool_call_completed: "Tool call completed",
+    react_finish_selected: "Agent selected final answer",
+    react_completed: "ReAct loop complete",
   }[event] || event;
 }
 
@@ -2598,11 +3113,53 @@ function renderAgentLab() {
   const status = $("agent-lab-status");
   status.textContent = running ? `${running} backend${running === 1 ? "" : "s"} running` : failed ? `${failed} failed` : "Complete";
   status.className = `status-pill ${running ? "running" : failed ? "fail" : "pass"}`;
+  renderVerificationLedger();
+}
+
+function renderVerificationLedger() {
+  const runs = Object.values(state.agentLab.runs || {});
+  const run = runs[runs.length - 1];
+  const status = $("verification-ledger-status");
+  const summary = $("verification-ledger-summary");
+  const table = $("verification-ledger-table");
+  const details = $("verification-ledger-details");
+  if (!status || !summary || !table || !details) return;
+  const trace = run?.trace || {};
+  const facets = trace.verification_facets || [];
+  if (!run || !facets.length) {
+    status.textContent = "No run loaded";
+    status.className = "status-pill";
+    summary.className = "matrix-summary empty-state";
+    summary.textContent = "Run a question from the Evaluation → Live Agent Retrieval Lab to populate this page.";
+    table.innerHTML = "";
+    details.innerHTML = "";
+    return;
+  }
+  const confirmed = facets.filter((facet) => facet.status === "confirmed").length;
+  const required = facets.filter((facet) => facet.required !== false).length;
+  const gateOpen = trace.sufficient === true && confirmed === required;
+  status.textContent = gateOpen ? "Gate open" : "Gate blocked";
+  status.className = `status-pill ${gateOpen ? "pass" : "fail"}`;
+  summary.className = "matrix-summary";
+  summary.innerHTML = `<strong>${gateOpen ? "Synthesis permitted" : "Synthesis blocked"}</strong> · ${confirmed}/${required} required facets confirmed · ${escapeHtml(trace.stop_reason || "in progress")} · ${escapeHtml(run.backend || "agent")}`;
+  table.innerHTML = `<table class="matrix-table"><thead><tr><th>Facet</th><th>Requirement</th><th>Status</th><th>Evidence chunks</th><th>Missing / contradictions</th></tr></thead><tbody>${facets.map((facet) => `<tr><td>${escapeHtml(facet.facet_id)}</td><td>${escapeHtml(facet.requirement)}</td><td><span class="status-pill ${facet.status === "confirmed" ? "pass" : "fail"}">${escapeHtml(facet.status)}</span></td><td>${escapeHtml((facet.evidence_chunk_ids || []).join(", ") || "—")}</td><td>${escapeHtml([...(facet.missing || []), ...(facet.contradictions || [])].join(", ") || "—")}</td></tr>`).join("")}</tbody></table>`;
+  details.innerHTML = facets.map((facet) => `<article class="ledger-facet"><h3>${escapeHtml(facet.facet_id)} · ${escapeHtml(facet.status)}</h3>${(facet.evidence || []).length ? `<ul>${facet.evidence.map((item) => `<li><code>${escapeHtml(item.chunk_id)}</code> ${escapeHtml(item.quote || "No retained quote")}</li>`).join("")}</ul>` : '<p class="muted">No retained evidence.</p>'}${facet.confirmed_value ? `<p><strong>Confirmed value:</strong> ${escapeHtml(facet.confirmed_value)}</p>` : ""}</article>`).join("");
 }
 
 function applyAgentEvent(run, event, shouldRender = true) {
   event.receivedAt ??= performance.now();
   run.events.push(event);
+  run.toolCalls ??= [];
+  if (event.event === "tool_call_started") {
+    run.toolCalls.push({ ...event, status: "running" });
+  }
+  if (event.event === "tool_call_completed") {
+    const call = [...run.toolCalls].reverse().find((item) => item.step === event.step && item.tool === event.tool);
+    if (call) Object.assign(call, event, { status: event.status === "error" ? "failed" : "completed" });
+  }
+  if (event.event === "rag_tool_event" && event.source) {
+    applyAgentEvent(run, { ...event.source, receivedAt: event.receivedAt, toolStep: event.step }, false);
+  }
   if (event.policy) run.policy = event.policy;
   if (event.event === "plan_completed") run.plan = event.plan;
   if (event.event === "hop_started") {
@@ -2617,6 +3174,7 @@ function applyAgentEvent(run, event, shouldRender = true) {
       sufficient: event.sufficient,
       status: "completed",
     };
+    run.trace = { ...(run.trace || {}), verification_facets: event.verification_facets || run.trace?.verification_facets || [] };
   }
   if (event.event === "recovery_scheduled") {
     run.hops[event.hop_id] = { ...event, status: "scheduled", results: [] };
@@ -2655,6 +3213,7 @@ function agentRunFromJob(job) {
     trace: null,
     answer: null,
     error: snapshot.error || job?.error || null,
+    toolCalls: [],
   };
   (snapshot.events || []).forEach((rawEvent) => {
     const event = { ...rawEvent };
@@ -2670,6 +3229,7 @@ function renderAgentChatTrace(run) {
   if (!$('agent-chat-show-trace').checked) return "";
   const plan = run.plan || {};
   const hops = Object.values(run.hops || {});
+  const toolCalls = run.toolCalls || [];
   return `
     <details class="agent-chat-trace" ${run.status === "running" ? "open" : ""}>
       <summary>${run.status === "running" ? "Live retrieval trace" : "Retrieval trace"} · ${escapeHtml(agentBackendLabel(run.backend))}</summary>
@@ -2679,6 +3239,15 @@ function renderAgentChatTrace(run) {
           <ol>${plan.hops.map((hop) => `<li>${escapeHtml(hop.objective || hop.query || hop.hop_id)} <span class="model-meta">${escapeHtml(hop.strategy || "")}</span></li>`).join("")}</ol>
         </div>
       ` : '<p class="muted">Waiting for the retrieval plan…</p>'}
+      <div class="agent-chat-tool-list">
+        ${toolCalls.map((call) => `
+          <div class="agent-chat-tool ${call.status === "failed" ? "fail" : call.status === "completed" ? "pass" : ""}">
+            <strong>${escapeHtml(call.tool === "manuals_rag" ? "Manuals RAG" : "Calculator")}</strong>
+            <span>Call ${escapeHtml(call.step || "")}</span>
+            <small>${escapeHtml(call.input || call.observation || call.status || "")}</small>
+          </div>
+        `).join("") || '<div class="agent-chat-tool"><span>Preparing first Manuals RAG call…</span></div>'}
+      </div>
       <div class="agent-chat-hop-strip">
         ${hops.map((hop) => `
           <div class="agent-chat-hop ${hop.sufficient === true ? "pass" : hop.sufficient === false ? "fail" : ""}">
@@ -2700,6 +3269,27 @@ function agentUserError(message) {
   return String(message || "The request failed. No answer was generated.");
 }
 
+function agentRepairStatusLabel(request) {
+  const replay = request.latest_regression?.status;
+  if (replay === "passed") return "Fix verified by regression replay";
+  if (replay === "failed") return "Regression check failed";
+  if (replay === "blocked") return "Regression check blocked";
+  if (request.latest_fix) return "Fix recorded; regression check pending";
+  if (request.gateway_handoff_status === "failed") return "Gateway handoff failed; retry available";
+  if (request.gateway_handoff_status === "pending") return "Saved; opening Gateway repair session…";
+  if (request.gateway_handoff_status === "sent") return "Gateway repair session opened";
+  return "Saved in app database; Gateway handoff not requested";
+}
+
+const agentRepairPollTimers = new Map();
+function scheduleAgentRepairRefresh(jobId, request) {
+  clearTimeout(agentRepairPollTimers.get(jobId));
+  agentRepairPollTimers.delete(jobId);
+  if (request?.gateway_handoff_status === "pending") {
+    agentRepairPollTimers.set(jobId, setTimeout(() => loadAgentRepairRequest(jobId), 2000));
+  }
+}
+
 function renderAgentChat() {
   const node = $("agent-chat-messages");
   const turns = state.agentChat.turns;
@@ -2709,7 +3299,7 @@ function renderAgentChat() {
         <h3>What do you need to find?</h3>
         <p>Ask about setup, wiring, specifications, troubleshooting, compatibility, or procedures in the indexed manuals.</p>
         <div class="agent-chat-suggestions">
-          <button type="button" data-agent-suggestion="Which cable model connects the LJ-X8000 RS-232C port, and what is its connector orientation?">Find a cable and orientation</button>
+          <button type="button" data-agent-suggestion="What input voltage range does the CA-U5 power supply accept?">Check a power specification</button>
           <button type="button" data-agent-suggestion="Compare the key commissioning requirements for the SV2 and LJ-S8000 systems.">Compare two products</button>
           <button type="button" data-agent-suggestion="What should I check when a trigger signal error occurs?">Troubleshoot an error</button>
         </div>
@@ -2739,15 +3329,50 @@ function renderAgentChat() {
             ${answer.warnings?.length ? `<div class="warning-box">${renderList(answer.warnings)}</div>` : ""}
           ` : (!running && !error ? '<div class="warning-box">The agent completed without a grounded answer.</div>' : "")}
           ${run ? renderAgentChatTrace(run) : ""}
+          ${!running && run && !String(turn.jobId).startsWith("pending-") ? `
+            <div class="agent-repair-handoff">
+              <button type="button" class="secondary-button" data-send-agent-repair="${escapeHtml(turn.jobId)}" ${state.agentChat.repairRequests[turn.jobId]?.pending || ["pending", "sent"].includes(state.agentChat.repairRequests[turn.jobId]?.request?.gateway_handoff_status) ? "disabled" : ""}>${state.agentChat.repairRequests[turn.jobId]?.pending ? "Saving…" : state.agentChat.repairRequests[turn.jobId]?.request?.gateway_handoff_status === "failed" ? "Retry Gateway handoff" : state.agentChat.repairRequests[turn.jobId]?.request?.gateway_handoff_status === "pending" ? "Opening Gateway session…" : state.agentChat.repairRequests[turn.jobId]?.request?.gateway_handoff_status === "sent" ? "Sent for repair" : "Send for repair"}</button>
+              <small role="status">${state.agentChat.repairRequests[turn.jobId]?.error ? escapeHtml(state.agentChat.repairRequests[turn.jobId].error) : state.agentChat.repairRequests[turn.jobId]?.request ? `${escapeHtml(agentRepairStatusLabel(state.agentChat.repairRequests[turn.jobId].request))} · ${escapeHtml(state.agentChat.repairRequests[turn.jobId].request.request_id)}${state.agentChat.repairRequests[turn.jobId].request.gateway_handoff_error ? ` · ${escapeHtml(state.agentChat.repairRequests[turn.jobId].request.gateway_handoff_error)}` : ""}${state.agentChat.repairRequests[turn.jobId].request.gateway_session_key ? ` · <a href="https://${escapeHtml(window.location.hostname)}/chat/main/manuals-repair/${escapeHtml(turn.jobId)}" target="_blank" rel="noopener noreferrer">Open Gateway session</a>` : ""}` : "Send this run and its trace to a visible Gateway repair session."}</small>
+            </div>` : ""}
         </div>
       </article>`;
   }).join("");
+  node.querySelectorAll("[data-send-agent-repair]").forEach((button) => button.addEventListener("click", () => sendAgentRunForRepair(button.dataset.sendAgentRepair)));
   node.scrollTop = node.scrollHeight;
+}
+
+async function loadAgentRepairRequest(jobId) {
+  try {
+    const request = await localJson(`/local/agent-runs/repair-requests/${encodeURIComponent(jobId)}`);
+    state.agentChat.repairRequests[jobId] = { request };
+    scheduleAgentRepairRefresh(jobId, request);
+    renderAgentChat();
+  } catch (error) {
+    if (!/404/.test(String(error.message || ""))) console.error(error);
+  }
+}
+
+async function sendAgentRunForRepair(jobId) {
+  state.agentChat.repairRequests[jobId] = { pending: true };
+  renderAgentChat();
+  try {
+    const request = await localPostJson("/local/agent-runs/repair-requests", { run_id: jobId });
+    state.agentChat.repairRequests[jobId] = { request };
+    scheduleAgentRepairRefresh(jobId, request);
+  } catch (error) {
+    state.agentChat.repairRequests[jobId] = { error: error.message || "Could not save the run." };
+  }
+  renderAgentChat();
 }
 
 function hydrateAgentChatJob(job) {
   if (!job) return;
   state.agentChat.job = job;
+  state.agentChat.sessionId = job.session_id || state.agentChat.sessionId;
+  state.agentChat.memoryCount = Number(job.session_memory_count || 0);
+  $("agent-chat-memory-status").textContent = state.agentChat.memoryCount
+    ? `${state.agentChat.memoryCount} session memor${state.agentChat.memoryCount === 1 ? "y" : "ies"}`
+    : "Session memory empty";
   const run = agentRunFromJob(job);
   let turn = state.agentChat.turns.find((item) => item.jobId === job.id);
   if (!turn) {
@@ -2783,11 +3408,55 @@ async function pollAgentChatJob(jobId) {
   $("agent-chat-send").disabled = false;
 }
 
+function applyAgentJobEnvelope(job, envelope) {
+  const payload = envelope.payload || {};
+  if (envelope.phase === "job_started") job.status = "running";
+  if (isTerminalRunEnvelope(envelope)) job.status = envelope.status;
+  const backend = payload.backend;
+  const sourceEvent = payload.source;
+  if (backend && job.runs?.[backend]) {
+    const run = job.runs[backend];
+    if (envelope.phase === "backend_started") run.status = "running";
+    if (sourceEvent) {
+      run.events = [...(run.events || []), sourceEvent];
+      if (sourceEvent.event === "run_completed") run.status = "completed";
+      if (sourceEvent.event === "run_failed") {
+        run.status = "failed";
+        run.error = sourceEvent.error;
+      }
+    }
+  }
+}
+
+function watchAgentChatJob(jobId) {
+  if (state.agentChat.timer) clearTimeout(state.agentChat.timer);
+  state.agentChat.timer = null;
+  return streamRunEvents(jobId, {
+    streamKey: "agent-chat",
+    onEvent: (envelope) => {
+      if (!state.agentChat.job || state.agentChat.job.id !== jobId) return;
+      applyAgentJobEnvelope(state.agentChat.job, envelope);
+      hydrateAgentChatJob(state.agentChat.job);
+    },
+    reconcile: async () => hydrateAgentChatJob(
+      await localJson(`/local/agent-runs/jobs/${encodeURIComponent(jobId)}`),
+    ),
+    fallback: async () => pollAgentChatJob(jobId),
+  });
+}
+
 async function loadAgentChatJob() {
   const payload = await localJson("/local/agent-chat/current");
-  if (!payload.job) return;
+  if (!payload.job) {
+    if (!state.agentChat.sessionId) {
+      const sessionPayload = await localPostJson("/local/agent-chat/session", { action: "new" });
+      state.agentChat.sessionId = sessionPayload.session.id;
+    }
+    return;
+  }
   hydrateAgentChatJob(payload.job);
-  if (["queued", "running"].includes(payload.job.status)) await pollAgentChatJob(payload.job.id);
+  if (!["queued", "running"].includes(payload.job.status)) loadAgentRepairRequest(payload.job.id).catch(console.error);
+  if (["queued", "running"].includes(payload.job.status)) watchAgentChatJob(payload.job.id).catch(console.error);
 }
 
 async function sendAgentChatMessage() {
@@ -2805,12 +3474,15 @@ async function sendAgentChatMessage() {
       query,
       corpus_ids: splitList($("agent-chat-corpus").value || DEFAULT_CORPUS),
       backends: [$("agent-chat-backend").value],
-      max_retrieval_hops: Math.max(1, Math.min(8, Number($("agent-chat-max-hops").value || 4))),
+      max_retrieval_hops: Math.max(1, Math.min(8, Number($("agent-chat-max-hops").value || 6))),
+      max_tool_calls: Math.max(1, Math.min(6, Number($("agent-chat-max-tools").value || 4))),
+      session_id: state.agentChat.sessionId,
+      memory_enabled: $("agent-chat-memory-enabled").checked,
     });
     const pending = state.agentChat.turns.find((item) => item.jobId === pendingId);
     if (pending) pending.jobId = job.id;
     hydrateAgentChatJob(job);
-    await pollAgentChatJob(job.id);
+    await watchAgentChatJob(job.id);
   } catch (error) {
     const pending = state.agentChat.turns.find((item) => item.jobId === pendingId);
     if (pending) {
@@ -2833,11 +3505,15 @@ function setupAgentChatSuggestions() {
   });
 }
 
-function resetAgentChat() {
+async function resetAgentChat() {
   if (state.agentChat.timer) clearTimeout(state.agentChat.timer);
   state.agentChat.timer = null;
   state.agentChat.turns = [];
   state.agentChat.job = null;
+  const payload = await localPostJson("/local/agent-chat/session", { action: "new" });
+  state.agentChat.sessionId = payload.session.id;
+  state.agentChat.memoryCount = 0;
+  $("agent-chat-memory-status").textContent = "Session memory empty";
   $("agent-chat-send").disabled = false;
   $("agent-chat-status").textContent = "Ready";
   $("agent-chat-status").className = "status-pill";
@@ -2845,9 +3521,22 @@ function resetAgentChat() {
   $("agent-chat-query").focus();
 }
 
+async function clearAgentChatMemory() {
+  if (!state.agentChat.sessionId) await resetAgentChat();
+  const payload = await localPostJson("/local/agent-chat/session", {
+    action: "clear_memory",
+    session_id: state.agentChat.sessionId,
+  });
+  state.agentChat.memoryCount = (payload.session.memory || []).length;
+  $("agent-chat-memory-status").textContent = "Session memory empty";
+}
+
 function hydrateAgentLiveJob(job) {
   if (!job) return;
   state.agentLab.job = job;
+  if (["queued", "running"].includes(job.status) && $("agent-results-disclosure")) {
+    $("agent-results-disclosure").open = true;
+  }
   const nowEpoch = Date.now() / 1000;
   const startedEpoch = Number(job.started_at_epoch || nowEpoch);
   const startedAt = performance.now() - Math.max(0, nowEpoch - startedEpoch) * 1000;
@@ -2880,7 +3569,7 @@ function hydrateAgentLiveJob(job) {
     }
   });
   $("agent-query").value = job.query || $("agent-query").value;
-  $("agent-corpus").value = (job.corpus_ids || []).join(", ") || $("agent-corpus").value;
+  $("agent-corpus").value = String((job.corpus_ids || [])[0] || $("agent-corpus").value);
   $("agent-max-hops").value = job.max_retrieval_hops || $("agent-max-hops").value;
   $("run-agent-test").disabled = ["queued", "running"].includes(job.status);
   renderAgentLab();
@@ -2901,12 +3590,39 @@ async function pollAgentLiveJob(jobId) {
   $("run-agent-test").disabled = false;
 }
 
+function watchAgentLiveJob(jobId) {
+  if (state.agentLab.timer) clearTimeout(state.agentLab.timer);
+  state.agentLab.timer = null;
+  return streamRunEvents(jobId, {
+    streamKey: "agent-lab",
+    onEvent: (envelope) => {
+      const job = state.agentLab.job;
+      if (!job || job.id !== jobId) return;
+      applyAgentJobEnvelope(job, envelope);
+      const backend = envelope.payload?.backend;
+      const sourceEvent = envelope.payload?.source;
+      if (backend && sourceEvent && state.agentLab.runs[backend]) {
+        const event = { ...sourceEvent, receivedAt: performance.now() };
+        applyAgentEvent(state.agentLab.runs[backend], event, false);
+        renderAgentLab();
+      } else if (envelope.phase === "job_started") {
+        $("agent-lab-status").textContent = "Running · live event stream";
+        $("agent-lab-status").className = "status-pill running";
+      }
+    },
+    reconcile: async () => hydrateAgentLiveJob(
+      await localJson(`/local/agent-runs/jobs/${encodeURIComponent(jobId)}`),
+    ),
+    fallback: async () => pollAgentLiveJob(jobId),
+  });
+}
+
 async function loadAgentLiveJob() {
   const payload = await localJson("/local/agent-runs/current");
   if (!payload.job) return;
   hydrateAgentLiveJob(payload.job);
   if (["queued", "running"].includes(payload.job.status)) {
-    await pollAgentLiveJob(payload.job.id);
+    watchAgentLiveJob(payload.job.id).catch(console.error);
   }
 }
 
@@ -2937,10 +3653,10 @@ async function runAgentTest() {
     query,
     corpus_ids: splitList($("agent-corpus").value || DEFAULT_CORPUS),
     backends,
-    max_retrieval_hops: Math.max(1, Math.min(8, Number($("agent-max-hops").value || 4))),
+    max_retrieval_hops: Math.max(1, Math.min(8, Number($("agent-max-hops").value || 6))),
   });
   hydrateAgentLiveJob(job);
-  await pollAgentLiveJob(job.id);
+  await watchAgentLiveJob(job.id);
 }
 
 const AGENT_MATRIX_LAYERS = [
@@ -2958,8 +3674,170 @@ function agentMatrixCell(result, layer) {
   return backends.map(([backend, label]) => {
     const cell = result?.[backend]?.agent_evaluation?.cells?.[layer];
     const status = cell?.status || "blank";
-    return `<span class="matrix-cell ${escapeHtml(status)}" title="${escapeHtml(cell?.detail || `${label} not evaluated`)}">${label} ${escapeHtml(cell?.label || "—")}</span>`;
+    const checkpoint = result?.artifact_state === "checkpoint";
+    const finalStatus = status === "provisional" && ["pass", "fail"].includes(cell?.final_status) ? cell.final_status : "";
+    const displayStatus = checkpoint && ["pass", "fail"].includes(status)
+      ? `provisional provisional-${status}`
+      : `${status}${finalStatus ? ` provisional-${finalStatus}` : ""}`;
+    const value = cell?.label || (status === "provisional" ? "LIVE" : "—");
+    const displayValue = checkpoint && ["pass", "fail"].includes(status) ? `${value}*` : value;
+    const provenance = checkpoint
+      ? `Prior partial checkpoint ${result?.artifact_run_id || ""}; not terminal acceptance. `
+      : "";
+    return `<span class="matrix-cell ${escapeHtml(displayStatus)}" data-agent-matrix-backend="${backend}" data-agent-matrix-layer="${escapeHtml(layer)}" title="${escapeHtml(`${provenance}${cell?.detail || `${label} not evaluated`}`)}" aria-label="${escapeHtml(`${label} ${displayValue}`)}">${label} ${escapeHtml(displayValue)}</span>`;
   }).join(" ");
+}
+
+function ensureAgentMatrixResult(row, backend) {
+  row.result ||= {};
+  row.result[backend] ||= {};
+  row.result[backend].agent_evaluation ||= { passed: false, cells: {} };
+  row.result[backend].agent_evaluation.cells ||= {};
+  return row.result[backend];
+}
+
+function applyAgentMatrixLiveCell(event) {
+  const row = (state.agentMatrix.payload?.rows || []).find((item) => item.case_id === event.case_id);
+  if (!row || !["langgraph", "llamaindex"].includes(event.backend)) return;
+  const result = ensureAgentMatrixResult(row, event.backend);
+  result.agent_evaluation.cells[event.layer] = { ...event.cell };
+  if (event.answer) result.answer = event.answer;
+  if (event.trace) result.trace = event.trace;
+  if (event.elapsed_ms != null) result.elapsed_ms = event.elapsed_ms;
+  if (event.passed != null) result.agent_evaluation.passed = Boolean(event.passed);
+
+  const rowElement = Array.from(document.querySelectorAll("[data-agent-matrix-case]")).find((node) => node.dataset.agentMatrixCase === event.case_id);
+  const cellElement = rowElement?.querySelector(`[data-agent-matrix-backend="${event.backend}"][data-agent-matrix-layer="${event.layer}"]`);
+  if (cellElement) {
+    const backendLabel = event.backend === "langgraph" ? "LG" : "LI";
+    const status = event.cell?.status || "blank";
+    cellElement.className = `matrix-cell ${matrixCellClass(event.cell)}`;
+    cellElement.textContent = `${backendLabel} ${event.cell?.label || (status === "provisional" ? "LIVE" : "—")}`;
+    cellElement.title = event.cell?.detail || `${backendLabel} not evaluated`;
+    cellElement.setAttribute("aria-label", `${backendLabel} ${event.cell?.label || status}`);
+  }
+  if (state.agentMatrix.selectedCaseId === event.case_id) renderAgentMatrixDetail();
+}
+
+function applyAgentMatrixControllerStage(event) {
+  const row = (state.agentMatrix.payload?.rows || []).find((item) => item.case_id === event.case_id);
+  if (!row) return;
+  const stage = String(event.controller_stage || event.stage || "running").toLowerCase();
+  const labels = {
+    planning: "PLAN",
+    retrieving: "RETRIEVE",
+    verification: "VERIFY",
+    synthesis: "ANSWER",
+    running: "LIVE",
+  };
+  const details = {
+    planning: "Controller is planning the evidence graph.",
+    retrieving: "Controller is retrieving candidate evidence.",
+    verification: "Controller is checking evidence sufficiency and dependencies.",
+    synthesis: "Controller is synthesizing the grounded answer.",
+    running: "Controller is running this question.",
+  };
+  const activeLayer = {
+    planning: "tool_selection",
+    retrieving: "candidate_recall",
+    verification: "evidence_sufficiency",
+    synthesis: "grounded_answer",
+  }[stage] || "latency_token_cost";
+  for (const backend of ["langgraph", "llamaindex"]) {
+    const result = ensureAgentMatrixResult(row, backend);
+    for (const [layer] of AGENT_MATRIX_LAYERS) {
+      const current = result.agent_evaluation.cells[layer];
+      if (["pass", "fail"].includes(current?.status)) continue;
+      result.agent_evaluation.cells[layer] = {
+        status: "provisional",
+        label: layer === activeLayer ? labels[stage] || "LIVE" : "WAIT",
+        detail: layer === activeLayer ? details[stage] : `Waiting for controller stage: ${stage}.`,
+      };
+    }
+  }
+  renderAgentMatrix(state.agentMatrix.payload);
+}
+
+function mergeAgentMatrixJobSnapshot(job) {
+  const payload = state.agentMatrix.payload;
+  if (!payload) return;
+  for (const [caseId, result] of Object.entries(job.live_results || {})) {
+    const row = (payload.rows || []).find((item) => item.case_id === caseId);
+    if (row) {
+      const normalized = {};
+      for (const backend of ["langgraph", "llamaindex"]) {
+        const backendResult = result?.[backend];
+        if (!backendResult) continue;
+        normalized[backend] = backendResult.agent_evaluation
+          ? backendResult
+          : { agent_evaluation: backendResult };
+      }
+      row.result = { ...(row.result || {}), ...normalized };
+    }
+  }
+  if (!["queued", "running"].includes(job.status)) return;
+  const pendingRow = (payload.rows || []).find((row) => row.case_id === job.current_case_id)
+    || (payload.rows || [])[Math.max(0, Number(job.completed_questions || 0))];
+  if (!pendingRow) return;
+  for (const backend of ["langgraph", "llamaindex"]) {
+    const result = ensureAgentMatrixResult(pendingRow, backend);
+    for (const [layer, label] of AGENT_MATRIX_LAYERS) {
+      result.agent_evaluation.cells[layer] ||= {
+        status: "provisional",
+        label: "—",
+        detail: `${label} has not started for this question.`,
+      };
+    }
+  }
+  const currentStage = job.current_stage || (job.current_case_id ? "planning" : null);
+  if (currentStage && pendingRow.case_id === job.current_case_id) {
+    applyAgentMatrixControllerStage({ case_id: pendingRow.case_id, controller_stage: currentStage });
+  }
+}
+
+async function replayAgentMatrixFixture() {
+  const replayVersion = ++state.agentMatrix.replayVersion;
+  const fixtureMode = new URLSearchParams(window.location.search).get("evaluationFixture") || "replay";
+  const button = $("replay-agent-matrix-fixture");
+  button.disabled = true;
+  $("agent-matrix-status").textContent = "Loading fixture";
+  $("agent-matrix-status").className = "status-pill running";
+  try {
+    const fixture = await localJson(EVALUATION_REALTIME_FIXTURE);
+    if (fixture.question_summary) {
+      renderMatrixSummary(fixture.question_summary, Number(fixture.question_rows || 1));
+      $("matrix-run-id").textContent = "Fixture-backed question matrix · preserved stage progress bars";
+    }
+    state.agentMatrix.selectedCaseId = fixture.payload?.rows?.[0]?.case_id || null;
+    renderAgentMatrix(structuredClone(fixture.payload));
+    if (new URLSearchParams(window.location.search).get("focus") === "agent-matrix") {
+      $("agent-matrix-workspace").scrollIntoView({ block: "start" });
+    }
+    for (const event of fixture.events || []) {
+      if (fixtureMode === "provisional" && Number(event.sequence) > 14) break;
+      await sleep(Math.max(0, Number(event.delay_ms || 0)));
+      if (replayVersion !== state.agentMatrix.replayVersion) return;
+      applyAgentMatrixLiveCell(event);
+      $("agent-matrix-status").textContent = `${event.sequence}/${fixture.events.length} · ${event.case_id} · ${event.backend} · ${event.layer}`;
+    }
+    if (fixtureMode === "provisional") {
+      $("agent-matrix-status").textContent = "Fixture paused · 14 provisional cells";
+      $("agent-matrix-workspace").scrollIntoView({ block: "start" });
+      return;
+    }
+    if (fixture.final_summary) state.agentMatrix.payload.summary = fixture.final_summary;
+    renderAgentMatrix(state.agentMatrix.payload);
+    if (new URLSearchParams(window.location.search).get("focus") === "agent-matrix") {
+      $("agent-matrix-workspace").scrollIntoView({ block: "start" });
+    }
+    $("agent-matrix-status").textContent = "Fixture complete";
+    $("agent-matrix-status").className = "status-pill pass";
+  } catch (error) {
+    $("agent-matrix-status").textContent = `Fixture failed: ${error.message}`;
+    $("agent-matrix-status").className = "status-pill fail";
+  } finally {
+    if (replayVersion === state.agentMatrix.replayVersion) button.disabled = false;
+  }
 }
 
 function renderAgentMatrix(payload) {
@@ -2968,12 +3846,36 @@ function renderAgentMatrix(payload) {
   const rows = payload.rows || [];
   const summary = payload.summary || {};
   const categoryCounts = payload.category_counts || {};
+  const checkpointRows = rows.filter((row) => row.result?.artifact_state === "checkpoint").length;
+  if (rows.length) $("agent-matrix-limit").value = rows.length;
+  const terminalRows = rows.filter((row) => {
+    const result = row.result || {};
+    if (result.artifact_state === "checkpoint") return false;
+    return ["langgraph", "llamaindex"].every((backend) =>
+      AGENT_MATRIX_LAYERS.every(([layer]) => ["pass", "fail"].includes(result?.[backend]?.agent_evaluation?.cells?.[layer]?.status)),
+    );
+  }).length;
+  if (!payload.active_job && rows.length) {
+    const status = $("agent-matrix-status");
+    const latestJob = payload.latest_job;
+    if (latestJob?.status === "failed") {
+      status.textContent = [
+        "Failed",
+        `${Number(latestJob.completed_questions || 0)}/${Number(latestJob.limit || rows.length)}`,
+        latestJob.exit_code == null ? "" : `exit ${latestJob.exit_code}`,
+      ].filter(Boolean).join(" · ");
+      status.className = "status-pill fail";
+    } else {
+      status.textContent = terminalRows === rows.length ? `Complete · ${terminalRows}/${rows.length}` : `Results · ${terminalRows}/${rows.length} terminal`;
+      status.className = `status-pill ${terminalRows === rows.length ? "pass" : "idle"}`;
+    }
+  }
   $("agent-matrix-summary").className = "matrix-summary";
   $("agent-matrix-summary").innerHTML = `
     <article class="matrix-stat"><span>Questions</span><strong>${rows.length}</strong><small>${escapeHtml(payload.dataset || "")}</small></article>
     <article class="matrix-stat"><span>LangGraph passed</span><strong>${escapeHtml(summary.langgraph?.agent_matrix_passed ?? "—")}</strong><small>complete agent rows</small></article>
     <article class="matrix-stat"><span>LlamaIndex passed</span><strong>${escapeHtml(summary.llamaindex?.agent_matrix_passed ?? "—")}</strong><small>complete agent rows</small></article>
-    <article class="matrix-stat"><span>Coverage</span><strong>${Object.keys(categoryCounts).length || "—"}</strong><small>${escapeHtml(Object.entries(categoryCounts).map(([key, value]) => `${key}: ${value}`).join(" · ") || "categories pending")}</small></article>
+    <article class="matrix-stat"><span>Coverage</span><strong>${Object.keys(categoryCounts).length || "—"}</strong><small>${escapeHtml(Object.entries(categoryCounts).map(([key, value]) => `${key}: ${value}`).join(" · ") || "categories pending")}${checkpointRows ? `<br>${checkpointRows} prior checkpoint row(s) marked *; visible but excluded from terminal acceptance` : ""}</small></article>
   `;
   if (!rows.length) {
     $("agent-matrix-table").innerHTML = '<div class="empty-state">The selected dataset has no questions.</div>';
@@ -2986,7 +3888,7 @@ function renderAgentMatrix(payload) {
       <tbody>${rows.map((row) => `
         <tr class="clickable${row.case_id === state.agentMatrix.selectedCaseId ? " selected-row" : ""}" data-agent-matrix-case="${escapeHtml(row.case_id)}">
           <td>${row.number}</td>
-          <td><span class="status-pill">${escapeHtml(row.agent_case_category)}</span><small>${escapeHtml(row.expected_graph_mode)}</small></td>
+          <td><span class="status-pill">${escapeHtml(row.agent_case_category)}</span><small>${escapeHtml(row.expected_graph_mode)}${row.result?.artifact_state === "checkpoint" ? " · prior checkpoint" : ""}</small></td>
           <td class="matrix-text-cell"><strong>${escapeHtml(row.question)}</strong><small>${escapeHtml(row.retrieval_task)} · ${row.expected_evidence_count} evidence target(s) · ${row.expected_document_count} document(s)</small></td>
           ${AGENT_MATRIX_LAYERS.map(([key]) => `<td>${agentMatrixCell(row.result, key)}</td>`).join("")}
         </tr>
@@ -3014,9 +3916,12 @@ function renderAgentMatrixDetail() {
       <p class="muted">${escapeHtml(row.agent_case_category)} · expected ${escapeHtml(row.expected_graph_mode || "unspecified")} evidence graph</p>
       ${["langgraph", "llamaindex"].map((backend) => {
         const result = row.result[backend] || {};
+        const facets = result.trace?.verification_facets || [];
+        const facetSourceRows = facets.flatMap((facet) => (facet.evidence || []).map((source) => ({ facet, source })));
         return `<details open><summary><strong>${escapeHtml(backend)}</strong> · ${result.agent_evaluation?.passed ? "PASS" : "FAIL"} · ${Number(result.elapsed_ms || 0).toFixed(0)} ms</summary>
           <p>${escapeHtml(result.answer?.answer || "No answer")}</p>
-          <dl class="agent-hop-meta">${AGENT_MATRIX_LAYERS.map(([key, label]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(result.agent_evaluation?.cells?.[key]?.detail || "Not scored")}</dd></div>`).join("")}</dl>
+          <dl class="agent-matrix-stage-details">${AGENT_MATRIX_LAYERS.map(([key, label]) => `<div><dt>${escapeHtml(label)}</dt><dd>${escapeHtml(result.agent_evaluation?.cells?.[key]?.detail || "Not scored")}</dd></div>`).join("")}</dl>
+          ${facets.length ? `<h4>Claim evidence and PDF source pages</h4><table><thead><tr><th>Claim</th><th>Status</th><th>Source</th><th>Page</th><th>Quote</th></tr></thead><tbody>${facetSourceRows.length ? facetSourceRows.map(({ facet, source }) => { const pages = source.pages || []; const links = pages.map((page) => `<a href="${escapeHtml(`/local/source-page?document_id=${encodeURIComponent(source.document_id || "")}&page=${encodeURIComponent(page)}&source_filename=${encodeURIComponent(source.source_filename || "")}`)}" target="_blank" rel="noopener">p. ${escapeHtml(page)}</a>`).join(", "); return `<tr><td>${escapeHtml(facet.requirement)}</td><td>${escapeHtml(facet.status)}</td><td>${escapeHtml(source.source_filename || source.title || source.document_id || "")}</td><td>${links || "—"}</td><td>${escapeHtml(source.quote || "")}</td></tr>`; }).join("") : `<tr><td colspan="5">No confirmed source rows recorded for this facet.</td></tr>`}</tbody></table>` : ""}
           <details><summary>Trace JSON</summary><pre>${escapeHtml(JSON.stringify(result.trace || {}, null, 2))}</pre></details>
         </details>`;
       }).join("")}
@@ -3025,7 +3930,22 @@ function renderAgentMatrixDetail() {
 
 async function loadAgentMatrix() {
   try {
-    renderAgentMatrix(await localJson("/local/agent-matrix"));
+    const payload = await localJson("/local/agent-matrix");
+    renderAgentMatrix(payload);
+    updateProductionReadinessAgentProgress(payload.active_job || payload.latest_job, payload);
+    if (payload.active_job && ["queued", "running"].includes(payload.active_job.status)) {
+      $("agent-matrix-workspace").open = true;
+      state.agentMatrix.job = payload.active_job;
+      mergeAgentMatrixJobSnapshot(payload.active_job);
+      renderAgentMatrix(state.agentMatrix.payload);
+      $("agent-matrix-status").textContent = [
+        payload.active_job.status,
+        `${Number(payload.active_job.completed_questions || 0)}/${Number(payload.active_job.limit || 0)}`,
+        payload.active_job.current_case_id,
+      ].filter(Boolean).join(" · ");
+      $("agent-matrix-status").className = "status-pill running";
+      if (!state.realtimeStreams["agent-matrix"]) watchAgentMatrixJob(payload.active_job.id).catch(console.error);
+    }
   } catch (error) {
     $("agent-matrix-summary").className = "matrix-summary empty-state";
     $("agent-matrix-summary").innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
@@ -3036,6 +3956,9 @@ async function pollAgentMatrixJob(jobId) {
   if (state.agentMatrix.timer) clearTimeout(state.agentMatrix.timer);
   const job = await localJson(`/local/agent-matrix/jobs/${encodeURIComponent(jobId)}`);
   state.agentMatrix.job = job;
+  mergeAgentMatrixJobSnapshot(job);
+  updateProductionReadinessAgentProgress(job);
+  if (state.agentMatrix.payload) renderAgentMatrix(state.agentMatrix.payload);
   const status = $("agent-matrix-status");
   status.textContent = [job.status, `${job.completed_questions}/${job.limit}`, job.current_case_id].filter(Boolean).join(" · ");
   status.className = `status-pill ${job.status === "completed" ? "pass" : job.status === "failed" ? "fail" : "running"}`;
@@ -3047,17 +3970,176 @@ async function pollAgentMatrixJob(jobId) {
   await loadAgentMatrix();
 }
 
+function applyAgentMatrixEnvelope(envelope) {
+  const job = state.agentMatrix.job;
+  if (!job || job.id !== envelope.run_id) return;
+  const event = envelope.payload || {};
+  job.status = envelope.status || job.status;
+  if (event.completed_questions != null) {
+    job.completed_questions = Number(event.completed_questions || 0);
+  }
+  if (event.total_questions != null) {
+    job.limit = Number(event.total_questions || job.limit || 0);
+  }
+  if (event.current_case_id) job.current_case_id = event.current_case_id;
+  if (event.case_id) {
+    job.current_case_id = event.case_id;
+    job.completed_questions = Number(event.question_number || job.completed_questions || 0);
+  }
+  if (event.case_id && ["agent_case_started", "answer_started"].includes(envelope.phase)) {
+    job.current_stage = envelope.phase === "agent_case_started" ? "planning" : "synthesis";
+    applyAgentMatrixControllerStage({
+      case_id: event.case_id,
+      controller_stage: envelope.phase === "agent_case_started" ? "planning" : "synthesis",
+    });
+  }
+  if (envelope.phase === "controller_stage" && event.case_id) {
+    const stageName = String(event.stage || "").toLowerCase();
+    const controllerStage = stageName.includes("plan") ? "planning"
+      : stageName.includes("hop_started") || stageName.includes("recovery") ? "retrieving"
+      : stageName.includes("claim_verified") || stageName.includes("hop_completed") ? "verification"
+      : stageName.includes("retrieval_completed") ? "synthesis"
+      : "running";
+    job.current_stage = controllerStage;
+    applyAgentMatrixControllerStage({
+      case_id: event.case_id,
+      backend: event.backend,
+      controller_stage: controllerStage,
+    });
+  }
+  if (envelope.phase === "agent_case_completed" && event.case_id) {
+    for (const backend of ["langgraph", "llamaindex"]) {
+      const result = event[backend] || {};
+      const evaluation = result.agent_evaluation || result;
+      for (const [layer] of AGENT_MATRIX_LAYERS) {
+        const cell = evaluation.cells?.[layer];
+        if (!cell) continue;
+        applyAgentMatrixLiveCell({
+          case_id: event.case_id,
+          backend,
+          layer,
+          cell: {
+            ...cell,
+            status: "provisional",
+            final_status: ["pass", "fail"].includes(cell.status) ? cell.status : undefined,
+            label: ["pass", "fail"].includes(cell.status) ? `${cell.status.toUpperCase()}*` : "LIVE",
+            detail: `${cell.detail || cell.label || layer} · provisional until terminal reconciliation`,
+          },
+          answer: result.answer,
+          trace: result.trace,
+          elapsed_ms: result.elapsed_ms,
+          passed: evaluation.passed,
+        });
+      }
+    }
+  }
+  const status = $("agent-matrix-status");
+  const activeStage = job.current_stage || (job.current_case_id ? "planning" : "starting");
+  status.textContent = [job.status, `${job.completed_questions}/${job.limit}`, activeStage, job.current_case_id, "live"].filter(Boolean).join(" · ");
+  status.className = "status-pill running";
+  updateProductionReadinessAgentProgress(job);
+  if (envelope.phase === "agent_matrix_progress") loadAgentMatrix().catch(console.error);
+}
+
+function watchAgentMatrixJob(jobId) {
+  if (state.agentMatrix.timer) clearTimeout(state.agentMatrix.timer);
+  state.agentMatrix.timer = null;
+  return streamRunEvents(jobId, {
+    streamKey: "agent-matrix",
+    onEvent: applyAgentMatrixEnvelope,
+    reconcile: async () => {
+      state.agentMatrix.job = await localJson(`/local/agent-matrix/jobs/${encodeURIComponent(jobId)}`);
+      $("run-agent-matrix").disabled = false;
+      await loadAgentMatrix();
+      $("agent-matrix-status").textContent = state.agentMatrix.job.status;
+      $("agent-matrix-status").className = `status-pill ${state.agentMatrix.job.status === "completed" ? "pass" : "fail"}`;
+    },
+    fallback: async () => pollAgentMatrixJob(jobId),
+  });
+}
+
 async function runAgentMatrix() {
+  state.agentMatrix.replayVersion += 1;
+  $("agent-matrix-workspace").open = true;
   $("run-agent-matrix").disabled = true;
   const job = await localPostJson("/local/agent-matrix/run", {
     dataset: $("agent-matrix-dataset").value.trim(),
     limit: Number($("agent-matrix-limit").value || 10),
-    max_hops: Number($("agent-matrix-hops").value || 4),
+    max_hops: Number($("agent-matrix-hops").value || 6),
     corpus_id: $("agent-matrix-corpus").value.trim() || DEFAULT_CORPUS,
     no_llm: $("agent-matrix-no-llm").checked,
   });
   state.agentMatrix.job = job;
-  await pollAgentMatrixJob(job.id);
+  await watchAgentMatrixJob(job.id);
+}
+
+function renderResearchAgentMatrix(payload) {
+  const report = payload.report;
+  const summary = report?.summary;
+  const status = $("research-agent-matrix-status");
+  const rows = report?.records || [];
+  if (!report) {
+    status.textContent = payload.active_job ? payload.active_job.status : "Not run";
+    status.className = `status-pill ${payload.active_job ? "running" : "idle"}`;
+    $("research-agent-matrix-summary").className = "matrix-summary empty-state";
+    $("research-agent-matrix-summary").textContent = "No research-agent evaluation artifact loaded. Run the matrix to generate one.";
+    $("research-agent-matrix-table").innerHTML = "";
+    return;
+  }
+  const reportStatus = report.status || "incomplete";
+  const reportLayer = report.layer || "all";
+  const expectedCases = reportLayer === "all" ? 21 : (summary?.total || 0);
+  const acceptanceOpen = reportStatus === "passed"
+    && reportLayer === "all"
+    && (summary?.total || 0) === expectedCases
+    && (summary?.failed || 0) === 0
+    && (summary?.not_run || 0) === 0;
+  status.textContent = `${reportStatus} · ${summary?.passed || 0}/${summary?.total || 0} passed${reportLayer === "all" ? "" : ` · ${reportLayer}`}`;
+  status.className = `status-pill ${reportStatus === "failed" ? "fail" : acceptanceOpen ? "pass" : "running"}`;
+  $("research-agent-matrix-summary").className = "matrix-summary";
+  $("research-agent-matrix-summary").innerHTML = `
+    <article class="matrix-stat"><span>Total cases</span><strong>${summary?.total || 0}</strong><small>frozen SHA ${escapeHtml(String(report.dataset_sha256 || "").slice(0, 12))}…</small></article>
+    <article class="matrix-stat"><span>Controller passed</span><strong>${summary?.passed || 0}</strong><small>${summary?.failed || 0} failed</small></article>
+    <article class="matrix-stat"><span>Live not run</span><strong>${summary?.not_run || 0}</strong><small>not counted as passes</small></article>
+    <article class="matrix-stat"><span>Acceptance gate</span><strong>${acceptanceOpen ? "OPEN" : "CLOSED"}</strong><small>${reportLayer === "all" ? "all cases must be verified" : `scope: ${escapeHtml(reportLayer)}`}</small></article>`;
+  $("research-agent-matrix-table").innerHTML = `<table class="matrix-grid agent-matrix-grid"><thead><tr><th>Case</th><th>Layer</th><th>Category</th><th>Status</th><th>Observed / failure</th></tr></thead><tbody>${rows.map((row) => {
+    const detail = row.failures?.join(", ") || row.reason || `${row.observed?.rag_call_count ?? "—"} RAG calls · ${row.observed?.distinct_rag_queries ?? "—"} distinct queries`;
+    return `<tr><td><strong>${escapeHtml(row.case_id)}</strong><small>${escapeHtml(row.title || "")}</small></td><td>${escapeHtml(row.layer || "")}</td><td>${escapeHtml(row.category || "")}</td><td><span class="status-pill ${row.status === "pass" ? "pass" : row.status === "fail" ? "fail" : "idle"}">${escapeHtml(row.status || "unknown")}</span></td><td class="matrix-text-cell">${escapeHtml(detail)}</td></tr>`;
+  }).join("")}</tbody></table>`;
+}
+
+async function loadResearchAgentMatrix() {
+  const payload = await localJson("/local/research-agent-matrix");
+  renderResearchAgentMatrix(payload);
+  if (payload.active_job && ["queued", "running"].includes(payload.active_job.status)) {
+    $("research-agent-matrix-status").textContent = payload.active_job.status;
+    $("research-agent-matrix-status").className = "status-pill running";
+    setTimeout(() => loadResearchAgentMatrix().catch(console.error), MATRIX_JOB_POLL_MS);
+  }
+}
+
+async function runResearchAgentMatrix() {
+  $("research-agent-matrix-workspace").open = true;
+  $("run-research-agent-matrix").disabled = true;
+  $("research-agent-matrix-status").textContent = "queued";
+  $("research-agent-matrix-status").className = "status-pill running";
+  try {
+    const job = await localPostJson("/local/research-agent-matrix/run", { layer: $("research-agent-matrix-layer").value });
+    const poll = async () => {
+      const current = await localJson(`/local/research-agent-matrix/jobs/${encodeURIComponent(job.id)}`);
+      if (["queued", "running"].includes(current.status)) {
+        setTimeout(() => poll().catch(console.error), MATRIX_JOB_POLL_MS);
+        return;
+      }
+      await loadResearchAgentMatrix();
+      $("run-research-agent-matrix").disabled = false;
+    };
+    await poll();
+  } catch (error) {
+    $("research-agent-matrix-status").textContent = error.message;
+    $("research-agent-matrix-status").className = "status-pill fail";
+    $("run-research-agent-matrix").disabled = false;
+  }
 }
 
 async function loadHistory() {
@@ -3094,16 +4176,14 @@ async function loadHistory() {
 async function recoverAfterPageReturn() {
   if (document.visibilityState && document.visibilityState !== "visible") return;
   try {
+    await loadProductionReadiness();
     const activeTab = document.querySelector(".tab.active")?.dataset.tab;
-    if (activeTab === "matrix") {
-      await loadQuestionMatrix();
-    }
-    if (activeTab === "agent-lab") {
-      await Promise.all([loadAgentMatrix(), loadAgentLiveJob()]);
+    if (activeTab === "evaluation") {
+      await Promise.all([loadQuestionMatrix(), loadAgentMatrix(), loadAgentLiveJob()]);
     }
     if (activeTab === "agent-chat") await loadAgentChatJob();
     if (activeTab === "ingestion") {
-      await loadIngestionStatus();
+      await maybePollIngestion();
     }
     if (activeTab === "history") {
       await loadHistory();
@@ -3281,6 +4361,7 @@ function bindIngestionInteractions() {
   document.querySelectorAll("[data-ingestion-run]").forEach((button) => {
     button.addEventListener("click", () => {
       state.ingestion.selectedRunId = button.dataset.ingestionRun;
+      state.ingestion.followProgress = true;
       const run = (state.ingestion.payload?.recent_runs || []).find((item) => String(item.run_id) === state.ingestion.selectedRunId);
       const steps = run?.steps || [];
       state.ingestion.selectedStepKey = (steps.find((step) => step.status === "running" || step.status === "failed") || steps[0])?.step_key || null;
@@ -3290,6 +4371,7 @@ function bindIngestionInteractions() {
   document.querySelectorAll("[data-ingestion-step]").forEach((button) => {
     button.addEventListener("click", () => {
       state.ingestion.selectedStepKey = button.dataset.ingestionStep;
+      state.ingestion.followProgress = false;
       renderIngestion();
     });
   });
@@ -3339,19 +4421,24 @@ async function ingestSelectedDocuments() {
   const button = $("ingestion-ingest-selected");
   button.disabled = true;
   const failures = [];
-  for (let index = 0; index < documentIds.length; index += 1) {
-    $("ingestion-action-status").textContent = `Queueing document ${index + 1} of ${documentIds.length}...`;
-    try {
-      await apiJson(`/documents/${encodeURIComponent(documentIds[index])}/ingest`, { method: "POST", body: "{}" });
-    } catch (error) {
-      failures.push(`${documentIds[index]}: ${error.message}`);
-    }
-  }
+  let queuedRunIds = [];
+  $("ingestion-action-status").textContent = `Queueing ${documentIds.length} document${documentIds.length === 1 ? "" : "s"}...`;
+  try {
+    const result = await localPostJson("/local/ingestion-runs/run", { document_ids: documentIds });
+    queuedRunIds = (result.queued || []).map((item) => item.run_id).filter(Boolean).map(String);
+    (result.failures || []).forEach((item) => failures.push(`${item.document_id}: ${item.error}`));
+  } catch (error) { failures.push(error.message); }
   state.ingestion.selectedDocumentIds.clear();
+  if (queuedRunIds.length) {
+    state.ingestion.selectedRunId = queuedRunIds[queuedRunIds.length - 1];
+    state.ingestion.selectedStepKey = null;
+    state.ingestion.followProgress = true;
+  }
   $("ingestion-action-status").innerHTML = failures.length
     ? `<span class="error-text">Queued ${documentIds.length - failures.length}; ${failures.length} failed.</span><ul class="detail-list">${failures.map((failure) => `<li>${escapeHtml(failure)}</li>`).join("")}</ul>`
     : `<span class="success-text">Queued ${documentIds.length} document${documentIds.length === 1 ? "" : "s"} for ingestion.</span>`;
-  await loadIngestionStatus();
+  queuedRunIds.forEach((runId) => watchIngestionRun(runId));
+  scheduleIngestionPoll();
 }
 
 async function loadIngestionStatus() {
@@ -3374,35 +4461,452 @@ async function loadIngestionStatus() {
     .map(([label, value]) => `<div class="metric"><span>${escapeHtml(label)}</span><strong>${escapeHtml(value)}</strong></div>`)
     .join("");
   updateIngestionDocumentFilter(payload.recent_documents || []);
+  if (state.ingestion.followProgress && state.ingestion.selectedRunId) {
+    const selectedRun = (payload.recent_runs || []).find((run) => String(run.run_id) === state.ingestion.selectedRunId);
+    const steps = selectedRun?.steps || [];
+    const liveStep = steps.find((step) => step.status === "running" || step.status === "failed")
+      || [...steps].reverse().find((step) => step.status === "completed");
+    if (liveStep) state.ingestion.selectedStepKey = liveStep.step_key;
+    if (selectedRun && !["queued", "running"].includes(selectedRun.status)) state.ingestion.followProgress = false;
+  }
+  renderIngestion();
+  (payload.recent_runs || [])
+    .filter((run) => ["queued", "running"].includes(String(run.status).toLowerCase()))
+    .forEach((run) => watchIngestionRun(String(run.run_id)));
+}
+
+function applyIngestionSnapshot(snapshot) {
+  const payload = (state.ingestion.payload ||= { recent_runs: [], recent_documents: [] });
+  const runs = (payload.recent_runs ||= []);
+  const runIndex = runs.findIndex((run) => String(run.run_id) === String(snapshot.run_id));
+  if (runIndex >= 0) runs[runIndex] = { ...runs[runIndex], ...snapshot };
+  else runs.unshift(snapshot);
+
+  const documentRow = (payload.recent_documents || []).find(
+    (document) => String(document.document_id) === String(snapshot.document_id),
+  );
+  if (documentRow) {
+    documentRow.ingest_status = snapshot.ingest_status;
+    documentRow.updated_at = snapshot.updated_at;
+  }
+  if (state.ingestion.followProgress && String(snapshot.run_id) === state.ingestion.selectedRunId) {
+    const steps = snapshot.steps || [];
+    const liveStep = steps.find((step) => step.status === "running" || step.status === "failed")
+      || [...steps].reverse().find((step) => step.status === "completed");
+    if (liveStep) state.ingestion.selectedStepKey = liveStep.step_key;
+    if (!["queued", "running"].includes(String(snapshot.status).toLowerCase())) state.ingestion.followProgress = false;
+  }
   renderIngestion();
 }
 
-function maybePollIngestion() {
+function watchIngestionRun(runId) {
+  const streamKey = `ingestion:${runId}`;
+  if (state.realtimeStreams[streamKey]?.runId === runId) return;
+  closeRunEventStream(streamKey);
+  let consecutiveErrors = 0;
+  const source = new EventSource(`/local/ingestion-runs/${encodeURIComponent(runId)}/subscribe`);
+  state.realtimeStreams[streamKey] = { source, runId };
+
+  const applySnapshot = (message) => {
+    consecutiveErrors = 0;
+    const snapshot = JSON.parse(message.data);
+    applyIngestionSnapshot(snapshot);
+    if (["completed", "failed", "cancelled"].includes(String(snapshot.status).toLowerCase())) {
+      closeRunEventStream(streamKey);
+      scheduleIngestionPoll();
+    }
+  };
+  source.addEventListener("snapshot", applySnapshot);
+  source.addEventListener("ingestion-update", applySnapshot);
+  source.onerror = () => {
+    consecutiveErrors += 1;
+    if (source.readyState === EventSource.CLOSED || consecutiveErrors >= 3) {
+      closeRunEventStream(streamKey);
+      scheduleIngestionPoll(INGESTION_FALLBACK_POLL_MS);
+    }
+  };
+}
+
+function scheduleIngestionPoll(delay = INGESTION_DISCOVERY_POLL_MS) {
+  if (state.ingestionTimer) clearTimeout(state.ingestionTimer);
+  state.ingestionTimer = setTimeout(() => maybePollIngestion(), delay);
+}
+
+async function maybePollIngestion() {
+  if (state.ingestionTimer) clearTimeout(state.ingestionTimer);
+  state.ingestionTimer = null;
   const active = document.querySelector(".tab.active")?.dataset.tab === "ingestion";
   if (!active) return;
-  loadIngestionStatus().catch((error) => {
+  try {
+    await loadIngestionStatus();
+  } catch (error) {
     $("ingestion-summary").className = "metrics empty-state";
     $("ingestion-summary").innerHTML = `<div class="error-box">${escapeHtml(error.message)}</div>`;
-  });
+  } finally {
+    scheduleIngestionPoll();
+  }
+}
+
+async function loadOnsiteAgentEval() {
+  const payload = await localJson("/local/onsite-agent-eval");
+  const cases = payload.cases || [];
+  const report = payload.latest_report;
+  const active = payload.active_job;
+  const status = $("onsite-agent-eval-status");
+  const limit = $("onsite-agent-eval-limit");
+  limit.max = String(cases.length || 1);
+  if (Number(limit.value) > cases.length) limit.value = String(cases.length || 1);
+  const summary = report?.summary || {};
+  const records = new Map((report?.records || []).map((row) => [row.case_id, row]));
+  const observedCells = (report?.records || []).flatMap((row) => Object.values(row.backends || {}));
+  const observedCounts = Object.fromEntries(["pass", "fail", "error"].map((kind) => [kind, observedCells.filter((cell) => cell.status === kind).length]));
+  if (active) {
+    status.textContent = `Running · ${active.completed_cells}/${active.total_cells} cells`;
+    status.className = "status-pill running";
+  } else if (report?.status === "completed") {
+    status.textContent = `Passed · ${summary.passed}/${summary.total}`;
+    status.className = "status-pill pass";
+  } else if (report?.status === "failed") {
+    status.textContent = `Failed · ${summary.passed}/${summary.total} passed`;
+    status.className = "status-pill fail";
+  } else {
+    status.textContent = "Not run";
+    status.className = "status-pill idle";
+  }
+  $("run-onsite-agent-eval").disabled = Boolean(active) || !cases.length;
+  $("onsite-agent-eval-summary").className = "matrix-summary";
+  $("onsite-agent-eval-summary").innerHTML = `
+    <article class="matrix-stat"><span>Source-backed questions</span><strong>${cases.length}</strong><small>${escapeHtml(payload.manifest?.corpus || "")}</small></article>
+    <article class="matrix-stat"><span>Completed cells</span><strong>${active?.completed_cells ?? (report?.records?.length || 0) * 2}</strong><small>of ${active?.total_cells ?? summary.total ?? cases.length * 2} selected backend cells</small></article>
+    <article class="matrix-stat"><span>Passed</span><strong>${report ? observedCounts.pass : "—"}</strong><small>${report?.status === "running" ? "Provisional; terminal reconciliation pending" : escapeHtml(report?.run_id || "No run yet")}</small></article>
+    <article class="matrix-stat"><span>Failed / errored</span><strong>${report ? `${observedCounts.fail} / ${observedCounts.error}` : "—"}</strong><small>Distinct answer failures and stream errors</small></article>`;
+  $("onsite-agent-eval-table").innerHTML = `<table class="matrix-grid agent-matrix-grid"><thead><tr><th>#</th><th>Area</th><th>Question / source</th><th>LangGraph</th><th>LlamaIndex</th></tr></thead><tbody>${cases.map((item, index) => {
+    const record = records.get(item.case_id);
+    const cell = (backend) => {
+      const value = record?.backends?.[backend]?.status || (active && index < active.limit ? "pending" : "not run");
+      return `<span class="status-pill ${value === "pass" ? "pass" : value === "fail" || value === "error" ? "fail" : "idle"}">${escapeHtml(value)}</span>`;
+    };
+    return `<tr class="clickable" data-onsite-case="${escapeHtml(item.case_id)}"><td>${index + 1}</td><td>${escapeHtml(item.category || "onsite")}</td><td class="matrix-text-cell"><strong>${escapeHtml(item.question)}</strong><small>${escapeHtml(item.source_filename || "")} · p. ${escapeHtml(item.page || "?")}</small></td><td>${cell("langgraph_agent")}</td><td>${cell("llamaindex_agent")}</td></tr>`;
+  }).join("")}</tbody></table>`;
+  document.querySelectorAll("[data-onsite-case]").forEach((node) => node.addEventListener("click", () => {
+    const item = cases.find((candidate) => candidate.case_id === node.dataset.onsiteCase);
+    const record = records.get(item.case_id);
+    $("onsite-agent-eval-detail").innerHTML = `<section class="panel"><h3>${escapeHtml(item.question)}</h3><p class="muted">Source: ${escapeHtml(item.source_filename)} · p. ${escapeHtml(item.page)} · chunk ${escapeHtml(item.source_chunk_id)}</p><p><strong>Expected:</strong> ${escapeHtml(item.expected_answer || "See source-backed facets")}</p>${["langgraph_agent", "llamaindex_agent"].map((backend) => {
+      const result = record?.backends?.[backend];
+      return `<h4>${escapeHtml(backend)} · ${escapeHtml(result?.status || "not run")}</h4><p>${escapeHtml(result?.answer || result?.error || "No answer yet")}</p><small>${escapeHtml(result?.checks ? Object.entries(result.checks).map(([key, passed]) => `${key}: ${passed ? "pass" : "fail"}`).join(" · ") : "")}</small>`;
+    }).join("")}</section>`;
+  }));
+  if (active) setTimeout(() => loadOnsiteAgentEval().catch(console.error), MATRIX_JOB_POLL_MS);
+}
+
+async function runOnsiteAgentEval() {
+  const button = $("run-onsite-agent-eval");
+  button.disabled = true;
+  try {
+    await localPostJson("/local/onsite-agent-eval/run", { limit: Number($("onsite-agent-eval-limit").value) });
+    await loadOnsiteAgentEval();
+  } catch (error) {
+    $("onsite-agent-eval-status").textContent = error.message;
+    $("onsite-agent-eval-status").className = "status-pill fail";
+    button.disabled = false;
+  }
+}
+
+function setupEvaluationWorkspace() {
+  const workspace = $("evaluation");
+  const agentLab = $("agent-lab");
+  if (!workspace || !agentLab || agentLab.parentElement === workspace) return;
+  const questionMatrix = $("question-matrix-workspace");
+  const agentMatrix = $("agent-matrix-workspace");
+  const researchAgentMatrix = $("research-agent-matrix-workspace");
+  const onsiteAgentEval = $("onsite-agent-eval");
+  const verificationLedger = $("verification-ledger");
+  agentLab.classList.remove("tab-panel");
+  agentLab.classList.add("evaluation-agent-lab");
+  if (verificationLedger) {
+    verificationLedger.classList.remove("tab-panel");
+    verificationLedger.classList.add("evaluation-section", "verification-ledger-inline");
+    agentLab.insertBefore(verificationLedger, agentMatrix || null);
+  }
+  if (questionMatrix) {
+    if (researchAgentMatrix) {
+      researchAgentMatrix.open = true;
+      workspace.insertBefore(researchAgentMatrix, questionMatrix);
+    }
+    if (onsiteAgentEval) workspace.insertBefore(onsiteAgentEval, questionMatrix);
+    if (agentMatrix) {
+      agentMatrix.open = true;
+      workspace.insertBefore(agentMatrix, questionMatrix);
+    }
+  }
+  workspace.appendChild(agentLab);
+}
+
+function promptAnalysisStatus(text, mode = "") {
+  const node = $("prompt-analysis-status");
+  if (!node) return;
+  node.textContent = text;
+  node.className = `status-pill ${mode}`.trim();
+}
+
+function formatPromptRuntimeValue(value) {
+  if (typeof value !== "string") {
+    return {
+      kind: "JSON",
+      text: JSON.stringify(value, null, 2),
+    };
+  }
+  const trimmed = value.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed !== null && typeof parsed === "object") {
+        return {
+          kind: "JSON",
+          text: JSON.stringify(parsed, null, 2),
+        };
+      }
+    } catch (_error) {
+      // Runtime text is often ordinary prose; only JSON-shaped values are parsed.
+    }
+  }
+  return {
+    kind: "Text",
+    text: value.replaceAll("\\n", "\n").replaceAll("\\t", "\t"),
+  };
+}
+
+function promptVariableHtml(variable) {
+  const options = Array.isArray(variable.options) && variable.options.length
+    ? `<details class="prompt-variable-options"><summary>Options (${variable.options.length})</summary><div>${variable.options.map((option) => `<code>${escapeHtml(option)}</code>`).join("")}</div></details>`
+    : "";
+  let runtime = "";
+  if (variable.runtime_value !== undefined && variable.runtime_value !== null && String(variable.runtime_value) !== "") {
+    const formatted = formatPromptRuntimeValue(variable.runtime_value);
+    runtime = `<div class="prompt-runtime-data"><span class="prompt-runtime-format">Latest run · ${formatted.kind}</span><pre class="prompt-runtime-value">${escapeHtml(formatted.text)}</pre></div>`;
+  }
+  return `<li><span class="prompt-variable-name">{{${escapeHtml(variable.name || "value")}}}</span><span class="prompt-variable-label">${escapeHtml(variable.label || "Runtime value")} · ${escapeHtml(variable.type || "structured")}</span>${options}${runtime}</li>`;
+}
+
+function promptDetailsHtml(prompt) {
+  const variables = Array.isArray(prompt.variables) ? prompt.variables : [];
+  const system = String(prompt.system_prompt || "").trim();
+  const runtimeValues = prompt.runtime_values || {};
+  const knownVariableNames = new Set(variables.map((variable) => variable.name));
+  const variablesWithRuntime = variables.map((variable) => ({ ...variable, runtime_value: runtimeValues[variable.name] }));
+  const unmappedRuntimeValues = Object.entries(runtimeValues)
+    .filter(([name]) => !knownVariableNames.has(name))
+    .map(([name, value]) => ({ name, label: "Captured runtime input", type: "structured", runtime_value: value }));
+  const displayedVariables = [...variablesWithRuntime, ...unmappedRuntimeValues];
+  const runtimeLabel = Object.keys(runtimeValues).length ? " · latest run populated" : "";
+  return `<pre class="prompt-template">${escapeHtml(String(prompt.template || "Runtime input: {{runtime_input}}").replaceAll("\\n", "\n"))}</pre>
+    <div class="prompt-card-meta"><span>${escapeHtml(prompt.chain || "other")} chain</span><span>${escapeHtml((Array.isArray(prompt.models) && prompt.models.length ? prompt.models : (prompt.model ? [prompt.model] : [])).join(", ") || "model resolved at runtime")}</span><span>${prompt.json_mode ? "JSON output" : "Text output"}</span>${runtimeLabel ? `<span class="prompt-runtime-badge">${runtimeLabel}</span>` : ""}</div>
+    <div class="prompt-details-body">${displayedVariables.length ? `<ul class="prompt-variables">${displayedVariables.map(promptVariableHtml).join("")}</ul>` : "<p class=\"muted\">No runtime variables.</p>"}${system ? `<details class="prompt-system"><summary>System instructions</summary><pre>${escapeHtml(system)}</pre></details>` : ""}</div>`;
+}
+
+function promptCardHtml(prompt) {
+  const observed = Number(prompt.observed_count || 0);
+  const variables = Array.isArray(prompt.variables) ? prompt.variables : [];
+  return `<article class="prompt-card" data-prompt-search="${escapeHtml([prompt.label, prompt.purpose, prompt.category, prompt.chain, ...variables.map((item) => item.name)].join(" ").toLowerCase())}">
+    <div class="prompt-card-header"><div><span class="prompt-category">${escapeHtml(prompt.category || "Inference")}</span><h3>${escapeHtml(prompt.label || prompt.purpose)}</h3><code>${escapeHtml(prompt.purpose || "unspecified")}</code></div><span class="prompt-observed ${observed ? "observed" : "unobserved"}">${observed ? `${observed} call${observed === 1 ? "" : "s"}` : "not observed yet"}</span></div>
+    <details class="prompt-card-details" open><summary>View template and variables (${variables.length})</summary>${promptDetailsHtml(prompt)}</details>
+  </article>`;
+}
+
+function promptFlowNodeHtml(node, depth = 0) {
+  const children = Array.isArray(node.children) ? node.children : [];
+  const observed = Number(node.observed_count || 0);
+  return `<li class="prompt-flow-node depth-${Math.min(depth, 5)}"><details class="prompt-flow-node-details" open><summary class="prompt-flow-node-card"><span class="prompt-flow-marker ${observed ? "observed" : ""}"></span><span><strong>${escapeHtml(node.label || node.purpose)}</strong><code>${escapeHtml(node.purpose || "")}</code></span><span class="prompt-flow-count">${observed ? `${observed}×` : "—"}</span></summary><div class="prompt-flow-node-body">${promptDetailsHtml(node)}</div>${children.length ? `<ul>${children.map((child) => promptFlowNodeHtml(child, depth + 1)).join("")}</ul>` : ""}</details></li>`;
+}
+
+function renderPromptAnalysis() {
+  const prompts = state.promptAnalysis.prompts || [];
+  const filter = String($("prompt-analysis-filter")?.value || "").trim().toLowerCase();
+  const visible = prompts.filter((prompt) => !filter || String(prompt.label || "").toLowerCase().includes(filter) || String(prompt.purpose || "").toLowerCase().includes(filter) || String(prompt.category || "").toLowerCase().includes(filter) || (prompt.variables || []).some((variable) => String(variable.name || "").toLowerCase().includes(filter)));
+  const list = $("prompt-analysis-list");
+  if (list) list.innerHTML = visible.length ? visible.map(promptCardHtml).join("") : `<div class="empty-state">No prompt definitions match this filter.</div>`;
+  const flow = $("prompt-analysis-flow");
+  if (flow) flow.innerHTML = (state.promptAnalysis.flow || []).length ? `<ul class="prompt-flow-tree">${state.promptAnalysis.flow.map((node) => promptFlowNodeHtml(node)).join("")}</ul>` : `<div class="empty-state">No prompt flow recorded yet.</div>`;
+  const chains = new Set(prompts.map((prompt) => prompt.chain).filter(Boolean));
+  const observed = prompts.filter((prompt) => Number(prompt.observed_count || 0) > 0).length;
+  if ($("prompt-analysis-total")) $("prompt-analysis-total").textContent = String(prompts.length);
+  if ($("prompt-analysis-observed")) $("prompt-analysis-observed").textContent = String(observed);
+  if ($("prompt-analysis-chains")) $("prompt-analysis-chains").textContent = String(chains.size);
+}
+
+async function loadPromptAnalysis() {
+  try {
+    const includeValues = Boolean($("prompt-analysis-values")?.checked);
+    const payload = await apiJson(`/debug/prompts?limit=200&include_unobserved=true&include_values=${includeValues ? "true" : "false"}`);
+    state.promptAnalysis.prompts = payload.prompts || [];
+    // The API sends the flat catalog; build the tree client-side so the
+    // display remains useful even when a new purpose is added at runtime.
+    const byPurpose = new Map(state.promptAnalysis.prompts.map((prompt) => [prompt.purpose, { ...prompt, children: [] }]));
+    const roots = [];
+    byPurpose.forEach((prompt) => {
+      const parent = byPurpose.get(prompt.parent);
+      if (parent) parent.children.push(prompt);
+      else roots.push(prompt);
+    });
+    state.promptAnalysis.flow = roots;
+    renderPromptAnalysis();
+    promptAnalysisStatus(`${payload.observed_count || 0} observed · ${payload.total_count || 0} unique${payload.values_included ? " · latest values loaded" : ""}`, payload.observed_count ? "pass" : "");
+  } catch (error) {
+    promptAnalysisStatus("Catalog unavailable", "fail");
+    const list = $("prompt-analysis-list");
+    if (list) list.innerHTML = `<div class="empty-state">Prompt catalog unavailable: ${escapeHtml(error.message)}</div>`;
+  }
 }
 
 function setupTabs() {
+  const initialTab = "overview";
+  document.querySelectorAll(".tab").forEach((item) => item.classList.toggle("active", item.dataset.tab === initialTab));
+  document.querySelectorAll(".tab-panel").forEach((item) => item.classList.toggle("active", item.id === initialTab));
   document.querySelectorAll(".tab").forEach((tab) => {
     tab.addEventListener("click", () => {
       document.querySelectorAll(".tab").forEach((item) => item.classList.remove("active"));
       document.querySelectorAll(".tab-panel").forEach((item) => item.classList.remove("active"));
       tab.classList.add("active");
       $(tab.dataset.tab).classList.add("active");
-      if (tab.dataset.tab === "matrix") loadQuestionMatrix();
-      if (tab.dataset.tab === "agent-chat") loadAgentChatJob().catch(console.error);
-      if (tab.dataset.tab === "agent-lab") {
+      if (tab.dataset.tab === "evaluation") {
+        loadQuestionMatrix();
         loadAgentMatrix();
+        loadOnsiteAgentEval().catch(console.error);
         loadAgentLiveJob().catch(console.error);
+        if (tab.dataset.scrollTarget) {
+          requestAnimationFrame(() => $(tab.dataset.scrollTarget)?.scrollIntoView({ behavior: "smooth", block: "start" }));
+        }
       }
+      if (tab.dataset.tab === "agent-chat") loadAgentChatJob().catch(console.error);
       if (tab.dataset.tab === "ingestion") maybePollIngestion();
+      if (tab.dataset.tab === "prompt-analysis") loadPromptAnalysis().catch(console.error);
       if (tab.dataset.tab === "history") loadHistory();
+      if (tab.dataset.tab === "overview") startOverviewPolling();
     });
   });
+}
+
+let overviewTimer = null;
+let overviewModelEvents = [];
+function overviewStatus(value) {
+  const status = String(value || "unknown").toLowerCase();
+  return `<span class="status-pill ${status === "completed" || status === "complete" ? "pass" : status === "failed" || status === "error" ? "fail" : "running"}">${escapeHtml(status)}</span>`;
+}
+async function refreshOverview() {
+  const activity = $("overview-activity");
+  const runs = $("overview-runs");
+  const log = $("overview-log");
+  if (!activity || !runs) return;
+  const sources = await Promise.allSettled([
+    localJson("/local/question-matrix?summary=1"),
+    localJson("/local/agent-matrix"),
+    localJson("/local/agent-runs/current"),
+    localJson("/local/ingestion-runs"),
+    localJson("/local/activity-log"),
+    localJson("/local/model-output"),
+  ]);
+  const [matrix, agentMatrix, agent, ingestion, activityLog, modelOutput] = sources.map((item) => item.status === "fulfilled" ? item.value : null);
+  overviewModelEvents = modelOutput?.events || [];
+  const items = [
+    ["Ingestion / metadata", ingestion?.active_run || ingestion?.latest_run || ingestion?.active || null, "ingestion"],
+    ["Full evaluation matrix", matrix?.active_job || matrix?.job || null, "evaluation"],
+    ["Agent batch tests", agentMatrix?.active_job || agentMatrix?.job || null, "agent-matrix"],
+    ["Agent retrieval", agent?.active_job || agent?.job || null, "agent"],
+  ];
+  const outputFor = (job) => {
+    if (!job) return "Waiting for a run…";
+    const lines = [
+      `run: ${job.id || job.run_id || "—"}`,
+      `status: ${job.status || "unknown"}`,
+      `stage: ${job.stage || job.current_stage || job.progress || "—"}`,
+    ];
+    if (job.source_filename) lines.push(`source: ${job.source_filename}`);
+    if (job.failure_class) lines.push(`failure: ${job.failure_class}`);
+    if (job.failure_reason) lines.push(`reason: ${job.failure_reason}`);
+    if (job.updated_at) lines.push(`updated: ${job.updated_at}`);
+    return lines.join("\n");
+  };
+  activity.innerHTML = items.map(([label, job]) => `<article class="metric-card overview-card"><div class="overview-card-summary"><span class="muted">${escapeHtml(label)}</span><strong>${job ? escapeHtml(job.stage || job.current_stage || job.status || "active") : "Idle"}</strong><small>${job ? overviewStatus(job.status || "running") : "No active run"}</small></div><pre class="overview-card-output" data-overview-output>${escapeHtml(outputFor(job))}</pre></article>`).join("");
+  activity.querySelectorAll("[data-overview-output]").forEach((node) => { node.scrollTop = node.scrollHeight; });
+  const modelLines = overviewModelEvents.slice(-12).map((event) => `[${event.model || "model"}] ${event.purpose || event.kind}: ${event.output_preview || event.status || ""}`);
+  const modelPanel = $("overview-model-output");
+  if (modelPanel) { modelPanel.textContent = modelLines.join("\n") || "Waiting for structured model output…"; modelPanel.scrollTop = modelPanel.scrollHeight; }
+  const improvementPanel = $("overview-improvement-loop");
+  if (improvementPanel) {
+    try {
+      const improvement = await localJson("/local/improvement-loop");
+      const records = improvement.records || [];
+      improvementPanel.innerHTML = records.length ? records.map((record) => {
+        const summary = record.summary || {};
+        const clusters = Object.entries(summary.failure_classes || {}).map(([key, value]) => `${key}: ${value}`).join(" · ") || "no failures";
+        const handoff = record.handoff || {};
+        const actions = handoff.available_actions || [];
+        const selectedAction = (record.review || {}).selected_action || "";
+        const actionButtons = actions.map((action) => `<div class="improvement-action-choice"><button type="button" class="improvement-action-button ${selectedAction === action.id ? "selected" : ""}" data-improvement-action="${escapeHtml(record.run_id || "")}" data-improvement-action-id="${escapeHtml(action.id)}">${escapeHtml(action.label)}</button><small>${escapeHtml(action.description || "")}</small></div>`).join("");
+        return `<article class="improvement-record"><div class="improvement-record-header"><div><strong>${escapeHtml(record.run_id || "unknown run")}</strong><small>${escapeHtml(record.dataset || "")}</small></div><span class="improvement-status">${escapeHtml(handoff.status || "pending_review")}</span></div><div class="improvement-summary"><div><span>Result</span><strong>${summary.passed_cases || 0} / ${summary.total_cases || 0} passed</strong></div><div><span>Failures</span><strong>${summary.failed_cases || 0}</strong></div></div><div class="improvement-clusters"><span>Failure clusters</span><strong>${escapeHtml(clusters)}</strong></div><div class="improvement-next"><span>Next step</span><p>${escapeHtml(handoff.next_action || handoff.recommended_next_step || "Review the failure evidence before proceeding.")}</p></div><div class="improvement-actions"><strong>Choose the next Codex action</strong>${actionButtons}</div><div class="improvement-confirmation" data-improvement-confirmation="${escapeHtml(record.run_id || "")}">${selectedAction ? `Selected: ${escapeHtml(selectedAction)} · ready to return to Codex` : "No action selected"}</div><button type="button" data-improvement-save="${escapeHtml(record.run_id || "")}">Confirm and return selection to Codex</button></article>`;
+      }).join("") : "No improvement records yet.";
+      improvementPanel.querySelectorAll("[data-improvement-action-id]").forEach((button) => button.addEventListener("click", () => {
+        const runId = button.dataset.improvementAction;
+        improvementPanel.querySelectorAll(`[data-improvement-action="${CSS.escape(runId)}"]`).forEach((item) => item.classList.remove("selected"));
+        button.classList.add("selected");
+        const confirmation = button.closest(".overview-list-item")?.querySelector("[data-improvement-confirmation]");
+        if (confirmation) confirmation.textContent = `Selected: ${button.dataset.improvementActionId} · ready to return to Codex`;
+      }));
+      improvementPanel.querySelectorAll("[data-improvement-save]").forEach((button) => button.addEventListener("click", async () => {
+        const runId = button.dataset.improvementSave;
+        const action = button.closest(".overview-list-item")?.querySelector(".improvement-action-button.selected")?.dataset.improvementActionId || "";
+        button.disabled = true;
+        try {
+          if (!action) throw new Error("Choose a next Codex action first");
+          const saved = await localPostJson("/local/improvement-loop/review", { run_id: runId, status: "approved", selected_action: action });
+          button.textContent = saved.codex_received ? "Selection received by Codex" : "Selection saved";
+          if (action === "target_retrieval") {
+            const current = await localJson("/local/question-matrix");
+            if (!current.active_job) await localPostJson("/local/question-matrix/run", { mode: "all_bank", column: "retrieval", use_model_judge: true, stop_on_answer_failure: false });
+          }
+          await refreshOverview();
+        }
+        catch (error) { button.textContent = "Save failed"; console.error(error); }
+        finally { button.disabled = false; }
+      }));
+    } catch (error) { improvementPanel.textContent = `Improvement loop unavailable: ${error.message}`; }
+  }
+  const activeRows = items.filter(([, job]) => job).map(([label, job]) => `<tr><td>${escapeHtml(label)}</td><td>${escapeHtml(job.id || job.run_id || "—")}</td><td>${overviewStatus(job.status || "running")}</td><td>${escapeHtml(job.stage || job.current_stage || job.progress || "—")}</td></tr>`);
+  runs.innerHTML = activeRows.length ? `<table><thead><tr><th>Workspace</th><th>Run</th><th>Status</th><th>Stage / progress</th></tr></thead><tbody>${activeRows.join("")}</tbody></table>` : `<div class="empty-state">No active processes.</div>`;
+  const events = (activityLog?.events || []).slice(0, 30);
+  log.innerHTML = events.length ? `<ol>${events.map((event) => `<li><time>${escapeHtml(event.timestamp || event.created_at || "")}</time><strong>${escapeHtml(event.workflow || "run")}</strong><span>${escapeHtml(event.phase || "update")}</span><small>${escapeHtml(event.run_id || "")}</small></li>`).join("")}</ol>` : `<div class="empty-state">No durable activity events yet.</div>`;
+  $("overview-updated").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+}
+function startOverviewPolling() {
+  refreshOverview().catch(console.error);
+  if (!overviewTimer) overviewTimer = setInterval(() => refreshOverview().catch(console.error), 2000);
+}
+
+function setupEvaluationSubtabs() {
+  const views = [
+    "question-matrix-workspace",
+    "agent-matrix-workspace",
+    "research-agent-matrix-workspace",
+    "agent-lab",
+  ];
+  const activate = (target) => {
+    views.forEach((id) => {
+      const node = $(id);
+      if (node) node.hidden = id !== target;
+    });
+    document.querySelectorAll(".evaluation-subtab").forEach((button) => {
+      button.classList.toggle("active", button.dataset.evalView === target);
+    });
+  };
+  document.querySelectorAll(".evaluation-subtab").forEach((button) => {
+    button.addEventListener("click", () => {
+      activate(button.dataset.evalView);
+      localStorage.setItem(AGENT_EVAL_SELECTIONS_KEY, JSON.stringify({ view: button.dataset.evalView }));
+    });
+  });
+  let savedView = "question-matrix-workspace";
+  try { savedView = JSON.parse(localStorage.getItem(AGENT_EVAL_SELECTIONS_KEY) || "{}").view || savedView; } catch {}
+  activate(views.includes(savedView) ? savedView : "question-matrix-workspace");
 }
 
 function setupEvalScopeControls() {
@@ -3427,7 +4931,18 @@ function setupProgressInteractions() {
 }
 
 async function init() {
+  startOverviewPolling();
+  const evaluationFixtureMode = new URLSearchParams(window.location.search).get("evaluationFixture");
+  setupEvaluationWorkspace();
+  setupEvaluationSubtabs();
+  document.body.classList.toggle(
+    "fixture-agent-matrix-focus",
+    Boolean(evaluationFixtureMode) && new URLSearchParams(window.location.search).get("focus") === "agent-matrix",
+  );
   setupTabs();
+  $("prompt-analysis-refresh")?.addEventListener("click", () => loadPromptAnalysis().catch(console.error));
+  $("prompt-analysis-filter")?.addEventListener("input", renderPromptAnalysis);
+  $("prompt-analysis-values")?.addEventListener("change", () => loadPromptAnalysis().catch(console.error));
   setupMatrixControls();
   $("run-query").addEventListener("click", runQuery);
   $("agent-chat-form").addEventListener("submit", (event) => {
@@ -3440,7 +4955,8 @@ async function init() {
       $("agent-chat-form").requestSubmit();
     }
   });
-  $("agent-chat-new").addEventListener("click", resetAgentChat);
+  $("agent-chat-new").addEventListener("click", () => resetAgentChat().catch(console.error));
+  $("agent-chat-clear-memory").addEventListener("click", () => clearAgentChatMemory().catch(console.error));
   $("agent-chat-show-trace").addEventListener("change", renderAgentChat);
   setupAgentChatSuggestions();
   $("run-agent-test").addEventListener("click", () => runAgentTest().catch((error) => {
@@ -3454,8 +4970,16 @@ async function init() {
     $("agent-matrix-status").className = "status-pill fail";
   }));
   $("refresh-agent-matrix").addEventListener("click", loadAgentMatrix);
+  $("replay-agent-matrix-fixture").addEventListener("click", replayAgentMatrixFixture);
+  $("run-research-agent-matrix").addEventListener("click", runResearchAgentMatrix);
+  $("refresh-research-agent-matrix").addEventListener("click", () => loadResearchAgentMatrix().catch(console.error));
+  $("run-onsite-agent-eval")?.addEventListener("click", runOnsiteAgentEval);
+  $("refresh-onsite-agent-eval")?.addEventListener("click", () => loadOnsiteAgentEval().catch(console.error));
+  if (["replay", "provisional"].includes(evaluationFixtureMode)) {
+    replayAgentMatrixFixture();
+  }
   $("refresh-history").addEventListener("click", loadHistory);
-  $("refresh-ingestion").addEventListener("click", loadIngestionStatus);
+  $("refresh-ingestion").addEventListener("click", maybePollIngestion);
   $("ingestion-upload").addEventListener("click", uploadIngestionDocuments);
   $("ingestion-ingest-selected").addEventListener("click", ingestSelectedDocuments);
   ["ingestion-filter-document", "ingestion-filter-text", "ingestion-filter-status"].forEach((id) => {
@@ -3474,8 +4998,11 @@ async function init() {
     renderIngestion();
   });
   setConnectionStatus("UI ready · synchronizing active views");
-  state.ingestionTimer = setInterval(maybePollIngestion, 5000);
-  Promise.allSettled([loadQuestionMatrix(), loadAgentLiveJob(), loadAgentChatJob()]).then((results) => {
+  const initialLoads = [
+    loadCorpora(),
+    ...(evaluationFixtureMode ? [] : [loadProductionReadiness(), loadQuestionMatrix(), loadAgentMatrix(), loadResearchAgentMatrix(), loadAgentLiveJob(), loadAgentChatJob(), loadPromptAnalysis()]),
+  ];
+  Promise.allSettled(initialLoads).then((results) => {
     const failure = results.find((result) => result.status === "rejected");
     if (failure) {
       setConnectionStatus(`View sync pending: ${failure.reason?.message || failure.reason}`, "idle");

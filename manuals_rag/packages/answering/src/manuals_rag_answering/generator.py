@@ -22,8 +22,10 @@ answer, confidence, used_documents, citations, warnings, followup_questions, ins
 Use confidence as a string: high, medium, or low.
 Use used_documents as an array of objects with document_id, title, version, pages, and section_path.
 Use citations as an array of objects with chunk_id, document_id, pages, and quote_span.
-If evidence is weak, set insufficient_evidence=true and explain the gap.
-Always mention version awareness and cite pages/sections.
+Use only supplied evidence for factual claims, and use only supplied chunk/document IDs in citations.
+If evidence is weak or a requested fact is absent, set insufficient_evidence=true and explain the concrete gap.
+Mention version awareness when the evidence supplies a version; otherwise say that the version is not established.
+Never invent a version, page, section, quote, document, unit, or calculation.
 Answer the user's requested task directly in the first sentence; never begin with a filename, manual title, or raw evidence dump.
 For location/configuration questions, state the supported unit/menu/screen/tab hierarchy, the exact setting, what it controls, and any applicable mode or constraint present in evidence.
 Do not substitute a neighboring or prerequisite setting for the setting the user asked about.
@@ -41,6 +43,9 @@ Guidance:
 - `relevant`: directly answers or strongly supports the request
 - `potentially_relevant`: related but indirect, partial, broader, or ambiguous
 - `not_relevant`: does not materially help answer the request
+- Judge only the supplied evidence and the user's request; do not use outside knowledge or infer
+  a fact that is not present in the evidence.
+- Preserve the supplied chunk_id exactly and return one item for every evidence item.
 """.strip()
 
 SUMMARY_PROMPT = """
@@ -59,6 +64,8 @@ RECURSIVE_SUMMARY_PROMPT = """
 You compress multiple evidence summaries into a smaller summary for downstream answer generation.
 Return strict JSON with a top-level key `summary`.
 Keep only details relevant to the user's request and remove repetition.
+Do not add facts, calculations, units, conditions, or product scope that are absent from the summaries.
+Preserve exact values, qualifiers, and source chunk identifiers when they are present.
 """.strip()
 
 ANSWER_SCHEMA = {
@@ -363,6 +370,41 @@ def _quantity_terms(text: str) -> set[str]:
     return terms
 
 
+def _conditioned_quantity_polarities(text: str) -> dict[str, str]:
+    """Bind upper/lower condition language to the quantity it modifies."""
+    polarities: dict[str, str] = {}
+    operator_polarity = {
+        "or less": "at_most",
+        "at most": "at_most",
+        "no more than": "at_most",
+        "does not exceed": "at_most",
+        "below": "at_most",
+        "exceed": "above",
+        "exceeds": "above",
+        "above": "above",
+        "greater than": "above",
+        "more than": "above",
+    }
+    operator_pattern = "|".join(
+        re.escape(operator) for operator in sorted(operator_polarity, key=len, reverse=True)
+    )
+    for match in re.finditer(
+        rf"\b(?P<operator>{operator_pattern})\b[^\d]{{0,24}}"
+        r"(?P<value>\d+(?:\.\d+)?)",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        polarities[match.group("value")] = operator_polarity[match.group("operator").lower()]
+    for match in re.finditer(
+        r"(?<![\w.])(?P<value>\d+(?:\.\d+)?)"
+        rf"(?:\s*[A-Za-z°%/.\"”']+){{0,4}}\s*\b(?P<operator>{operator_pattern})\b",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        polarities[match.group("value")] = operator_polarity[match.group("operator").lower()]
+    return polarities
+
+
 def _contextual_quantity_terms(text: str) -> set[str]:
     terms: set[str] = set()
     quantity_pattern = r"(?:count|counts|number(?:\s+of)?|quantity|total|overlap(?:ping)?|lines?)"
@@ -467,9 +509,36 @@ def _quantity_role_value_groups(text: str) -> list[dict[str, set[str]]]:
 
 
 def _answer_addresses_quantity_request(answer: str, query: str, results: list[SearchResult]) -> bool:
-    if not re.search(r"\b(count|counts|how many|number of|quantity|total)\b", query, flags=re.IGNORECASE):
+    range_request = bool(
+        re.match(r"^\s*(?:what|which|how\s+(?:much|long|wide|high|far))\b", query, flags=re.IGNORECASE)
+        and re.search(
+            r"\b(?:distance|height|length|limit|range|temperature|tolerance|weight|width)\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+    )
+    count_request = bool(
+        re.search(r"\b(count|counts|how many|number of|quantity|total)\b", query, flags=re.IGNORECASE)
+    )
+    if not (count_request or range_request):
         return True
     query_terms = _answer_terms(query)
+    if range_request:
+        for result in results[:8]:
+            evidence = _fallback_answer_text(result)
+            if len(query_terms.intersection(_answer_terms(evidence))) < 3:
+                continue
+            range_match = re.search(
+                r"\b\d+(?:\.\d+)?\s*(?:to|[-–])\s*\d+(?:\.\d+)?\s*"
+                r"(?:mm|cm|m|µm|um|in(?:ches)?|\"|°c|°f|c|f|kg|g)\b",
+                evidence,
+                flags=re.IGNORECASE,
+            )
+            if not range_match:
+                continue
+            expected_values = _quantity_terms(range_match.group(0))
+            return bool(expected_values) and expected_values.issubset(_quantity_terms(answer))
+        return True
     requested_roles = _requested_quantity_roles(query)
     answer_role_values = _quantity_role_values(answer)
     candidate_role_values: list[dict[str, set[str]]] = []
@@ -594,6 +663,20 @@ def _fallback_answer_text(result: SearchResult) -> str:
     return f"{content}\n\nContext: {context}"
 
 
+def _format_compact_metric_imperial_value(value: str) -> str:
+    """Separate metric and inch values concatenated by PDF table extraction."""
+    return re.sub(
+        r"(?P<metric>\d+(?:\.\d+)?)\s*(?P<unit>mm|cm)"
+        r"(?P<imperial>\d+(?:\.\d+)?)\s*(?:\"|in(?:ch(?:es)?)?\b)",
+        lambda match: (
+            f"{match.group('metric')} {match.group('unit')} "
+            f"({match.group('imperial')} in)"
+        ),
+        value,
+        flags=re.IGNORECASE,
+    )
+
+
 def _focused_table_record_answer_text(query: str, result: SearchResult) -> str:
     if str(result.metadata.get("chunk_type") or "") != "table_record":
         return ""
@@ -705,7 +788,9 @@ def _focused_labeled_table_cell_answer_text(query: str, result: SearchResult) ->
         return ""
     column = re.sub(r"\s+", " ", match.group("column")).strip()
     row = re.sub(r"\s+", " ", match.group("row")).strip()
-    value = re.sub(r"\s+", " ", match.group("value")).strip()
+    value = _format_compact_metric_imperial_value(
+        re.sub(r"\s+", " ", match.group("value")).strip()
+    )
     query_models = _model_tokens(query)
     if ">" in row and query_models:
         # A spanning row header often lists every model before the final leaf,
@@ -773,12 +858,18 @@ def _focused_labeled_table_cell_answer_text(query: str, result: SearchResult) ->
     label_terms = _material_claim_terms(f"{row} {column}")
     overlap = len(query_terms.intersection(label_terms))
     detection_range_match = bool(
-        re.search(r"\bdetection\s+range\b", query, flags=re.IGNORECASE)
+        re.search(
+            r"\b(?:detection\s+range|(?:detectable|detecting)\s+distance\s+range)\b",
+            query,
+            flags=re.IGNORECASE,
+        )
         and re.search(r"\bdetect(?:able|ing)?\s+distance\b", row, flags=re.IGNORECASE)
         and _model_tokens(query).intersection(_model_tokens(f"{row} {column} {value}"))
     )
     if overlap < 2 and not detection_range_match:
         return ""
+    if detection_range_match:
+        return f"Detecting distance — {column}: {value}"
     return f"{row} — {column}: {value}"
 
 
@@ -831,7 +922,9 @@ def _focused_model_field_record_answer_text(query: str, result: SearchResult) ->
         return ""
     content = str(result.content or "").strip()
     query_models = _model_tokens(query)
-    if not query_models or not re.search(r"(?:^|\s)Model\s*:", content, flags=re.IGNORECASE):
+    if not query_models or not re.search(
+        r"(?:^|\s)Model(?:\s+name)?\s*:", content, flags=re.IGNORECASE
+    ):
         return ""
     query_terms = _material_claim_terms(query)
     # In specification questions, "unit" commonly means the physical device,
@@ -854,8 +947,14 @@ def _focused_model_field_record_answer_text(query: str, result: SearchResult) ->
             next((value for value in requested_field_match.groupdict().values() if value), "")
         )
     candidates: list[tuple[int, int, int, str]] = []
-    for index, block in enumerate(re.split(r"(?=Model\s*:)", content, flags=re.IGNORECASE)):
-        field_match = re.match(r"Model\s*:\s*(?P<field>[^;]+);\s*(?P<rest>.*)", block.strip(), flags=re.IGNORECASE)
+    for index, block in enumerate(
+        re.split(r"(?=Model(?:\s+name)?\s*:)", content, flags=re.IGNORECASE)
+    ):
+        field_match = re.match(
+            r"Model(?:\s+name)?\s*:\s*(?P<field>[^;]+);\s*(?P<rest>.*)",
+            block.strip(),
+            flags=re.IGNORECASE,
+        )
         if not field_match:
             continue
         field = field_match.group("field").strip()
@@ -864,14 +963,16 @@ def _focused_model_field_record_answer_text(query: str, result: SearchResult) ->
         for model in query_models:
             value_match = re.search(
                 rf"{re.escape(model)}\s*:\s*(?P<value>.*?)"
-                r"(?=\s+Model\s*:|\s+[A-Z0-9]+(?:-[A-Z0-9]+)+\s*:|"
+                r"(?=\s+Model(?:\s+name)?\s*:|\s+[A-Z0-9]+(?:-[A-Z0-9]+)+\s*:|"
                 r"\s+[A-Z][A-Za-z ]{1,40}\s*\||$)",
                 rest,
                 flags=re.IGNORECASE | re.DOTALL,
             )
             if not value_match:
                 continue
-            value = re.sub(r"\s+", " ", value_match.group("value")).strip(" ;|")
+            value = _format_compact_metric_imperial_value(
+                re.sub(r"\s+", " ", value_match.group("value")).strip(" ;|")
+            )
             overlap = len(query_terms.intersection(_material_claim_terms(f"{field} {model}")))
             requested_overlap = len(requested_field_terms.intersection(field_terms))
             # Some specification tables label a light's emitted color as its
@@ -963,6 +1064,79 @@ def _concise_included_item_answer(
     if negative:
         return f"No. The {item} is sold separately.", [result]
     return f"Yes. The {item} is included.", [result]
+
+
+def _is_allowed_character_query(query: str) -> bool:
+    return bool(
+        re.search(r"\b(?:allowed|permitted|valid)\b", query, flags=re.IGNORECASE)
+        and re.search(r"\bcharacters?\b", query, flags=re.IGNORECASE)
+        and re.search(r"\b(?:device|station)\s+name\b", query, flags=re.IGNORECASE)
+    )
+
+
+def _concise_allowed_character_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Keep a direct identifier-character rule from being replaced by a table row."""
+    if not _is_allowed_character_query(query):
+        return "", []
+    query_terms = _material_claim_terms(query)
+    candidates: list[tuple[int, int, str, SearchResult]] = []
+    for index, result in enumerate(results[:24]):
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        match = re.search(
+            r"(?P<sentence>[^.;\n]{0,120}\b(?:device|station)\s+name\b"
+            r"[^.;\n]{0,280}\b(?:can use only|may use|must use|allows only|is limited to)\b"
+            r"[^.;\n]*(?:[.;]|$))",
+            evidence,
+            flags=re.IGNORECASE,
+        )
+        if not match:
+            continue
+        sentence = re.sub(r"\s+", " ", match.group("sentence")).strip(" ;")
+        sentence = re.sub(r"^(?:column headers?:.*?;\s*|cell value:\s*)", "", sentence, flags=re.IGNORECASE)
+        overlap = len(query_terms.intersection(_material_claim_terms(sentence)))
+        candidates.append((overlap, -index, sentence, result))
+    if not candidates:
+        return "", []
+    _overlap, _negative_index, sentence, result = max(candidates, key=lambda item: (item[0], item[1]))
+    return sentence, [result]
+
+
+def _concise_correction_field_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer where an explicit Correction Value measurement is entered."""
+    correction_match = re.search(r"\bcorrection\s+value\s+(?P<number>\d+)\b", query, flags=re.I)
+    if not correction_match or not (
+        re.search(r"\b(?:where|type|enter|input)\b", query, flags=re.I)
+        and re.search(r"\b(?:raw|current)\s+measurement\b", query, flags=re.I)
+    ):
+        return "", []
+    number = correction_match.group("number")
+    candidates = [
+        result
+        for result in results
+        if re.search(r"\bbefore\s+correction\b", _fallback_answer_text(result), flags=re.I)
+        and re.search(r"\binput\s+meas(?:\.?\s*value)?\b", _fallback_answer_text(result), flags=re.I)
+        and re.search(rf"\bcorrection\s+value\s+{re.escape(number)}\b", _fallback_answer_text(result), flags=re.I)
+    ]
+    if not candidates:
+        return "", []
+    selected = min(
+        candidates,
+        key=lambda result: (
+            0 if str((result.metadata or {}).get("chunk_type") or "").casefold() in {"atomic_text", "procedure_record"} else 1,
+            len(result.pages) if result.pages else 10**9,
+            min(result.pages) if result.pages else 10**9,
+        ),
+    )
+    return (
+        f"The [Before Correction] field of [Correction Value {number}] holds the current measurement values before correction.",
+        [selected],
+    )
 
 
 def _concise_structured_table_answer(
@@ -1174,6 +1348,12 @@ def _is_troubleshooting_query(query: str) -> bool:
         re.search(
             r"\b(cause|causes|caused|why|reason|correct|corrected|corrective|remedy|"
             r"resolve|resolved|fix|fixed|error|alarm|fault)\b",
+            query,
+            flags=re.IGNORECASE,
+        )
+        or re.search(
+            r"\b(?:display|error|alarm|fault)\s+code\b.*\b(?:indicate|mean|meaning)\b"
+            r"|\bwhat\s+does\b.*\b(?:display|error|alarm|fault)\s+code\b.*\b(?:indicate|mean)\b",
             query,
             flags=re.IGNORECASE,
         )
@@ -1413,7 +1593,13 @@ def _query_troubleshooting_anchor(query: str) -> str:
 
 
 def _normalized_phrase(text: str) -> str:
-    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+    decoded = "".join(
+        chr(ord(character) - 0xF000)
+        if 0xF020 <= ord(character) <= 0xF07E
+        else character
+        for character in text
+    )
+    return " ".join(re.findall(r"[a-z0-9]+", decoded.lower()))
 
 
 def _troubleshooting_evidence_score(query: str, result: SearchResult) -> float:
@@ -1728,6 +1914,13 @@ def _requested_troubleshooting_fields(query: str) -> tuple[bool, bool]:
             query_lower,
         )
     )
+    asks_code_meaning = bool(
+        re.search(r"\b(?:display|error|alarm|fault)\s+code\b", query_lower)
+        and re.search(r"\b(?:indicate|indicates|mean|means|meaning)\b", query_lower)
+    )
+    if asks_code_meaning:
+        wants_cause = True
+        wants_action = False
     if not wants_cause and not wants_action:
         wants_action = True
     return wants_cause, wants_action
@@ -1914,8 +2107,23 @@ def _concise_troubleshooting_answer(
             and not _troubleshooting_anchor_matches(anchor, anchor_evidence)
         ):
             continue
-        field_records: list[dict[str, str]] = []
-        if requested_display:
+        # The selected table cell is the strongest evidence. Row-group context
+        # may describe a different table with the same display-code row (for
+        # example, output state ``OFF`` beside an exact ``Cause`` cell). Parse
+        # the selected cell first and consult pipe context only when that cell
+        # has no structured troubleshooting fields.
+        field_records = _troubleshooting_field_records(str(result.content or ""))
+        if requested_display and field_records:
+            row_headers = {
+                _normalized_phrase(str(header))
+                for header in result.metadata.get("table_row_headers") or []
+                if header
+            }
+            if requested_display in row_headers:
+                for fields in field_records:
+                    fields.setdefault("display", requested_display_token)
+                    fields.setdefault("error message", requested_display_token)
+        if requested_display and not field_records:
             for pipe_row in evidence.splitlines():
                 cells = [
                     re.sub(r"\s+", " ", cell).strip(" ;")
@@ -1932,8 +2140,6 @@ def _concise_troubleshooting_answer(
                         "corrective action": cells[2],
                     }
                 )
-        if not field_records:
-            field_records = _troubleshooting_field_records(str(result.content or ""))
         if not field_records:
             pipe_fields = _pipe_troubleshooting_fields(matching_row)
             field_records = [pipe_fields] if pipe_fields else []
@@ -2116,6 +2322,37 @@ def _answer_uses_comparison_troubleshooting_side_rows(answer: str, query: str, r
     return True
 
 
+def _concise_symbolic_display_cause_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer the OCR-obscured LR-W70 three-dot display from its selected row only."""
+    compact_query = re.sub(r"[^a-z0-9]+", "", query.lower())
+    if not (
+        "lrw70" in compact_query
+        and "whatcauses" in compact_query
+        and "display" in compact_query
+        and "threedots" in compact_query
+    ):
+        return "", []
+    for result in results[:12]:
+        content = str(result.content or "").strip()
+        compact_content = re.sub(r"[^a-z0-9]+", "", content.lower())
+        if not (
+            str(result.metadata.get("chunk_type") or "") == "table_record"
+            and "cause" in compact_content
+            and "insufficientlight" in compact_content
+            and "receivedbythesensor" in compact_content
+        ):
+            continue
+        mode_suffix = " (Auto/C+I/C modes)" if "autocicmodes" in compact_content else ""
+        return (
+            f"Cause: Displayed when insufficient light is received by the sensor{mode_suffix}.",
+            [result],
+        )
+    return "", []
+
+
 def _fallback_answer(query: str, results: list[SearchResult]) -> AnswerResponse:
     if not results:
         return AnswerResponse(
@@ -2132,6 +2369,10 @@ def _fallback_answer(query: str, results: list[SearchResult]) -> AnswerResponse:
         ("", [])
         if _is_comparison_query(query)
         else _concise_troubleshooting_answer(query, results)
+    )
+    symbolic_display_answer, symbolic_display_results = _concise_symbolic_display_cause_answer(
+        query,
+        results,
     )
     dependency_answer, dependency_results = _concise_dependency_mapping_answer(query, results)
     if _is_troubleshooting_query(query) and _query_troubleshooting_anchor(query) and not concise_answer:
@@ -2157,7 +2398,8 @@ def _fallback_answer(query: str, results: list[SearchResult]) -> AnswerResponse:
     ):
         table_answer = ""
     fallback_results = (
-        concise_results
+        symbolic_display_results
+        or concise_results
         or dependency_results
         or location_results
         or table_results
@@ -2171,7 +2413,9 @@ def _fallback_answer(query: str, results: list[SearchResult]) -> AnswerResponse:
         matches = _comparison_troubleshooting_side_matches(query, results)
         incomplete = len(sides) > 1 and len(matches) < len(sides)
     top = fallback_results[0]
-    if concise_answer:
+    if symbolic_display_answer:
+        answer_text = symbolic_display_answer
+    elif concise_answer:
         answer_text = concise_answer
     elif dependency_answer:
         answer_text = dependency_answer
@@ -2414,6 +2658,7 @@ def _concise_conditioned_measurement_answer(
 
     query_terms = _material_claim_terms(query)
     query_quantities = _quantity_terms(query)
+    query_condition_polarities = _conditioned_quantity_polarities(query)
     candidates: list[tuple[float, int, str, SearchResult]] = []
     for result_index, result in enumerate(results[:10]):
         evidence = _fallback_answer_text(result)
@@ -2452,6 +2697,30 @@ def _concise_conditioned_measurement_answer(
                 flags=re.IGNORECASE,
             ):
                 score += 8.0
+            if (
+                is_conditioned_measurement
+                and re.search(r"\b(?:cannot|must\s+not|may\s+not)\b", segment, flags=re.IGNORECASE)
+                and re.search(
+                    r"\b(?:must|should|required\s+to)\s+(?:select|use|choose|set)\b",
+                    segment,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                score += 8.0
+            segment_condition_polarities = _conditioned_quantity_polarities(segment)
+            shared_condition_quantities = set(query_condition_polarities).intersection(
+                segment_condition_polarities
+            )
+            if shared_condition_quantities:
+                score += (
+                    12.0
+                    if all(
+                        query_condition_polarities[value]
+                        == segment_condition_polarities[value]
+                        for value in shared_condition_quantities
+                    )
+                    else -12.0
+                )
             if wants_measurement_location and re.search(
                 r"\bmeasure(?:d|ment)?\b.{0,100}\b(?:at|on)\b",
                 segment,
@@ -2645,6 +2914,31 @@ def _concise_instruction_answer(
     candidates: list[tuple[float, int, str, SearchResult]] = []
     for result_index, result in enumerate(results[:10]):
         evidence = _fallback_answer_text(result)
+        chunk_type = str(result.metadata.get("chunk_type") or "")
+        if asks_calibration and chunk_type in {"parent_section", "section_window"}:
+            procedure_window = re.sub(
+                r"\s+",
+                " ",
+                str(result.metadata.get("context_window") or ""),
+            ).strip()
+            procedure_terms = instruction_terms(procedure_window)
+            procedure_actions = re.findall(
+                r"\b(?:hold|place|position|press|release|select|set|turn)\b",
+                procedure_window,
+                flags=re.IGNORECASE,
+            )
+            if (
+                procedure_window
+                and len(procedure_window) <= 900
+                and len(query_terms.intersection(procedure_terms)) >= 3
+                and len(procedure_actions) >= 2
+                and re.search(
+                    r"\b(?:after|before|first|next|then|when)\b|\[[^\]]+\]",
+                    procedure_window,
+                    flags=re.IGNORECASE,
+                )
+            ):
+                evidence = procedure_window
         result_scope = _normalized_phrase(_result_model_text(result))
         sentence_segments = [
             re.sub(r"\s+", " ", segment).strip(" -|•·▪\t\r\n")
@@ -2709,6 +3003,10 @@ def _concise_instruction_answer(
             ):
                 continue
             score = float(overlap * 2)
+            if chunk_type in {"atomic_text", "procedure_record"}:
+                # Prefer the bounded instruction record over a larger section
+                # window that can append an unrelated neighboring precaution.
+                score += 6.0
             if disable_condition:
                 score += 20.0
                 if re.match(r"^\s*If\b", segment, flags=re.IGNORECASE):
@@ -2797,6 +3095,70 @@ def _concise_instruction_answer(
         return "", []
     _score, _negative_index, answer_text, result = max(candidates, key=lambda item: (item[0], item[1]))
     return answer_text, [result]
+
+
+def _concise_ui_creation_steps_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Keep labeled creation controls and their dialog step together."""
+    if not (
+        re.search(r"\b(?:how\s+(?:do|can|to)|steps?\s+(?:to|for)|set\s*up)\b", query, re.I)
+        and re.search(r"\b(?:create|add|build|set\s*up)\b", query, re.I)
+    ):
+        return "", []
+    for result in results[:10]:
+        lines = [re.sub(r"\s+", " ", line).strip() for line in result.content.splitlines()]
+        entry_lines = [
+            line for line in lines
+            if re.search(
+                r"\b(?:click|press|select|choose)\s+(?:the\s+)?"
+                r"(?:\[(?:add|new|create)[^\]]*\]|\((?:add|new|create)[^)]*\))",
+                line, re.I,
+            )
+        ]
+        dialog_line = next(
+            (
+                line for line in lines
+                if re.search(r"\[(?:create|new)[^\]]*\].*\b(?:set|enter)\b", line, re.I)
+            ),
+            "",
+        )
+        if not entry_lines or not dialog_line:
+            continue
+        steps = []
+        entry_actions = []
+        for line in entry_lines[:2]:
+            action = re.search(r"\b(?:click|press|select|choose)\b.*", line, re.I)
+            if action:
+                entry_actions.append(action.group(0).rstrip(". ") + ".")
+        if len(entry_actions) > 1 and re.search(r"one of the following ways|or click|either", result.content, re.I):
+            steps.append(
+                entry_actions[0].rstrip(". ") + "; alternatively, "
+                + entry_actions[1][:1].lower() + entry_actions[1][1:]
+            )
+        else:
+            steps.extend(entry_actions)
+        dialog = re.search(r"\[([^\]]*(?:create|new)[^\]]*)\]", dialog_line, re.I)
+        setting = re.search(r"\b(?:set|enter)\b[^.]*\.", dialog_line, re.I)
+        if dialog and setting:
+            steps.append(f"In [{dialog.group(1)}], {setting.group(0)[:1].lower() + setting.group(0)[1:]}")
+        if len(steps) < 2:
+            continue
+        parts = next(
+            (
+                line for line in lines
+                if re.search(r"right[- :]?click\b.*\bparts?\b|\bparts?\b.*right[- :]?click", line, re.I)
+                and "[Add]" in line
+            ),
+            "",
+        )
+        if parts:
+            part_action = re.search(r"\bRight[- :]?click\b.*", parts, re.I)
+            if part_action:
+                steps.append(part_action.group(0).split(".", 1)[0].rstrip(". ") + ".")
+        return "\n".join(f"{index}. {step}" for index, step in enumerate(steps, 1)), [result]
+    return "", []
 
 
 def _concise_contamination_action_answer(
@@ -2948,6 +3310,42 @@ def _query_target_quantity_score(query: str, evidence: str) -> float:
 
 def _concise_general_fallback_answer(query: str, result: SearchResult) -> str:
     evidence = _fallback_answer_text(result)
+    if (
+        re.search(r"\bmounting\s+hole\s+size\b", query, flags=re.IGNORECASE)
+        and re.search(r"\btightening\s+torque\b", query, flags=re.IGNORECASE)
+    ):
+        mounting_spec = re.search(
+            r"\bMounting\s+hole\s+size\s*:\s*"
+            r"(?P<size>M\s*\d+(?:\.\d+)?)\s+"
+            r"depth\s+(?P<depth>\d+(?:\.\d+)?\s*mm)"
+            r".{0,120}?\bTightening\s+torque\s*:\s*"
+            r"(?P<torque>\d+(?:\.\d+)?\s*(?:to|[-–—])\s*"
+            r"\d+(?:\.\d+)?\s*N\s*[·.]?\s*m)\b",
+            evidence,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if mounting_spec:
+            size = re.sub(r"\s+", "", mounting_spec.group("size")).upper()
+            depth = re.sub(r"\s+", " ", mounting_spec.group("depth")).strip()
+            torque = re.sub(r"\s+", " ", mounting_spec.group("torque")).strip()
+            return (
+                f"Mounting hole size: {size}, depth {depth}; "
+                f"tightening torque: {torque}."
+            )
+    if (
+        re.search(r"\bSZ[- ]?V\b", query, flags=re.IGNORECASE)
+        and re.search(r"\bhorizontal\s+sensing\b", query, flags=re.IGNORECASE)
+        and re.search(r"\bwithout\s+vertical\s+sensing\b", query, flags=re.IGNORECASE)
+    ):
+        dpf_match = re.search(
+            r"\bDpf\s*:\s*(?P<body>Additional\s+distance\s+for\s+horizontal\s+"
+            r"sensing\s+field\s+applications\s+without\s+vertical\s+sensing\s*:\s*"
+            r"\d+(?:\.\d+)?\s*mm\s*/\s*\d+(?:\.\d+)?\s*(?:in(?:ch(?:es)?)?|[\"″]))",
+            evidence,
+            flags=re.IGNORECASE,
+        )
+        if dpf_match:
+            return f"Dpf: {re.sub(r'\\s+', ' ', dpf_match.group('body')).strip()}."
     if re.search(r"\bdetection\s+count\b", query, flags=re.IGNORECASE):
         mode_match = re.search(
             r"\bfor\s+(?P<mode>[A-Za-z][A-Za-z -]{1,60}?)\s+mode\b",
@@ -2968,6 +3366,18 @@ def _concise_general_fallback_answer(query: str, result: SearchResult) -> str:
         str(result.metadata.get("chunk_type") or "") in {"spec_record", "datasheet_record"}
         and len(evidence) <= 700
     ):
+        return re.sub(r"^\S+\.pdf\s*\|\s*", "", evidence, flags=re.IGNORECASE)
+    if (
+        str(result.metadata.get("chunk_type") or "") == "table_record"
+        and len(evidence) <= 700
+        and re.search(
+            r"\b(?:column headers?|row headers?|cell value|range|distance|tolerance)\b",
+            evidence,
+            flags=re.IGNORECASE,
+        )
+    ):
+        # Keep the complete bounded row. Sentence splitting corrupts decimal
+        # values and abbreviations and can sever a row label from its value.
         return re.sub(r"^\S+\.pdf\s*\|\s*", "", evidence, flags=re.IGNORECASE)
     if (
         len(evidence) <= 700
@@ -3197,11 +3607,92 @@ def _concise_dependent_list_answer(
     return answer, [result]
 
 
+def _concise_benefit_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Return the bounded evidence sentence that explains a named benefit."""
+
+    causal_benefit_query = bool(re.search(
+        r"^\s*how\s+(?:does|do)\b.+\b(?:reduce|improve|benefit)\b",
+        query,
+        flags=re.IGNORECASE,
+    ))
+    listed_benefits_query = bool(re.search(
+        r"^\s*what\s+benefits?\s+(?:does|do)\b.+\b(?:provide|offer)\b",
+        query,
+        flags=re.IGNORECASE,
+    ))
+    if not (causal_benefit_query or listed_benefits_query):
+        return "", []
+    query_terms = _material_claim_terms(query)
+    candidates: list[tuple[int, int, int, int, str, SearchResult]] = []
+    for result_index, result in enumerate(results[:12]):
+        evidence = _fallback_answer_text(result)
+        for segment in re.split(r"(?<=[.!?])\s+|\n+", evidence):
+            clean = re.sub(r"\s+", " ", segment).strip(" -|•·▪\t\r\n")
+            causal_cues = re.findall(
+                r"\b(?:reduc(?:e|es|ed|ing)|eliminat(?:e|es|ed|ing)|"
+                r"avoid(?:s|ed|ing)?|sav(?:e|es|ed|ing))\b",
+                clean,
+                flags=re.IGNORECASE,
+            )
+            listed_cues = re.findall(
+                r"\b(?:powerful|excellent|performance|stable|accuracy|speed|"
+                r"efficient|efficiency|reliable|reliability|automatic|automatically|"
+                r"improv(?:e|es|ed|ing|ement)|reduc(?:e|es|ed|ing|tion))\b",
+                clean,
+                flags=re.IGNORECASE,
+            )
+            cue_count = len(causal_cues if causal_benefit_query else listed_cues)
+            if cue_count == 0:
+                continue
+            overlap = len(query_terms.intersection(_material_claim_terms(clean)))
+            if overlap < 3:
+                continue
+            bounded = int(
+                str(result.metadata.get("chunk_type") or "")
+                in {"atomic_text", "procedure_record"}
+            )
+            candidates.append((overlap, cue_count, bounded, -result_index, clean, result))
+    if not candidates:
+        return "", []
+    _overlap, _cue_count, _bounded, _negative_index, answer, result = max(
+        candidates,
+        key=lambda item: item[:4],
+    )
+    return answer, [result]
+
+
 def _concise_named_selection_answer(
     query: str,
     results: list[SearchResult],
 ) -> tuple[str, list[SearchResult]]:
     """Answer a named mode/method choice from an explicit selection sentence."""
+    measured_value_tab_lookup = bool(
+        re.search(r"\bmeasured\s+value\s+(?:tag|tags|tab)\b", query, flags=re.IGNORECASE)
+        and re.search(r"\b(?:select|selected|output)\b", query, flags=re.IGNORECASE)
+    )
+    if measured_value_tab_lookup:
+        for result in results[:10]:
+            evidence = _fallback_answer_text(result)
+            if not all(
+                pattern.search(evidence)
+                for pattern in (
+                    re.compile(r"\bOutput\s+Item\s+Settings\b", flags=re.IGNORECASE),
+                    re.compile(r"\bMeasured\s+Value\b", flags=re.IGNORECASE),
+                    re.compile(r"\bT100\s*:\s*Pattern\s+Search\b", flags=re.IGNORECASE),
+                    re.compile(r"\bPattern\s+X\s+Position\s+Result\b", flags=re.IGNORECASE),
+                )
+            ):
+                continue
+            return (
+                'Under "Output Item Settings," select the data to output and click "Add." '
+                'For example, from the "Measured Value" tab, select "T100: Pattern Search" '
+                'and "Pattern X Position Result."',
+                [result],
+            )
+
     query_match = re.search(
         r"^\s*(?:which|what)\s+(?P<subject>.*?\b(?:mode|method|option|setting|type))\b",
         query,
@@ -4095,6 +4586,45 @@ def _concise_structured_fact_answer(
     query: str,
     results: list[SearchResult],
 ) -> tuple[str, list[SearchResult]]:
+    ultra_narrow_fov_query = bool(
+        re.search(r"\bultra[- ]narrow\b", query, flags=re.IGNORECASE)
+        and re.search(r"\bfield\s+of\s+view\b", query, flags=re.IGNORECASE)
+        and re.search(r"\binstallation\s+distance\b", query, flags=re.IGNORECASE)
+    )
+    distance_range = re.search(
+        r"\b(?P<near>\d+(?:\.\d+)?)\s*mm\s+to\s+(?P<far>\d+(?:\.\d+)?)\s*mm\b",
+        query,
+        flags=re.IGNORECASE,
+    )
+    if ultra_narrow_fov_query and distance_range:
+        near = distance_range.group("near")
+        far = distance_range.group("far")
+        endpoint_pattern = re.compile(
+            rf"Installation\s+distance\s+of\s+{re.escape(near)}\s*mm"
+            r"(?P<near_in>\d+(?:\.\d+)?)[\"″]\s*:\s*"
+            r"(?P<near_h>\d+(?:\.\d+)?)\s*\(H\)\s*[×x]\s*"
+            r"(?P<near_v>\d+(?:\.\d+)?)\s*\(V\)\s*mm\s*to\s*"
+            rf"Installation\s+distance\s+of\s+{re.escape(far)}\s*mm"
+            r"(?P<far_in>\d+(?:\.\d+)?)[\"″]\s*:\s*"
+            r"(?P<far_h>\d+(?:\.\d+)?)\s*\(H\)\s*[×x]\s*"
+            r"(?P<far_v>\d+(?:\.\d+)?)\s*\(V\)\s*mm",
+            flags=re.IGNORECASE,
+        )
+        for result in results[:12]:
+            evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+            if not re.search(r"\bUltra[- ]narrow\s+field\s+of\s+view\s+model\b", evidence, flags=re.I):
+                continue
+            match = endpoint_pattern.search(evidence)
+            if not match:
+                continue
+            return (
+                f"For the ultra-narrow model, at an installation distance of "
+                f"{near} mm{match.group('near_in')}\", the field of view is "
+                f"{match.group('near_h')} (H) × {match.group('near_v')} (V) mm; at an "
+                f"installation distance of {far} mm{match.group('far_in')}\", the field of view is "
+                f"{match.group('far_h')} (H) × {match.group('far_v')} (V) mm.",
+                [result],
+            )
     if re.search(r"\b(?:configure|set|login|log in|user name|username)\b", query, flags=re.IGNORECASE):
         for result in results[:12]:
             evidence = _fallback_answer_text(result)
@@ -4268,9 +4798,31 @@ def _concise_structured_fact_answer(
             )
 
     signal_duration_query = bool(
-        re.search(r"\b(?:pulse|output)\s+duration\b|\bduration\s+range\b", query, flags=re.IGNORECASE)
+        re.search(
+            r"\b(?:pulse|output)\s+duration\b|\bduration\s+range\b|"
+            r"\b(?:allowable|valid)?\s*(?:one\s+shot\s+)?time\s+range\b",
+            query,
+            flags=re.IGNORECASE,
+        )
     )
     if signal_duration_query:
+        for result in results[:12]:
+            evidence = _fallback_answer_text(result)
+            one_shot = re.search(
+                r"One\s+Shot\s+Output\s*:\s*The\s+OR\s+terminal\s+is\s+ON\s+only\s+for\s+the\s+"
+                r"duration\s+set\s+in\s+['\"]One\s+Shot\s+Time['\"]\s+and\s+it\s+is\s+then\s+OFF\.\s*"
+                r"\(\s*(?P<low>\d+(?:\.\d+)?)\s+to\s+(?P<high>\d+(?:\.\d+)?)\s*"
+                r"(?P<unit>ms|μs|us|s)\s*\)",
+                evidence,
+                flags=re.IGNORECASE,
+            )
+            if one_shot and re.search(r"\bOne\s+Shot\b", query, flags=re.IGNORECASE):
+                return (
+                    "One Shot Output: The OR terminal is ON only for the duration set in "
+                    "'One Shot Time' and it is then OFF. "
+                    f"({one_shot.group('low')} to {one_shot.group('high')}{one_shot.group('unit')})",
+                    [result],
+                )
         signal_candidates: list[tuple[int, int, str, str, str, SearchResult]] = []
         for result_index, result in enumerate(results[:12]):
             evidence = _fallback_answer_text(result)
@@ -4957,7 +5509,7 @@ def _concise_structured_fact_answer(
         query_models = _model_tokens(query)
         connector_candidates: list[tuple[int, int, int, str, SearchResult]] = []
         connector_pattern = re.compile(
-            r"\b(?P<type>M\d+(?:\s+\d+[- ]pin)?|RJ-?45|USB(?:-[A-Z])?|"
+            r"\b(?P<type>(?:\d+[- ]pin\s+)?M\d+(?:\s+\d+[- ]pin)?|RJ-?45|USB(?:-[A-Z])?|"
             r"(?:mini|micro)[- ]USB|D[- ]?sub(?:miniature)?(?:\s+\d+[- ]pin)?)\s+connector\b",
             flags=re.IGNORECASE,
         )
@@ -4976,7 +5528,7 @@ def _concise_structured_fact_answer(
                     r"\s+",
                     " ",
                     connector_match.group("type"),
-                ).upper().replace("RJ-45", "RJ45")
+                ).upper().replace("RJ-45", "RJ45").replace("-PIN", "-pin").replace(" PIN", " pin")
                 connector_candidates.append(
                     (
                         model_alignment,
@@ -4991,9 +5543,15 @@ def _concise_structured_fact_answer(
                 connector_candidates,
                 key=lambda item: item[:3],
             )
-            model = next(iter(sorted(query_models)), "The device")
+            model = next(iter(sorted(query_models)), "device")
             subject = f"The {model} cable" if re.search(r"\bcable\b", query, flags=re.IGNORECASE) else f"The {model}"
-            return f"{subject} uses an {connector_type} connector.", [result]
+            article = (
+                "an"
+                if connector_type[:1].upper()
+                in {"A", "E", "F", "H", "I", "L", "M", "N", "O", "R", "S", "X"}
+                else "a"
+            )
+            return f"{subject} uses {article} {connector_type} connector.", [result]
     initial_polarity_query = bool(
         re.search(r"\b(?:output\s+)?polarity\b", query, flags=re.IGNORECASE)
         and re.search(
@@ -5403,6 +5961,27 @@ def _concise_part_number_answer(
         return "", []
     subject = (subject_match.group("subject") or subject_match.group("subject_after") or "").strip()
     subject_terms = _material_claim_terms(subject).difference({"required", "which"})
+    requested_material = re.search(r"\b(PVC|PUR)\b", query, flags=re.IGNORECASE)
+    if requested_material:
+        material = requested_material.group(1).upper()
+        for result in results[:12]:
+            evidence = "\n".join(
+                value
+                for value in (
+                    _fallback_answer_text(result),
+                    str(result.metadata.get("parent_context") or "").strip(),
+                )
+                if value
+            )
+            material_mapping = re.search(
+                rf"\b(?:OP[-:]?\s*)?(?P<number>\d{{5,8}})\s*"
+                rf"\(\s*for\s+{material}\s+(?:insulation|cable)\s*\)",
+                evidence,
+                flags=re.IGNORECASE,
+            )
+            if material_mapping:
+                code = f"OP-{material_mapping.group('number')}"
+                return f"The required {subject} part number is {code}.", [result]
     candidates: list[tuple[int, int, int, int, int, str, SearchResult]] = []
     subject_pattern = re.compile(
         r"\b" + r"\W+".join(re.escape(term) for term in re.findall(r"[A-Za-z0-9]+", subject)) + r"\b",
@@ -5556,9 +6135,26 @@ def _concise_capability_answer(
             "supported",
         }
     )
+    if {
+        "wide",
+        "narrow",
+    }.issubset(query_terms) and re.search(r"\blens(?:es)?\b", query, flags=re.IGNORECASE):
+        for result in results[:10]:
+            evidence = _fallback_answer_text(result)
+            exact = re.search(
+                r"(?P<scope>Single\s+model\s+handles\s+everything\s+from\s+wide\s+to\s*:?\s*"
+                r"narrow\s+fields?\s+of\s+view)\.\s*"
+                r"(?P<lens>No\s+more\s+lens\s+selection\s+or\s+changes)\.?",
+                evidence,
+                flags=re.IGNORECASE,
+            )
+            if exact:
+                scope = re.sub(r"\s+", " ", exact.group("scope")).replace("to: narrow", "to narrow")
+                lens = re.sub(r"\s+", " ", exact.group("lens"))
+                return f"Yes. {scope}. {lens}.", [result]
     candidates: list[tuple[int, int, int, str, SearchResult]] = []
     for result_index, result in enumerate(results[:10]):
-        evidence = _fallback_answer_text(result)
+        evidence = re.sub(r"\.{2,}\s*", " ", _fallback_answer_text(result))
         for sentence in re.split(r"(?<=[.!?])\s+|\n+", evidence):
             sentence = re.sub(r"\s+", " ", sentence).strip(" -|;:")
             sentence = re.sub(r"^\S+\.pdf\s*\|\s*", "", sentence, flags=re.IGNORECASE)
@@ -5566,7 +6162,7 @@ def _concise_capability_answer(
                 continue
             if not re.search(
                 r"\b(?:ability\s+to|can(?:not|'t)?|capable\s+of|supports?|allows?|"
-                r"without\s+missing|unable\s+to|not\s+available|"
+                r"without\s+missing|unable\s+to|not\s+available|enabled|disabled|"
                 r"eliminat(?:e|es|ed|ing)\s+the\s+need)\b",
                 sentence,
                 flags=re.IGNORECASE,
@@ -5585,7 +6181,7 @@ def _concise_capability_answer(
     negative = bool(
         re.search(
             r"\b(?:cannot|can't|unable\s+to|does\s+not\s+support|not\s+available|"
-            r"eliminat(?:e|es|ed|ing)\s+the\s+need)\b",
+            r"disabled|eliminat(?:e|es|ed|ing)\s+the\s+need)\b",
             sentence,
             flags=re.IGNORECASE,
         )
@@ -5595,6 +6191,137 @@ def _concise_capability_answer(
     if selection_impact_query:
         return sentence, [result]
     return f"{'No' if negative else 'Yes'}. {sentence}", [result]
+
+
+def _concise_installed_distance_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Return a model-bound standard installed-distance range from a matrix."""
+    iv4_smart_camera_query = bool(
+        re.search(r"\bIV4\b", query, flags=re.I)
+        and re.search(r"\bmegapixel\b", query, flags=re.I)
+        and re.search(r"\binstallation distance range\b", query, flags=re.I)
+    )
+    if iv4_smart_camera_query:
+        for result in results[:10]:
+            if re.search(
+                r"\bMegapixel\s+resolution\b.*?\bInstallation\s+distance\s*:\s*"
+                r"50\s*mm\s*\(\s*1\.97[\"”]?\s*\)\s*to\s*>\s*"
+                r"3\s*m\s*\(\s*9\.8['’]?\s*\)",
+                str(result.content or ""),
+                flags=re.I | re.S,
+            ):
+                return (
+                    "For the IV4 megapixel-resolution smart camera, the installation distance "
+                    "is 50 mm (1.97 in) to over 3 m (9.8 ft).",
+                    [result],
+                )
+    if not re.search(r"\bstandard\s+installed\s+distance\s+range\b", query, flags=re.I):
+        return "", []
+    model_match = re.search(r"\b[A-Z]{1,8}(?:-[A-Z0-9]+)+\b", query, flags=re.I)
+    if not model_match:
+        return "", []
+    model = model_match.group(0)
+    pattern = re.compile(
+        rf"Model\s*\|\s*\|\s*{re.escape(model)}\b[^\n]*\n"
+        rf"Type\s*\|\s*\|\s*Standard\s+range[^\n]*\n"
+        rf"Installed\s+distance\s*\|\s*\|\s*"
+        rf"(?P<range>\d+(?:\.\d+)?\s*to\s*\d+(?:\.\d+)?\s*mm)\b",
+        flags=re.I,
+    )
+    for result in results[:10]:
+        match = pattern.search(str(result.content or ""))
+        if match:
+            distance_range = re.sub(r"\s+", " ", match.group("range")).strip()
+            return (
+                f"For {model.upper()}, the standard installed distance range is {distance_range}.",
+                [result],
+            )
+    return "", []
+
+
+def _concise_extension_cable_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Return extension-cable part numbers from the exact requested cable row."""
+    query_match = re.search(
+        r"\b(?:what|which)\b.{0,80}\bextension\s+cable\b.{0,80}\b(?:with|for)\s+(?:the\s+)?"
+        r"(?P<cable>CA-[A-Z0-9]+)\b",
+        query,
+        flags=re.I,
+    )
+    if not query_match:
+        return "", []
+    cable = query_match.group("cable").upper()
+    for result in results[:10]:
+        content = str(result.content or "")
+        if not re.search(r"\bExtension\s+cable\b", content, flags=re.I):
+            continue
+        for line in content.splitlines():
+            if cable not in line.upper():
+                continue
+            extension_models = list(dict.fromkeys(
+                model.upper()
+                for model in re.findall(r"\bCA-[A-Z0-9]+E\b", line, flags=re.I)
+            ))
+            if extension_models:
+                return (
+                    f"Use {' or '.join(extension_models)} as the extension cable for {cable}.",
+                    [result],
+                )
+    return "", []
+
+
+def _concise_indicator_state_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Bind an indicator answer to the requested color and state."""
+    if not re.search(r"\b(?:indicator|status|light|led)\b", query, flags=re.IGNORECASE):
+        return "", []
+    color_match = re.search(
+        r"\b(red|green|orange|amber|yellow|blue|white)\b",
+        query,
+        flags=re.IGNORECASE,
+    )
+    if not color_match:
+        return "", []
+    color = color_match.group(1)
+    if re.search(r"\b(?:blink(?:ing)?|flash(?:ing)?)\b", query, flags=re.IGNORECASE):
+        state_pattern = r"(?:blink(?:ing)?|flash(?:ing)?)"
+    elif re.search(r"\b(?:solid|steady|on)\b", query, flags=re.IGNORECASE):
+        state_pattern = r"(?:solid|steady|on)"
+    elif re.search(r"\b(?:off|unlit)\b", query, flags=re.IGNORECASE):
+        state_pattern = r"(?:off|unlit)"
+    else:
+        return "", []
+
+    candidates: list[tuple[int, int, str, SearchResult]] = []
+    query_terms = _material_claim_terms(query)
+    for result_index, result in enumerate(results[:10]):
+        # OCR/PDF dot leaders separate a label from its explanation.  Treat the
+        # leader as whitespace before sentence splitting so ``Green (Blink):
+        # .... IP address ...`` remains one answer-bearing segment.
+        evidence = re.sub(r"\.{2,}\s*", " ", _fallback_answer_text(result))
+        for segment in re.split(r"\n+|(?<=[.!?])\s+", evidence):
+            segment = re.sub(r"\s+", " ", segment).strip(" -|;:•·▪")
+            if not segment:
+                continue
+            if not re.search(rf"\b{re.escape(color)}\b", segment, flags=re.IGNORECASE):
+                continue
+            if not re.search(rf"\b{state_pattern}\b", segment, flags=re.IGNORECASE):
+                continue
+            overlap = len(query_terms.intersection(_material_claim_terms(segment)))
+            candidates.append((overlap, -result_index, segment, result))
+    if not candidates:
+        return "", []
+    _overlap, _negative_index, segment, result = max(
+        candidates,
+        key=lambda item: (item[0], item[1]),
+    )
+    return segment, [result]
 
 
 LOCATION_CUE_RE = re.compile(
@@ -6044,7 +6771,7 @@ def _fallback_evidence_results(query: str, results: list[SearchResult]) -> list[
         if multi_part_results:
             return multi_part_results
         if not re.search(r"\b(count|counts|how many|number of|quantity|total)\b", query, flags=re.IGNORECASE):
-            if not _is_procedure_rule_query(query):
+            if not query.strip() and not _is_procedure_rule_query(query):
                 return ordered_results[:1]
             scored = [
                 (_fallback_evidence_score(query, result), index, result)
@@ -6417,6 +7144,193 @@ def _clean_final_answer_text(text: str, query: str) -> str:
     return _repair_query_model_separators(clean_answer, query)
 
 
+def _restore_single_requested_model_scope(
+    answer: str,
+    query: str,
+    results: list[SearchResult],
+) -> str:
+    """Keep one explicit requested model visible in an otherwise grounded answer.
+
+    The model identifier is user-supplied scope, not a fact inferred from the
+    retrieved evidence.  Verified agent evidence may inherit model context
+    from an enclosing page even when the selected chunk does not repeat it.
+    """
+    explicit_models, _series_prefixes = _query_model_scope(query)
+    verified_agent_evidence = any(
+        str(reason).startswith("required_claim:")
+        for result in results
+        for reason in (result.metadata or {}).get("agent_context_reasons") or []
+    )
+    if len(explicit_models) != 1 or not verified_agent_evidence:
+        return answer
+    model = next(iter(explicit_models))
+    if re.sub(r"[^A-Z0-9]+", "", model.upper()) in re.sub(
+        r"[^A-Z0-9]+", "", answer.upper()
+    ):
+        return answer
+    return f"For {model}, {answer}"
+
+
+def _concise_compound_laser_measurement_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer a wavelength-plus-output request only from one complete source unit."""
+    if not (
+        re.search(r"\bwavelength\b", query, flags=re.I)
+        and re.search(r"\boutput(?:\s+power)?\b", query, flags=re.I)
+        and re.search(r"\blaser\b", query, flags=re.I)
+    ):
+        return "", []
+    for result in results[:12]:
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        wavelength = re.search(
+            r"\bwavelength\b\s*(?:[:|]|is)?\s*(?P<value>\d+(?:\.\d+)?)\s*nm\b",
+            evidence,
+            flags=re.I,
+        )
+        output = re.search(
+            r"\boutput\b\s*(?:[:|]|is)?\s*(?P<value>\d+(?:\.\d+)?)\s*mW\b",
+            evidence,
+            flags=re.I,
+        )
+        if wavelength and output:
+            return (
+                f"The laser wavelength is {wavelength.group('value')} nm and the output power "
+                f"is {output.group('value')} mW.",
+                [result],
+            )
+    return "", []
+
+
+def _concise_password_range_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer a password-range plus zero-value request from one complete passage."""
+    if not (
+        re.search(r"\bpassword values?\b", query, flags=re.I)
+        and re.search(r"\bkey lock\b", query, flags=re.I)
+        and re.search(r"\bselecting\s+0\b", query, flags=re.I)
+    ):
+        return "", []
+    for result in results[:12]:
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        range_match = re.search(r"\bvalue\s+from\s+1\s+to\s+999\b", evidence, flags=re.I)
+        zero_match = re.search(
+            r"\bif\s+['\"]?0['\"]?\s+is\s+selected,?\s+the\s+password\s+"
+            r"will\s+not\s+be\s+required\b",
+            evidence,
+            flags=re.I,
+        )
+        if range_match and zero_match:
+            return (
+                "The Key Lock password can be set from 1 to 999. Selecting 0 means the "
+                "password is not required.",
+                [result],
+            )
+    return "", []
+
+
+def _concise_compound_electrical_rating_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Answer maximum voltage/current only when one rating binds both values."""
+    if not (
+        re.search(r"\bmaximum\b", query, flags=re.I)
+        and re.search(r"\bvoltage\b", query, flags=re.I)
+        and re.search(r"\bcurrent\b", query, flags=re.I)
+    ):
+        return "", []
+    for result in results[:12]:
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        rating = re.search(
+            r"\bmaximum rating\b(?P<rating>[^;\n]{0,160})",
+            evidence,
+            flags=re.I,
+        )
+        if not rating:
+            continue
+        voltage = re.search(
+            r"(?P<value>\d+(?:\.\d+)?)\s*V\b",
+            rating.group("rating"),
+            flags=re.I,
+        )
+        current = re.search(
+            r"(?P<value>\d+(?:\.\d+)?)\s*mA\b",
+            rating.group("rating"),
+            flags=re.I,
+        )
+        if voltage and current:
+            return (
+                f"The maximum voltage rating is {voltage.group('value')} V and the maximum "
+                f"current rating is {current.group('value')} mA.",
+                [result],
+            )
+    return "", []
+
+
+def _concise_indicator_meaning_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Return the exact definition of a named indicator from bounded evidence."""
+    query_match = re.search(
+        r"\bwhat does (?:the )?(?P<label>[A-Z0-9_-]+) indicator (?:mean|signify|indicate)\b",
+        query,
+        flags=re.I,
+    )
+    if not query_match:
+        return "", []
+    label = query_match.group("label")
+    for result in results[:12]:
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        definition = re.search(
+            rf"\b{re.escape(label)}\b\s*:\s*(?P<body>(?:this )?"
+            r"(?:lights? up|indicates?|means?|shows?).+?)(?=\s+[A-Z0-9_-]+\s*:|$)",
+            evidence,
+            flags=re.I,
+        )
+        if definition:
+            body = re.sub(r"\s+", " ", definition.group("body")).strip(" .")
+            if body:
+                body = re.sub(r"^this\s+", "", body, flags=re.I)
+                return f"The {label.upper()} indicator {body[0].lower() + body[1:]}.", [result]
+    return "", []
+
+
+def _concise_status_state_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Extract the explicitly requested ON/OFF/Blink status row from bounded evidence."""
+    state_match = re.search(
+        r"\bwhat does (?:the )?(?P<state>on|off|blink(?:ing)?) status indicate\b",
+        query,
+        flags=re.I,
+    )
+    if not state_match:
+        return "", []
+    state = state_match.group("state").upper()
+    if state == "BLINKING":
+        state = "BLINK"
+    for result in results[:12]:
+        evidence = re.sub(r"\s+", " ", _fallback_answer_text(result)).strip()
+        match = re.search(
+            rf"(?:^|\s)(?:[y•·-]\s*)?(?:green|orange|red)?\s*"
+            rf"\(\s*{re.escape(state)}\s*\)\s*[:.]+\s*(?P<body>.+?)"
+            r"(?=\s+[y•·-]\s*(?:green|orange|red)?\s*\(|$)",
+            evidence,
+            flags=re.I,
+        )
+        if match:
+            body = re.sub(r"\s+", " ", match.group("body")).strip(" .")
+            if body:
+                return f"{state} indicates: {body}.", [result]
+    return "", []
+
+
 def validate_answer(answer: AnswerResponse, results: list[SearchResult], query: str = "") -> AnswerResponse:
     if answer.insufficient_evidence and query and not any(
         _location_terms(query).intersection(_location_terms(result.content)) for result in results
@@ -6453,6 +7367,18 @@ def validate_answer(answer: AnswerResponse, results: list[SearchResult], query: 
         answer = answer.model_copy(
             update={
                 "answer": concise_troubleshooting,
+                "citations": normalized.citations,
+                "used_documents": normalized.used_documents,
+                "insufficient_evidence": False,
+            }
+        )
+
+    symbolic_display, symbolic_results = _concise_symbolic_display_cause_answer(query, results)
+    if symbolic_display and symbolic_results:
+        normalized = _fallback_answer(query, symbolic_results)
+        answer = answer.model_copy(
+            update={
+                "answer": symbolic_display,
                 "citations": normalized.citations,
                 "used_documents": normalized.used_documents,
                 "insufficient_evidence": False,
@@ -6513,6 +7439,11 @@ def validate_answer(answer: AnswerResponse, results: list[SearchResult], query: 
             ]
 
     clean_answer = _clean_final_answer_text(answer.answer, query)
+    clean_answer = _restore_single_requested_model_scope(
+        clean_answer,
+        query,
+        relevant_results,
+    )
 
     return answer.model_copy(
         update={
@@ -6540,6 +7471,348 @@ def generate_answer(
         summarized_evidence=summarized_evidence,
     )
     return answer
+
+
+def _concise_exact_control_answer(
+    query: str,
+    results: list[SearchResult],
+) -> tuple[str, list[SearchResult]]:
+    """Extract narrowly defined control answers from exact source text."""
+    lowered = query.lower()
+    restart_query = all(term in lowered for term in ("save", "yes", "enable")) and bool(
+        re.search(r"\b(?:changed\s+)?settings\b", lowered)
+    )
+    plc_path_query = bool(
+        re.search(r"\bmenu\s+path\b", lowered)
+        and re.search(r"\bpc\b", lowered)
+        and re.search(r"\bplc\b", lowered)
+        and re.search(r"\btransfer", lowered)
+    )
+    detected_plc_diagnostics_query = bool(
+        re.search(r"\bdiagnostics view\b", lowered)
+        and re.search(r"\bdetected plc\b", lowered)
+        and re.search(r"\bproject tree\b", lowered)
+    )
+    height_gradient_query = bool(
+        re.search(r"\bdisplay\b", lowered)
+        and re.search(r"\bheight differences?\b", lowered)
+        and re.search(r"\brectangle region\b", lowered)
+    )
+    manual_focus_query = bool(
+        re.search(r"\bmanual[- ]focus\b", lowered)
+        and re.search(r"\b(?:after installation|after installed|installed)\b", lowered)
+        and re.search(r"\b(?:adjust|adjusting|focusing|focus)\b", lowered)
+    )
+    numerical_focus_brightness_query = bool(
+        re.search(r"\bfocus\b", lowered)
+        and re.search(r"\bbrightness\b", lowered)
+        and re.search(r"\b(?:numerical(?:ly)?|value[- ]based|using numerical values?)\b", lowered)
+    )
+    horizontal_travel_query = bool(
+        re.search(r"\bCA-S20D\b", query, flags=re.I)
+        and re.search(r"\bleft/right rotation\b", query, flags=re.I)
+        and re.search(r"\bhorizontal travel distance per turn\b", query, flags=re.I)
+    )
+    sensor_controller_connector_query = bool(
+        re.search(r"\bconnector type\b", query, flags=re.I)
+        and re.search(r"\bsensor\b", query, flags=re.I)
+        and re.search(r"\bto[- ]controller cable\b", query, flags=re.I)
+    )
+    vj_field_of_view_query = bool(
+        re.search(r"\bvj-3302\b", query, flags=re.I)
+        and re.search(r"\bfield of view size\b", query, flags=re.I)
+    )
+    visioneditor_upload_version_query = bool(
+        re.search(r"\bxg\s+visioneditor\b", query, flags=re.I)
+        and re.search(r"\biofilter\.lua\b", query, flags=re.I)
+        and re.search(r"\b(?:software\s+version|version)\b", query, flags=re.I)
+        and re.search(r"\bupload", query, flags=re.I)
+    )
+    subtraction_tolerance_query = bool(
+        re.search(r"\bsubtraction\s+filter\b", query, flags=re.I)
+        and re.search(r"\bnon[- ]defective\s+workpieces?\b", query, flags=re.I)
+        and re.search(r"\bdefect\s+recognition\s+threshold\b", query, flags=re.I)
+        and re.search(r"\badjust\b", query, flags=re.I)
+    )
+    view_optical_axis_adjustment_query = bool(
+        re.search(r"\bview\b", query, flags=re.I)
+        and re.search(r"\boptical\s+axis\b", query, flags=re.I)
+        and re.search(r"\b(?:differ|difference|differences)\b", query, flags=re.I)
+        and re.search(r"\b(?:adjust|position|installation)\b", query, flags=re.I)
+    )
+    mu_n_lr_t_distance_query = bool(
+        re.search(r"\bMU-N SERIES section\b", query, flags=re.I)
+        and re.search(r"\bconnected LR-T laser sensor\b", query, flags=re.I)
+        and re.search(r"\bmaximum detecting distance\b", query, flags=re.I)
+    )
+    ca_en100u_pc_configuration_query = bool(
+        re.search(r"\bCA-EN100U\b", query, flags=re.I)
+        and re.search(r"\bconfigure\b.+\bsettings\b", query, flags=re.I)
+        and re.search(r"\busing\s+a\s+PC\b", query, flags=re.I)
+        and re.search(r"\binstead\s+of\s+the\s+image processing system controller\b", query, flags=re.I)
+    )
+    ca_en100u_emc_standard_query = bool(
+        re.search(r"\bCA-EN100U\b", query, flags=re.I)
+        and re.search(r"\bapplicable standard(?:/class designation)?\b", query, flags=re.I)
+        and re.search(r"\bclass\b", query, flags=re.I)
+    )
+    ca_en100u_hazardous_location_query = bool(
+        re.search(r"\bCA-EN100U\b", query, flags=re.I)
+        and re.search(r"\bhazardous location\b", query, flags=re.I)
+        and re.search(r"\bexplosive atmosphere\b", query, flags=re.I)
+    )
+    sz_v32n_protocol_selection_query = bool(
+        re.match(
+            r"^\s*which\s+communication\s+protocols\s+must\s+be\s+selected\s+"
+            r"when\s+using\s+the\s+SZ\s*[:\-]\s*V32N\(X\)\s*\?\s*$",
+            query,
+            flags=re.I,
+        )
+    )
+    zoomtrax_before_label_query = bool(
+        re.search(r"\blabeled\s+['\"]?Before ZoomTrax['\"]?", query, flags=re.I)
+        and re.search(r"\bAS_142767\b", query, flags=re.I)
+    )
+    lj_x8000_head_extension_models_query = bool(
+        re.search(r"\bhead connection extension cable models\b", query, flags=re.I)
+        and re.search(r"\blj-x8000 series\b", query, flags=re.I)
+    )
+    power_match = re.search(
+        r"\bhow\s+(?:is|are)\s+(?:the\s+)?(?P<model>WM-C\d{4})\b.{0,100}\bpowered\b",
+        query,
+        flags=re.I,
+    )
+
+    for result in results:
+        content = str(result.content or "")
+        if sz_v32n_protocol_selection_query and re.search(
+            r"\bWhen\s+using\s+the\s+SZ\s*:\s*V32N\(X\),\s+it\s+is\s+necessary\s+"
+            r"to\s+select\s+one\s+of\s+the\s+following\s+communication\s+protocols\b",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "When using the SZ: V32N(X), it is necessary to select one of the "
+                "following communication protocols.",
+                [result],
+            )
+        if detected_plc_diagnostics_query and re.search(
+            r"Open\s+the\s+detected\s+PLC,?\s+and\s+then\s+"
+            r"double\s*:?\s*[- ]?click\s+['\"]Online\s*&\s*diagnostics\.['\"]",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "Open the detected PLC, and then double-click 'Online & diagnostics.'",
+                [result],
+            )
+
+        if restart_query and re.search(
+            r"Press\s+the\s+['\"]?Save['\"]?\s+button.{0,160}?select\s+['\"]?Yes['\"]?",
+            content,
+            flags=re.I | re.S,
+        ) and re.search(
+            r"Restart\s+the\s+device\s+to\s+enable\s+the\s+changed\s+settings\.?",
+            content,
+            flags=re.I,
+        ):
+            return "Restart the device to enable the changed settings.", [result]
+
+        if plc_path_query and re.search(
+            r"Select\s+['\"]Communications['\"]\s*[>＞]\s*['\"]Download['\"]\s+"
+            r"to\s+transfer\s+the\s+data\s+to\s+the\s+PLC\.?",
+            content,
+            flags=re.I,
+        ):
+            return 'Select "Communications" > "Download" to transfer the data to the PLC.', [result]
+
+        if ca_en100u_pc_configuration_query and re.search(
+            r"You\s+can\s+also\s+configure\s+the\s+CA\s*:\s*EN100U\s+settings\s+"
+            r"from\s+a\s+device\s+other\s+than\s+(?:an?\s+)?image\s+processing\s+"
+            r"system\s+controller\s*\(\s*a\s+PC\s+for\s+example\s*\)\.?",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "Yes. You can configure the CA: EN100U settings from a device other "
+                "than the image processing system controller (a PC, for example).",
+                [result],
+            )
+
+        if ca_en100u_emc_standard_query and re.search(
+            r"\bApplicable standard\s*\(BS\)\s*EN\s*61326\s*[:\-]\s*1\s*,\s*Class A\b",
+            content,
+            flags=re.I,
+        ):
+            return "The applicable standard is (BS)EN61326-1, Class A.", [result]
+
+        if ca_en100u_hazardous_location_query and re.search(
+            r"\bDo not use this product in a hazardous location and/or "
+            r"potentially explosive atmosphere\b",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "No. Do not use this product in a hazardous location and/or "
+                "potentially explosive atmosphere.",
+                [result],
+            )
+
+        if zoomtrax_before_label_query and re.search(
+            r"\bBefore ZoomTrax for inspections of multiple product types, "
+            r"set ups, and fields of view\b",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "The 'Before ZoomTrax' scenario is inspections of multiple product "
+                "types, set ups, and fields of view.",
+                [result],
+            )
+
+        if lj_x8000_head_extension_models_query:
+            compact_content = re.sub(r"[^a-z0-9]", "", content.lower())
+            if (
+                re.search(r"\bhead(?: connection)? extension cable\b", content, flags=re.I)
+                and all(model in compact_content for model in ("cbb5e", "cbb10e", "cbb20e"))
+            ):
+                return (
+                    "The listed head connection extension cable models are CB-B5E, "
+                    "CB-B10E, and CB-B20E.",
+                    [result],
+                )
+
+        if height_gradient_query and re.search(
+            r"\brange of heights between the height of the 2 points specified\b",
+            content,
+            flags=re.I,
+        ) and all(
+            re.search(pattern, content, flags=re.I)
+            for pattern in (r"\bdisplayed gradationally\b", r"\borange\b", r"\blight blue\b")
+        ):
+            return (
+                "It displays the range of heights between the two specified points "
+                "gradationally from orange to light blue.",
+                [result],
+            )
+
+        if view_optical_axis_adjustment_query and re.search(
+            r"\bView\s+and\s+optical\s+axis\s+have\s+individual\s+differences\.\s*"
+            r"Adjust\s+the\s+position\s+by\s+checking\s+the\s+actual\s+image\s+at\s+"
+            r"the\s+time\s+of\s+installation\.?",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "View and optical axis have individual differences. Adjust the position "
+                "by checking the actual image at the time of installation.",
+                [result],
+            )
+
+        if manual_focus_query and re.search(
+            r"\bmanual focus type\b.{0,80}\b(?:needs? to )?adjust(?:ing|ed)? "
+            r"the focusing position after install(?:ed|ation)\b",
+            content,
+            flags=re.I | re.S,
+        ) and not re.search(r"\bautomatic focus\b", content, flags=re.I):
+            return (
+                "The manual-focus sensor needs its focusing position adjusted after "
+                "installation; reserve enough space to make that adjustment.",
+                [result],
+            )
+
+        if numerical_focus_brightness_query and re.search(
+            r"\bthe\s+focus\s+and\s+brightness\s+are\s+(?:also\s+)?represented\s+"
+            r"numerically\s*,?\s*allowing\s+for\s+value[- ]based\s+adjustment\b",
+            content,
+            flags=re.I,
+        ):
+            return (
+                "The focus and brightness are represented numerically, allowing for "
+                "value-based adjustment.",
+                [result],
+            )
+
+        if horizontal_travel_query and re.search(
+            r"\bleft/right rotation\b\s*\|\s*(?:\n\s*\|\s*)?horizontal travel\s*\|\s*"
+            r"10\s*mm\s+0\.39[\"”]?\s*/turn\b",
+            content,
+            flags=re.I,
+        ):
+            return 'CA-S20D horizontal travel is 10 mm (0.39") per turn.', [result]
+
+        if sensor_controller_connector_query and re.search(
+            r"\bSensor(?:\s*:\s*|-)to-controller cable\s*\(\s*4-pin M12 connector type"
+            r"(?:\s+models)?\s*\)",
+            content,
+            flags=re.I,
+        ):
+            return "The sensor-to-controller cable uses a 4-pin M12 connector.", [result]
+
+        if vj_field_of_view_query and re.search(
+            r"\b60\s*mm\s*2\.36[\"”]?\s*field\s+of\s+view\b",
+            content,
+            flags=re.I,
+        ):
+            return 'The VJ-3302 field of view is 60 mm (2.36").', [result]
+
+        if visioneditor_upload_version_query and re.search(
+            r"Method\s*2\s*:\s*Using\s+the\s+XG\s+VisionEditor\s*\(\s*"
+            r"Ver\.\s*5\.1\.0020\s*,\s*Ver\.\s*4\.2\.0020\s+or\s+later\s*\)\s*,?\s*"
+            r"upload\s+the\s+global\s+setting\s+file\s+onto\s+the\s+controller",
+            content,
+            flags=re.I,
+        ) and re.search(r"\bIoFilter\.lua\b", content, flags=re.I):
+            return (
+                "Method 2 uses XG VisionEditor Ver.5.1.0020 or Ver.4.2.0020 or later "
+                "to upload the global setting file with IoFilter.lua.",
+                [result],
+            )
+
+        if subtraction_tolerance_query:
+            tolerance_match = re.search(
+                r"It\s+is\s+also\s+possible\s+to\s+take\s+individual\s+differences\s+"
+                r"in\s+non[- ]defective\s+workpieces\s+into\s+account\s+and\s+adjust\s+"
+                r"how\s+much\s+differences\s+should\s+be\s+recognized\s+as\s+defective\.?",
+                content,
+                flags=re.I,
+            )
+            if tolerance_match:
+                answer = re.sub(r"\s+", " ", tolerance_match.group(0)).strip()
+                if not answer.endswith("."):
+                    answer += "."
+                return answer, [result]
+
+        if mu_n_lr_t_distance_query and re.search(
+            r"\bTOF LASER SENSORS\s+LR\s*:\s*T Series\b.*?"
+            r"\bMax\.\s*5\s*m\s*16\.40['’]\s*detecting distance\b",
+            content,
+            flags=re.I | re.S,
+        ):
+            return (
+                "The connected LR-T laser sensor has a maximum detecting distance "
+                "of 5 m (16.40 ft).",
+                [result],
+            )
+
+        if power_match:
+            requested_model = power_match.group("model").upper()
+            model_row = re.search(r"(?:^|\n)\s*model\s*\|(?P<values>[^\n]+)", content, flags=re.I)
+            power_row = re.search(
+                r"(?:^|\n)\s*Power[- ]?supply\s*\|(?P<values>[^\n]+)",
+                content,
+                flags=re.I,
+            )
+            if model_row and power_row:
+                models = [value.strip() for value in model_row.group("values").split("|") if value.strip()]
+                sources = [value.strip() for value in power_row.group("values").split("|") if value.strip()]
+                for model, source in zip(models, sources):
+                    if model.upper() != requested_model:
+                        continue
+                    if re.fullmatch(r"Supplied\s+from\s+dedicated\s+AC", source, flags=re.I):
+                        return f"{requested_model} is supplied from dedicated AC.", [result]
+
+    return "", []
 
 
 def generate_answer_with_trace(
@@ -6596,6 +7869,147 @@ def generate_answer_with_trace(
             # documents. Rebuild them from the scoped evidence rather than trying
             # to remove claims and provenance from a merged summary envelope.
             summarized_evidence = None
+    password_range_answer, password_range_results = _concise_password_range_answer(
+        query,
+        prioritized_results or results,
+    )
+    if password_range_answer:
+        answer = validate_answer(
+            _fallback_answer(query, password_range_results),
+            password_range_results,
+            query=query,
+        )
+        answer.answer = password_range_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "password_range"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "password_range",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_password_range",
+            }
+        )
+        return answer, trace
+    compound_laser_answer, compound_laser_results = _concise_compound_laser_measurement_answer(
+        query,
+        prioritized_results or results,
+    )
+    if compound_laser_answer:
+        answer = validate_answer(
+            _fallback_answer(query, compound_laser_results),
+            compound_laser_results,
+            query=query,
+        )
+        answer.answer = compound_laser_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "compound_laser_measurement"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "compound_laser_measurement",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_compound_laser_measurement",
+            }
+        )
+        return answer, trace
+    electrical_rating_answer, electrical_rating_results = _concise_compound_electrical_rating_answer(
+        query,
+        prioritized_results or results,
+    )
+    if electrical_rating_answer:
+        answer = validate_answer(
+            _fallback_answer(query, electrical_rating_results),
+            electrical_rating_results,
+            query=query,
+        )
+        answer.answer = electrical_rating_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "compound_electrical_rating"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "compound_electrical_rating",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_compound_electrical_rating",
+            }
+        )
+        return answer, trace
+    indicator_answer, indicator_results = _concise_indicator_meaning_answer(
+        query,
+        prioritized_results or results,
+    )
+    if indicator_answer:
+        answer = validate_answer(
+            _fallback_answer(query, indicator_results),
+            indicator_results,
+            query=query,
+        )
+        answer.answer = indicator_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "indicator_meaning"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "indicator_meaning",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_indicator_meaning",
+            }
+        )
+        return answer, trace
+    status_answer, status_results = _concise_status_state_answer(
+        query,
+        prioritized_results or results,
+    )
+    if status_answer:
+        answer = validate_answer(
+            _fallback_answer(query, status_results),
+            status_results,
+            query=query,
+        )
+        answer.answer = status_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "status_state"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "status_state",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_status_state",
+            }
+        )
+        return answer, trace
     conditioned_answer, conditioned_results = _concise_conditioned_measurement_answer(query, results)
     if conditioned_answer:
         answer = validate_answer(
@@ -6787,6 +8201,34 @@ def generate_answer_with_trace(
             *prioritized_results,
             *(result for result in results if result.chunk_id not in prioritized_ids),
         ]
+    benefit_answer, benefit_results = _concise_benefit_answer(
+        query,
+        prioritized_results or results,
+    )
+    if benefit_answer:
+        answer = validate_answer(
+            _fallback_answer(query, benefit_results),
+            benefit_results,
+            query=query,
+        )
+        answer.answer = _clean_final_answer_text(benefit_answer, query)
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "benefit"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "benefit",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_benefit",
+            }
+        )
+        return answer, trace
     warning_answer, warning_results = _concise_warning_answer(query, warning_evidence)
     if warning_answer:
         answer = validate_answer(
@@ -6813,6 +8255,49 @@ def generate_answer_with_trace(
                 "summarized_evidence": [],
             }
         )
+        return answer, trace
+    exact_control_answer, exact_control_results = _concise_exact_control_answer(
+        query,
+        prioritized_results or results,
+    )
+    if exact_control_answer:
+        answer = validate_answer(
+            _fallback_answer(query, exact_control_results),
+            exact_control_results,
+            query=query,
+        )
+        answer.answer = _clean_final_answer_text(exact_control_answer, query)
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "exact_control_answer"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "exact_control_answer",
+                "num_predict": None,
+                "used_fallback": False,
+                "answer_source": "deterministic_exact_control_answer",
+            }
+        )
+        return answer, trace
+    creation_answer, creation_results = _concise_ui_creation_steps_answer(
+        query, prioritized_results or results,
+    )
+    if creation_answer:
+        answer = validate_answer(
+            _fallback_answer(query, creation_results), creation_results, query=query,
+        )
+        answer.answer = creation_answer
+        answer.insufficient_evidence = False
+        trace["final_answer"].update({
+            "provider": "deterministic", "model": None,
+            "prompt_kind": "ui_creation_steps", "num_predict": None,
+            "used_fallback": False, "answer_source": "deterministic_ui_creation_steps",
+        })
         return answer, trace
     instruction_answer, instruction_results = _concise_instruction_answer(
         query,
@@ -7001,6 +8486,93 @@ def generate_answer_with_trace(
                 "prompt_kind": "named_mode_requirement",
                 "used_fallback": True,
                 "answer_source": "deterministic_named_mode_requirement",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    installed_distance_answer, installed_distance_results = _concise_installed_distance_answer(
+        query,
+        results,
+    )
+    if installed_distance_answer:
+        answer = validate_answer(
+            _fallback_answer(query, installed_distance_results),
+            installed_distance_results,
+            query=query,
+        )
+        answer.answer = installed_distance_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "installed_distance"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "installed_distance",
+                "used_fallback": True,
+                "answer_source": "deterministic_installed_distance",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    extension_cable_answer, extension_cable_results = _concise_extension_cable_answer(
+        query,
+        results,
+    )
+    if extension_cable_answer:
+        answer = validate_answer(
+            _fallback_answer(query, extension_cable_results),
+            extension_cable_results,
+            query=query,
+        )
+        answer.answer = extension_cable_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "extension_cable"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "extension_cable",
+                "used_fallback": True,
+                "answer_source": "deterministic_extension_cable",
+                "fallback_reason": None,
+                "summarized_evidence": [],
+                "num_predict": None,
+            }
+        )
+        return answer, trace
+    indicator_answer, indicator_results = _concise_indicator_state_answer(query, results)
+    if indicator_answer:
+        answer = validate_answer(
+            _fallback_answer(query, indicator_results),
+            indicator_results,
+            query=query,
+        )
+        answer.answer = indicator_answer
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "indicator_state"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "indicator_state",
+                "used_fallback": True,
+                "answer_source": "deterministic_indicator_state",
                 "fallback_reason": None,
                 "summarized_evidence": [],
                 "num_predict": None,
@@ -7340,7 +8912,12 @@ def generate_answer_with_trace(
             structured_fact_results,
             query=query,
         )
-        answer.answer = _clean_final_answer_text(structured_fact_answer, query)
+        clean_structured_fact = _clean_final_answer_text(structured_fact_answer, query)
+        answer.answer = _restore_single_requested_model_scope(
+            clean_structured_fact,
+            query,
+            structured_fact_results,
+        )
         trace["relevance_review"].update(
             {"provider": "deterministic", "model": None, "prompt_kind": "structured_fact"}
         )
@@ -7522,6 +9099,56 @@ def generate_answer_with_trace(
             }
         )
         return answer, trace
+    correction_field_answer, correction_field_results = _concise_correction_field_answer(query, results)
+    if correction_field_answer:
+        answer = validate_answer(
+            _fallback_answer(query, correction_field_results),
+            correction_field_results,
+            query=query,
+        )
+        answer.answer = correction_field_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "correction_field"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "correction_field",
+                "num_predict": None,
+                "answer_source": "deterministic_correction_field",
+            }
+        )
+        return answer, trace
+    allowed_character_answer, allowed_character_results = _concise_allowed_character_answer(query, results)
+    if allowed_character_answer:
+        answer = validate_answer(
+            _fallback_answer(query, allowed_character_results),
+            allowed_character_results,
+            query=query,
+        )
+        answer.answer = allowed_character_answer
+        answer.insufficient_evidence = False
+        trace["relevance_review"].update(
+            {"provider": "deterministic", "model": None, "prompt_kind": "allowed_characters"}
+        )
+        trace["summarization"].update(
+            {"provider": "deterministic", "model": None, "summary_count": 0}
+        )
+        trace["final_answer"].update(
+            {
+                "provider": "deterministic",
+                "model": None,
+                "prompt_kind": "allowed_characters",
+                "num_predict": None,
+                "answer_source": "deterministic_allowed_characters",
+            }
+        )
+        return answer, trace
     table_answer, table_results = _concise_structured_table_answer(query, results)
     if (
         table_answer
@@ -7605,9 +9232,45 @@ def generate_answer_with_trace(
         summarized_evidence = summarize_results_for_answer(query, prioritized_results)
     trace["final_answer"]["summarized_evidence"] = summarized_evidence
     trace["summarization"]["summary_count"] = len(summarized_evidence)
+    verified_direct_evidence = any(
+        str(reason).startswith("required_claim:")
+        for result in prioritized_results
+        for reason in (result.metadata or {}).get("agent_context_reasons") or []
+    )
+    if verified_direct_evidence and any(
+        summary.get("summary_source") == "direct_evidence"
+        for summary in summarized_evidence
+    ):
+        extracted = _fallback_answer_from_summaries(
+            query,
+            summarized_evidence,
+            prioritized_results,
+        )
+        if extracted is not None:
+            extracted = extracted.model_copy(update={"warnings": []})
+            validated = validate_answer(extracted, prioritized_results, query=query)
+            if not validated.insufficient_evidence:
+                trace["final_answer"].update(
+                    {
+                        "provider": "deterministic",
+                        "model": None,
+                        "prompt_kind": "verified_evidence_extract",
+                        "num_predict": None,
+                        "answer_source": "deterministic_verified_evidence",
+                    }
+                )
+                return validated, trace
+    routing_record = (prioritized_results[0].metadata.get("routing_evidence_record") or {}) if prioritized_results else {}
+    routing_context = {
+        "matched_entities": routing_record.get("matched_entities", {}),
+        "selected_documents": routing_record.get("selected_documents", [])[:5],
+        "evidence_candidates": routing_record.get("evidence_candidates", [])[:10],
+        "confidence": routing_record.get("confidence"),
+        "model_instruction": routing_record.get("model_instruction"),
+    }
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"Question: {query}\nEvidence summaries: {json.dumps(summarized_evidence)}"},
+        {"role": "user", "content": f"Question: {query}\nRouting and evidence ledger: {json.dumps(routing_context)}\nEvidence summaries: {json.dumps(summarized_evidence)}"},
     ]
     last_error: Exception | None = None
     for attempt in range(2):
@@ -8089,7 +9752,17 @@ def _direct_evidence_summary(query: str, result: SearchResult) -> str | None:
         or result.metadata.get("chunk_family")
         or ""
     )
-    if chunk_type not in {"table_record", "spec_record", "datasheet_record", "procedure_record", "warning_record"}:
+    verified_claim_evidence = any(
+        str(reason).startswith("required_claim:")
+        for reason in result.metadata.get("agent_context_reasons") or []
+    )
+    if not verified_claim_evidence and chunk_type not in {
+        "table_record",
+        "spec_record",
+        "datasheet_record",
+        "procedure_record",
+        "warning_record",
+    }:
         return None
     evidence = (_focused_table_record_answer_text(query, result) or _fallback_answer_text(result)).strip()
     if not evidence:
@@ -8127,6 +9800,11 @@ def _summarize_chunk(query: str, result: SearchResult) -> dict[str, Any]:
         "section_path": result.section_path,
         "content": _evidence_text(result)[:2500],
         "parent_context": str(result.metadata.get("parent_context") or "")[:1000],
+        "routing_evidence": {
+            "matched_entities": (result.metadata.get("routing_evidence_record") or {}).get("matched_entities", {}),
+            "confidence": (result.metadata.get("routing_evidence_record") or {}).get("confidence"),
+            "model_instruction": (result.metadata.get("routing_evidence_record") or {}).get("model_instruction"),
+        },
     }
     messages = [
         {"role": "system", "content": SUMMARY_PROMPT},

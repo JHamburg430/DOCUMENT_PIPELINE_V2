@@ -21,6 +21,47 @@ def test_relation_profile_normalizes_common_manual_units():
     }
 
 
+def test_relation_profile_preserves_decimal_inch_distance_range():
+    profile = relation_profile(
+        'Installed distance 50 mm 1.97" to installed distance 500 mm 19.69".'
+    )
+
+    assert profile.role_values == {
+        "distance": frozenset({"50 mm", "1.97 in", "500 mm", "19.69 in"})
+    }
+
+
+def test_relation_profile_repairs_concatenated_metric_and_inch_distance():
+    profile = relation_profile(
+        'Detecting distance: 60 to 2000 mm2.36" to 78.74".'
+    )
+
+    assert profile.role_values == {
+        "distance": frozenset({"60", "2000 mm", "2.36 in", "78.74 in"})
+    }
+
+
+def test_relation_profile_binds_laser_output_milliwatts_as_power():
+    profile = relation_profile(
+        "LASER RADIATION CLASS 2M Wavelength: 405 nm Output: 10 mW"
+    )
+
+    assert profile.role_values == {
+        "wavelength": frozenset({"405 nm"}),
+        "power": frozenset({"10 mw"}),
+    }
+
+
+def test_relation_profile_normalizes_apostrophe_foot_distance():
+    profile = relation_profile(
+        "Installation distance: 50 mm (1.97\") to > 3 m (9.8')."
+    )
+
+    assert profile.role_values == {
+        "distance": frozenset({"50 mm", "1.97 in", "3 m", "9.8 ft"})
+    }
+
+
 def test_role_bound_polarity_cannot_be_borrowed_from_another_citation():
     supported, details = answer_relations_supported(
         "Do not set voltage to 5 V.",
@@ -122,6 +163,16 @@ def test_action_aliases_preserve_safe_semantics():
     )
 
     assert supported is True
+
+
+def test_action_targets_normalize_colon_separated_model_identifier():
+    supported, details = answer_relations_supported(
+        "Configure the CA-EN100U settings from a PC.",
+        ["Configure the CA: EN100U settings from a PC."],
+    )
+
+    assert supported is True
+    assert details["action_supported"] is True
 
 
 def test_structured_table_binds_row_count_and_output_quantity_separately():

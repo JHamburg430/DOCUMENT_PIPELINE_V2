@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime
+import hashlib
 import json
 import logging
 import operator
@@ -105,14 +106,23 @@ PRIMARY_ENTITY_MIN_CONFIDENCE = 0.8
 TITLE_PAGE_LIMIT = 2
 TITLE_SOURCE_MAX_CHARS = 12000
 CLAIM_VERIFICATION_BATCH_SIZE = 8
-METADATA_MAP_MAX_CONCURRENCY = 2
+# Keep concurrency bounded and configurable. The hard cap prevents a metadata
+# backfill from overwhelming the local model; default 1 preserves deterministic
+# seeded extraction, while GPU-capable hosts may explicitly opt into 2.
+METADATA_MAP_MAX_CONCURRENCY = settings.metadata_map_max_concurrency
 MAX_HARVESTED_CANDIDATES = 80
 METADATA_SCOPED_NUM_PREDICT = 5000
 IDENTIFIER_CANDIDATE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?:[A-Z]{1,8}(?:[-:]\s*[A-Z0-9]{1,16})+|"
     r"[A-Z]{1,8}[A-Z-]*\d+[A-Z0-9-]*)(?![A-Za-z0-9])"
 )
-METADATA_PIPELINE_VERSION = "evidence_map_reduce_verify_v5"
+METADATA_PIPELINE_VERSION = "evidence_source_native_verify_v7"
+
+
+def _metadata_seed(purpose: str, attempt: int) -> int:
+    """Return a stable per-purpose retry seed for reproducible extraction."""
+    material = f"{METADATA_PIPELINE_VERSION}\n{purpose}\n{attempt}".encode("utf-8")
+    return int.from_bytes(hashlib.sha256(material).digest()[:4], "big") & 0x7FFFFFFF
 
 DOCUMENT_KIND_ALIASES = {
     "user_manual": "manual",
@@ -131,7 +141,13 @@ DOCUMENT_KIND_ALIASES = {
 
 VERSION_SIGNAL_PATTERNS = {
     "firmware_version": re.compile(
-        r"\b(?:firmware|fw)\b.{0,80}?\b(?:v(?:er(?:sion)?)?\.?\s*)?\d+(?:\.\d+){0,3}\b",
+        r"(?:"
+        r"\b[A-Z][A-Z0-9_.:-]*\d[A-Z0-9_.:-]*\s+(?:firmware|fw)(?:\s+version)?\s*"
+        r"(?:v(?:er(?:sion)?)?\.?\s*)?\d+(?:\.\d+){0,3}\b"
+        r"|\b(?:firmware|fw)\b\s+version\s+"
+        r"(?:(?:is|was)\s+)?(?:(?:earlier|later|lower|higher)\s+than\s+)?"
+        r"(?:v(?:er(?:sion)?)?\.?\s*)?\d+(?:\.\d+){0,3}\b"
+        r")",
         re.IGNORECASE,
     ),
     "software_version": re.compile(
@@ -141,6 +157,18 @@ VERSION_SIGNAL_PATTERNS = {
         re.IGNORECASE,
     ),
 }
+METADATA_VERSION_CANDIDATE_PATTERN = re.compile(
+    r"\b(?:firmware|software|version|ver\.?|revision|rev\.?)\b"
+    r"[^\n]{0,100}?\b\d+(?:\.\d+){0,3}\b",
+    re.IGNORECASE,
+)
+SCOPED_RELATION_CUE_PATTERN = re.compile(
+    r"\b(?:model|series|compatible|compatibility|accessor(?:y|ies)|option|for\s+use|"
+    r"used\s+with|connect(?:ed|ion)?|support(?:ed|s)?|requires?|required|appl(?:y|ies)|"
+    r"available|product|controller|sensor|camera|head|unit|cable|adapter|bracket|"
+    r"part\s+number|order(?:ing)?|configuration|plc|software|firmware|version|revision)\b",
+    re.IGNORECASE,
+)
 
 
 class MetadataExtractionIncomplete(RuntimeError):
@@ -192,7 +220,13 @@ class MetadataClaim(BaseModel):
     value: str
     normalized_value: str
     kind: str
+    type: str | None = None
     relation: str
+    claim_type: Literal[
+        "identity", "literal_value", "applicability", "compatibility",
+        "requirement", "revision_history", "example", "unknown"
+    ] = "unknown"
+    promotion: Literal["routing", "evidence_only", "reject"] = "evidence_only"
     subject: str | None = None
     source_quote: str
     page_from: int | None = None
@@ -208,6 +242,7 @@ class MetadataClaim(BaseModel):
 class ScopedMetadataCandidate(BaseModel):
     value: str
     kind: str
+    type: Literal["hardware", "software", "both"] | None = None
     relation: str = "mentioned"
     subject: str | None = None
     source_quote: str
@@ -222,6 +257,11 @@ class ScopedMetadataCandidate(BaseModel):
     def _accept_entity_type_alias(cls, value: Any) -> Any:
         if isinstance(value, dict):
             normalized = dict(value)
+            # `type` historically meant the entity kind. Preserve that input
+            # shape while reserving hardware/software/both for version claims.
+            if normalized.get("type") not in {None, "hardware", "software", "both"}:
+                normalized.setdefault("kind", normalized["type"])
+                normalized.pop("type", None)
             if "value" not in normalized:
                 for alias in (
                     "name",
@@ -802,6 +842,8 @@ def _extract_scalar_metadata(filename: str, text: str) -> ScalarMetadataExtracti
                 think=_metadata_thinking(),
                 timeout=settings.ollama_metadata_timeout_seconds,
                 purpose="metadata_extraction",
+                temperature=0.0,
+                seed=_metadata_seed("metadata_extraction", attempt),
                 num_predict=_metadata_token_budget(320),
                 num_ctx=METADATA_NUM_CTX,
                 num_batch=settings.ollama_metadata_num_batch,
@@ -831,6 +873,8 @@ def _extract_printed_title(text: str) -> str | None:
                 think=_metadata_thinking(),
                 timeout=settings.ollama_metadata_timeout_seconds,
                 purpose="metadata_extraction.document_title",
+                temperature=0.0,
+                seed=_metadata_seed("metadata_extraction.document_title", attempt),
                 num_predict=_metadata_token_budget(160),
                 num_ctx=METADATA_NUM_CTX,
                 num_batch=settings.ollama_metadata_num_batch,
@@ -900,6 +944,12 @@ def _ground_values(field_name: str, values: list[str], filename: str, text: str)
                 continue
         if field_name == "devices" and stripped.casefold() in {filename.casefold(), *filename_stems}:
             continue
+        if field_name == "devices" and re.fullmatch(
+            r"(?:OP-\d+[A-Z]?|COM\d+|M\d+|IP\d+|SUS\d+)", stripped, re.IGNORECASE
+        ):
+            # Accessory IDs, protocol modes, connector sizes, ingress ratings,
+            # and material grades are not devices.
+            continue
         if field_name in {"part_numbers", "product_models"} and ("_" in stripped or stripped.lower().endswith(".pdf")):
             continue
         if field_name == "parameters" and "parameter" not in stripped.casefold():
@@ -947,6 +997,8 @@ def _extract_list_field(field_name: str, filename: str, text: str) -> list[str]:
                 think=_metadata_thinking(),
                 timeout=settings.ollama_metadata_timeout_seconds,
                 purpose=f"metadata_extraction.{field_name}",
+                temperature=0.0,
+                seed=_metadata_seed(f"metadata_extraction.{field_name}", attempt),
                 num_predict=_metadata_token_budget(1024),
                 num_ctx=METADATA_NUM_CTX,
                 num_batch=settings.ollama_metadata_num_batch,
@@ -980,7 +1032,13 @@ def _extract_metadata_with_model(filename: str, text: str) -> MetadataExtraction
 
 
 def _to_document_metadata(filename: str, text: str, extraction: MetadataExtraction) -> DocumentMetadata:
-    companies = _dedupe_preserve_order(extraction.companies)
+    source = _source_text(filename, text)
+    # A model can return a plausible company from a neighboring manual.  Never
+    # promote an ungrounded company to the document's routing manufacturer.
+    companies = _dedupe_preserve_order(
+        value for value in extraction.companies
+        if _value_is_grounded(value, source)
+    )
     manufacturer = companies[0] if companies else None
     if manufacturer is None and extraction.manufacturer:
         candidate = extraction.manufacturer.strip()
@@ -992,6 +1050,8 @@ def _to_document_metadata(filename: str, text: str, extraction: MetadataExtracti
         ):
             manufacturer = candidate
     manufacturer = manufacturer or "Unknown"
+    # Product identities may come from the scoped page-aware extraction pass;
+    # that pass is validated later against its own quoted source segment.
     product_models = _dedupe_preserve_order(extraction.product_models)
     product_model = product_models[0] if product_models else None
     if (
@@ -1078,10 +1138,6 @@ def _segment_text(segment: MetadataSourceSegment) -> str:
 def harvest_metadata_candidates(segments: list[MetadataSourceSegment]) -> list[dict[str, Any]]:
     """Harvest broad, corpus-general candidates before asking the model to classify them."""
     candidates: list[dict[str, Any]] = []
-    version_pattern = re.compile(
-        r"\b(?:firmware|software|version|ver\.?|revision|rev\.?)\b[^\n]{0,100}?\b\d+(?:\.\d+){0,3}\b",
-        re.IGNORECASE,
-    )
     seen: set[tuple[str, str, int | None]] = set()
     for segment in segments:
         for raw_line in segment.text.splitlines():
@@ -1090,7 +1146,7 @@ def harvest_metadata_candidates(segments: list[MetadataSourceSegment]) -> list[d
                 continue
             for kind, pattern in (
                 ("identifier", IDENTIFIER_CANDIDATE_PATTERN),
-                ("version_statement", version_pattern),
+                ("version_statement", METADATA_VERSION_CANDIDATE_PATTERN),
                 ("protocol", PROTOCOL_PATTERN),
             ):
                 for match in pattern.finditer(quote):
@@ -1112,6 +1168,56 @@ def harvest_metadata_candidates(segments: list[MetadataSourceSegment]) -> list[d
                     if len(candidates) >= MAX_HARVESTED_CANDIDATES:
                         return candidates
     return candidates
+
+
+def _source_native_identifier_evidence(
+    segments: list[MetadataSourceSegment],
+) -> list[dict[str, Any]]:
+    """Build the durable long-tail ledger from literal source lines.
+
+    Model classification is useful for enrichment, but it cannot decide
+    membership in a persisted evidence ledger: identical seeded LR-T calls
+    variably omitted identifiers and invented optional subjects. Neutral
+    ``mentioned`` claims retain safe lexical identifiers without promoting
+    them into routing relationships.
+    """
+    evidence: list[dict[str, Any]] = []
+    for segment in segments:
+        for raw_line in segment.text.splitlines():
+            quote = raw_line.strip()
+            if not quote:
+                continue
+            for match in IDENTIFIER_CANDIDATE_PATTERN.finditer(quote):
+                value = re.sub(r"\s*([-:])\s*", r"\1", match.group(0).strip())
+                canonical = _canonical_routing_identifier(value, repeated_lines=set())
+                if canonical is None or re.fullmatch(
+                    r"(?:COM\d+|M\d+|IP\d+|SUS\d+)", canonical, re.IGNORECASE
+                ):
+                    continue
+                kind = (
+                    "part_number"
+                    if re.fullmatch(r"OP-\d+[A-Z0-9-]*", canonical, re.IGNORECASE)
+                    else "product_model"
+                )
+                evidence.append(
+                    {
+                        "value": canonical,
+                        "kind": kind,
+                        "relation": "mentioned",
+                        "subject": None,
+                        "source_quote": quote,
+                        "page_from": segment.page_from,
+                        "page_to": segment.page_to,
+                        "section_path": list(segment.section_path),
+                        "source_method": "source_native_identifier",
+                        "confidence": 0.8,
+                        "grounded": True,
+                        "support_pages": [segment.page_from]
+                        if segment.page_from is not None
+                        else [],
+                    }
+                )
+    return _dedupe_evidence(evidence)
 
 
 def _opening_title_identifier_evidence(
@@ -1180,14 +1286,83 @@ def pack_metadata_source_segments(
     return batches
 
 
-def _quote_location(quote: str, segments: list[MetadataSourceSegment]) -> MetadataSourceSegment | None:
+def _normalized_text_with_source_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """Normalize whitespace/case while retaining each output character's source span."""
+    normalized: list[str] = []
+    spans: list[tuple[int, int]] = []
+    pending_whitespace_start: int | None = None
+    pending_whitespace_end: int | None = None
+    for index, character in enumerate(text):
+        if character.isspace():
+            if normalized and pending_whitespace_start is None:
+                pending_whitespace_start = index
+            pending_whitespace_end = index + 1
+            continue
+        if pending_whitespace_start is not None:
+            normalized.append(" ")
+            spans.append((pending_whitespace_start, pending_whitespace_end or pending_whitespace_start + 1))
+            pending_whitespace_start = None
+            pending_whitespace_end = None
+        folded = character.casefold()
+        normalized.extend(folded)
+        spans.extend([(index, index + 1)] * len(folded))
+    return "".join(normalized), spans
+
+
+def _literal_quote_location(
+    quote: str,
+    segments: list[MetadataSourceSegment],
+) -> tuple[MetadataSourceSegment, str] | None:
+    """Locate a whitespace-normalized quote and return the exact contiguous source span."""
     normalized_quote = " ".join(quote.casefold().split())
     if not normalized_quote:
         return None
     for segment in segments:
-        if normalized_quote in " ".join(segment.text.casefold().split()):
-            return segment
+        normalized_source, spans = _normalized_text_with_source_spans(segment.text)
+        offset = normalized_source.find(normalized_quote)
+        if offset < 0:
+            continue
+        start = spans[offset][0]
+        end = spans[offset + len(normalized_quote) - 1][1]
+        return segment, segment.text[start:end]
     return None
+
+
+def _quote_location(quote: str, segments: list[MetadataSourceSegment]) -> MetadataSourceSegment | None:
+    located = _literal_quote_location(quote, segments)
+    return located[0] if located is not None else None
+
+
+def _literalize_evidence_quote(
+    item: dict[str, Any],
+    segments: list[MetadataSourceSegment],
+) -> dict[str, Any]:
+    """Replace a normalized evidence quote with its literal source representation."""
+    page_from = item.get("page_from")
+    page_to = item.get("page_to") or page_from
+    page_segments = [
+        segment
+        for segment in segments
+        if page_from is not None
+        and page_to is not None
+        and segment.page_from is not None
+        and segment.page_from <= page_to
+        and (segment.page_to or segment.page_from) >= page_from
+    ]
+    located = _literal_quote_location(
+        str(item.get("source_quote") or ""),
+        page_segments or segments,
+    )
+    if located is None:
+        return item
+    segment, literal_quote = located
+    return {
+        **item,
+        "source_quote": literal_quote,
+        "page_from": segment.page_from,
+        "page_to": segment.page_to,
+        "section_path": list(segment.section_path),
+    }
 
 
 def _expected_version_kinds(segments: list[MetadataSourceSegment]) -> set[str]:
@@ -1239,6 +1414,13 @@ def _deterministic_version_evidence(
 ) -> list[dict[str, Any]]:
     """Recover explicit same-line version statements without inferring applicability."""
     patterns: dict[str, re.Pattern[str]] = {}
+    if "firmware_version" in expected_kinds:
+        patterns["firmware_version"] = re.compile(
+            r"(?P<subject>[A-Z][A-Z0-9_.:-]*\d[A-Z0-9_.:-]*)"
+            r"\s+(?:firmware|fw)(?:\s+version)?\s*"
+            r"(?:v(?:er(?:sion)?)?\.?\s*)?(?P<version>\d+(?:\.\d+){0,3})\b",
+            re.IGNORECASE,
+        )
     if "software_version" in expected_kinds:
         patterns["software_version"] = re.compile(
             r"(?P<subject>[A-Za-z][A-Za-z0-9+_.-]*(?:\s+[A-Za-z][A-Za-z0-9+_.-]*){0,3})"
@@ -1246,9 +1428,58 @@ def _deterministic_version_evidence(
             re.IGNORECASE,
         )
     recovered: list[dict[str, Any]] = []
+    # Compatibility tables commonly use a `Firmware version` column header and
+    # put values such as `Ver. 2 or later` on subsequent rows. Treat those as
+    # literal firmware mentions, without inventing the model they apply to.
+    if "firmware_version" in expected_kinds:
+        for segment in segments:
+            if not re.search(r"\bfirmware\s+version\b", segment.text, re.I):
+                continue
+            lines = segment.text.splitlines()
+            if len(lines) < 2:
+                continue
+            header_cells = [cell.strip() for cell in lines[0].split("|")]
+            firmware_columns = [
+                index for index, cell in enumerate(header_cells)
+                if re.search(r"\bfirmware\s+version\b", cell, re.I)
+            ]
+            for line in lines:
+                if re.search(r"\bfirmware\s+version\b", line, re.I):
+                    continue
+                # In a pipe table, inspect only the firmware column. Scanning
+                # the whole row can misclassify an adjacent software version
+                # (for example `Sysmac Studio | ver.1.15`) as firmware.
+                candidates = (
+                    [line.split("|")[firmware_columns[0]]]
+                    if firmware_columns and len(line.split("|")) > firmware_columns[0]
+                    else [line]
+                )
+                match = re.search(
+                    r"\b(?:v|ver(?:sion)?)[. ]*([0-9]+(?:\.[0-9]+){0,3})\b",
+                    candidates[0],
+                    re.I,
+                )
+                if match:
+                    value = match.group(1)
+                    range_claim = bool(re.search(r"\b(?:or\s+later|or\s+newer|minimum|at\s+least|requires?)\b", line, re.I))
+                    recovered.append({
+                        "value": value,
+                        "kind": "firmware_version",
+                        "relation": "applies_to" if range_claim else "mentioned",
+                        "subject": "firmware",
+                        "source_quote": line.strip(),
+                        "page_from": segment.page_from,
+                        "page_to": segment.page_to,
+                        "section_path": list(segment.section_path),
+                        "source": "deterministic_explicit_version",
+                        "claim_type": "applicability" if range_claim else "literal_value",
+                        "promotion": "evidence_only" if range_claim else "routing",
+                        "confidence": 0.9,
+                        "grounded": True,
+                    })
     for segment in segments:
         for raw_line in segment.text.splitlines():
-            line = " ".join(raw_line.split()).strip()
+            line = raw_line.strip()
             if "software_version" in expected_kinds and VERSION_SIGNAL_PATTERNS["software_version"].search(line):
                 for subject, version in _parenthesized_version_mentions(line):
                     recovered.append({
@@ -1257,7 +1488,47 @@ def _deterministic_version_evidence(
                         "page_to": segment.page_to, "section_path": list(segment.section_path),
                         "confidence": 0.95, "grounded": True, "source": "deterministic_explicit_version",
                     })
+            if "firmware_version" in expected_kinds:
+                for match in re.finditer(
+                    r"\b(?P<subject>firmware|fw)\b\s+version\s+"
+                    r"(?:(?:is|was)\s+)?(?:(?:earlier|later|lower|higher)\s+than\s+)?"
+                    r"(?:v(?:er(?:sion)?)?\.?\s*)?(?P<version>\d+(?:\.\d+){0,3})\b",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    range_claim = bool(
+                        re.search(
+                            r"\b(?:or\s+later|or\s+newer|minimum|at\s+least|requires?)\b",
+                            line,
+                            re.IGNORECASE,
+                        )
+                    )
+                    recovered.append(
+                        {
+                            "value": match.group("version"),
+                            "kind": "firmware_version",
+                            "relation": "applies_to" if range_claim else "mentioned",
+                            "subject": match.group("subject"),
+                            "source_quote": line,
+                            "page_from": segment.page_from,
+                            "page_to": segment.page_to,
+                            "section_path": list(segment.section_path),
+                            "confidence": 0.95,
+                            "grounded": True,
+                            "source": "deterministic_explicit_version",
+                            "claim_type": "applicability" if range_claim else "literal_value",
+                            "promotion": "evidence_only" if range_claim else "routing",
+                        }
+                    )
             for kind, pattern in patterns.items():
+                if kind == "software_version" and not re.search(
+                    r"\b(?:software|application|tool|studio|explorer|runtime|interpreter|version|ver\.?)\b",
+                    line,
+                    re.IGNORECASE,
+                ):
+                    # Numeric suffixes in function names, menu labels, and page
+                    # references are not software versions.
+                    continue
                 for match in pattern.finditer(line):
                     subject = " ".join(match.group("subject").split()).strip(" |,;:")
                     version = match.group("version")
@@ -1315,6 +1586,8 @@ def _call_scoped_model(
                 think=_metadata_thinking(),
                 timeout=settings.ollama_metadata_timeout_seconds,
                 purpose=purpose,
+                temperature=0.0,
+                seed=_metadata_seed(purpose, attempt),
                 num_predict=_metadata_token_budget(METADATA_SCOPED_NUM_PREDICT),
                 num_ctx=METADATA_NUM_CTX,
                 num_batch=settings.ollama_metadata_num_batch,
@@ -1345,6 +1618,17 @@ def _call_scoped_model(
                 parsed = {"entities": accepted}
             normalized = _normalize_object_response(parsed, collection_key="entities")
             if "entities" not in normalized:
+                # Some local models return an empty object when a batch has no
+                # scoped entities. Treat that as an empty extraction; the
+                # deterministic version pass below still enforces required
+                # firmware/software evidence. Do not apply this fallback to a
+                # verifier, where omitted decisions are unsafe.
+                if not verification_candidates and isinstance(normalized, dict):
+                    logger.warning(
+                        "Scoped metadata model omitted entities for %s; treating batch as empty evidence",
+                        filename,
+                    )
+                    return ScopedMetadataExtraction(entities=[])
                 raise ValueError("Scoped response omitted its entities or decisions collection")
             return ScopedMetadataExtraction.model_validate(normalized)
         except Exception as exc:
@@ -1376,8 +1660,17 @@ def _ground_scoped_candidates(
         value = candidate.value.strip()
         quote = candidate.source_quote.strip()
         kind = candidate.kind.strip().lower()
+        version_type = candidate.type or ("hardware" if kind == "firmware_version" else "software" if kind == "software_version" else None)
+        if kind == "version":
+            if version_type == "software":
+                kind = "software_version"
+            elif version_type in {"hardware", "both"}:
+                kind = "firmware_version"
         relation = candidate.relation.strip().lower()
-        located = _quote_location(quote, segments)
+        literal_location = _literal_quote_location(quote, segments)
+        located = literal_location[0] if literal_location is not None else None
+        if literal_location is not None:
+            quote = literal_location[1]
         if (
             not value
             or kind not in SCOPED_METADATA_KINDS
@@ -1388,15 +1681,44 @@ def _ground_scoped_candidates(
             continue
         if kind in {"product_model", "part_number"} and not _identifier_is_grounded(value, quote):
             continue
+        if kind == "device" and re.fullmatch(
+            r"(?:OP-\d+[A-Z]?|COM\d+|M\d+|IP\d+|SUS\d+)", value, re.IGNORECASE
+        ):
+            # Accessory IDs, protocol modes, connector sizes, ingress ratings,
+            # and material grades are not devices.
+            continue
+        if kind == "product_model" and (
+            "/" in value
+            or re.search(rf"/\s*{re.escape(value)}(?![A-Za-z0-9])", quote, re.IGNORECASE)
+        ):
+            # Slash-compressed model lists need deterministic prefix expansion;
+            # an LLM-selected compound or suffix is not a stable standalone ID.
+            continue
+        if kind == "product_family" and "+" in value:
+            # Table option strings such as "OP-87772 + OP-87775 + LR-TB2000"
+            # describe combinations, not a single family entity. Models surface
+            # these inconsistently, so reject the invalid composite deterministically.
+            continue
         if kind == "part_number" and re.search(r"copyright|printed in", quote, re.I) and not re.search(r"\b(?:part|order|model|accessory)\b", quote, re.I):
             # Publication/footer codes are not component part numbers.
             continue
-        if kind in {"product_model", "product_family"} and relation == "primary_product" and re.search(
-            r"\b(?:bracket|column|cable|adapter|accessory)\b.{0,100}\bfor\s+" + re.escape(value), quote, re.I
-        ):
-            # The receiver of an accessory is only mentioned here; this quote
-            # does not establish it as the product being specified.
-            relation = "mentioned"
+        if kind in {"product_model", "product_family"} and relation == "primary_product":
+            if re.search(
+                r"\b(?:bracket|column|cable|adapter|accessory)\b.{0,100}\bfor\s+" + re.escape(value), quote, re.I
+            ):
+                # The receiver of an accessory is only mentioned here; this quote
+                # does not establish it as the product being specified.
+                relation = "mentioned"
+            elif not any(char.isdigit() for char in value) and not re.search(
+                r"\b(?:series|family|product|model|controller|sensor|scanner|camera|unit|system|"
+                r"manual|datasheet|data\s+sheet|bracket|column|cable|adapter|accessory)\b",
+                quote,
+                re.IGNORECASE,
+            ):
+                # Short alphabetic publication/region codes can look like
+                # product families (for example "KA-US 2114-1 689034").  A
+                # code-only footer cannot establish a primary product.
+                relation = "mentioned"
         subject = candidate.subject.strip() if candidate.subject else None
         if subject and not _value_is_grounded(subject, quote):
             continue
@@ -1424,6 +1746,7 @@ def _ground_scoped_candidates(
             {
                 "value": value,
                 "kind": kind,
+                "type": version_type,
                 "relation": relation,
                 "subject": subject,
                 # Grounding was checked against this entire quote. Truncating it
@@ -1533,7 +1856,11 @@ def _extract_scoped_metadata(
 
 def _dedupe_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
     deduped: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str, str, int | None]] = set()
+    seen: dict[tuple[str, str, str, str, int | None], int] = {}
+    provenance_priority = {
+        "upload_identity_page_grounded": 3,
+        "opening_title_candidate": 4,
+    }
     for item in evidence:
         fingerprint = (
             str(item.get("kind") or ""),
@@ -1543,8 +1870,17 @@ def _dedupe_evidence(evidence: list[dict[str, Any]]) -> list[dict[str, Any]]:
             item.get("page_from"),
         )
         if fingerprint in seen:
+            existing_index = seen[fingerprint]
+            existing = deduped[existing_index]
+            item_source = str(item.get("source_method") or item.get("source") or "")
+            existing_source = str(existing.get("source_method") or existing.get("source") or "")
+            if provenance_priority.get(item_source, 0) > provenance_priority.get(existing_source, 0):
+                # Preserve deterministic identity provenance when the model
+                # independently emits the same mentioned identifier. Routing
+                # policy depends on this provenance, not on raw confidence.
+                deduped[existing_index] = item
             continue
-        seen.add(fingerprint)
+        seen[fingerprint] = len(deduped)
         deduped.append(item)
     return deduped
 
@@ -1595,6 +1931,14 @@ def reconcile_metadata_claims(evidence: list[dict[str, Any]]) -> list[dict[str, 
             groups.setdefault(_claim_group_key(item), []).append(item)
     reduced: list[dict[str, Any]] = []
     for items in groups.values():
+        items.sort(
+            key=lambda item: (
+                int(item.get("page_from") or 10**9),
+                int(item.get("page_to") or item.get("page_from") or 10**9),
+                " ".join(str(item.get("source_quote") or "").casefold().split()),
+                str(item.get("source_method") or item.get("source") or ""),
+            )
+        )
         representative = dict(items[0])
         pages = sorted(
             {
@@ -1615,6 +1959,16 @@ def reconcile_metadata_claims(evidence: list[dict[str, Any]]) -> list[dict[str, 
         representative["confidence"] = 0.45 if representative.get("grounded") is True else 0.0
         reduced.append(representative)
 
+    reduced.sort(
+        key=lambda item: (
+            int(item.get("page_from") or 10**9),
+            str(item.get("kind") or ""),
+            _normalized_claim_value(item),
+            str(item.get("relation") or ""),
+            _compact_identifier(str(item.get("subject") or "")),
+            " ".join(str(item.get("source_quote") or "").casefold().split()),
+        )
+    )
     relations_by_entity: dict[tuple[str, str, str], set[str]] = {}
     for item in reduced:
         key = _claim_scope_key(item)
@@ -1748,7 +2102,6 @@ def _literal_deterministic_version_claim_is_confirmed(claim: dict[str, Any]) -> 
     if (
         claim.get("source_method") != "deterministic_explicit_version"
         or claim.get("kind") not in {"firmware_version", "software_version"}
-        or claim.get("relation") != "mentioned"
         or claim.get("grounded") is not True
     ):
         return False
@@ -1757,13 +2110,59 @@ def _literal_deterministic_version_claim_is_confirmed(claim: dict[str, Any]) -> 
     quote = " ".join(str(claim.get("source_quote") or "").split())
     if not subject or not value or not quote:
         return False
+    if claim.get("relation") in {"compatible_with", "applies_to"}:
+        return (
+            claim.get("claim_type") == "applicability"
+            and _compact_identifier(value) in _compact_identifier(quote)
+        )
+    if claim.get("relation") != "mentioned":
+        return False
     if claim.get("kind") == "software_version" and (subject, value) in _parenthesized_version_mentions(quote):
         return True
+    if claim.get("kind") == "firmware_version":
+        if subject.casefold() in {"firmware", "fw"}:
+            return re.search(
+                rf"\b{re.escape(subject)}\b\s+version\s+"
+                rf"(?:(?:is|was)\s+)?(?:(?:earlier|later|lower|higher)\s+than\s+)?"
+                rf"(?:v(?:er(?:sion)?)?\.?\s*)?{re.escape(value)}\b",
+                quote,
+                re.IGNORECASE,
+            ) is not None
+        return re.search(
+            rf"{re.escape(subject)}\s+(?:firmware|fw)(?:\s+version)?\s*"
+            rf"(?:v(?:er(?:sion)?)?\.?\s*)?{re.escape(value)}\b",
+            quote,
+            re.IGNORECASE,
+        ) is not None
     return re.search(
         rf"{re.escape(subject)}\s+Ver(?:sion)?\.?\s*{re.escape(value)}\b",
         quote,
         re.IGNORECASE,
     ) is not None
+
+
+def _infer_claim_type(claim: dict[str, Any]) -> str:
+    """Classify evidence semantics without promoting every numeric mention.
+
+    This is intentionally relation- and wording-driven rather than a catalog
+    of product-specific phrases.  The value remains source evidence; only a
+    later policy may promote it to a routing field.
+    """
+    relation = str(claim.get("relation") or "mentioned").casefold()
+    quote = " ".join(str(claim.get("source_quote") or "").split()).casefold()
+    if relation in {"primary_product", "document_revision"}:
+        return "identity"
+    if relation in {"compatible_with", "applies_to"}:
+        if re.search(r"\b(?:requires?|minimum|at least|or later|or newer|and later|supported)\b", quote):
+            return "applicability"
+        return "compatibility"
+    if relation == "external_reference":
+        return "example"
+    if re.search(r"\b(?:requires?|must|shall|do not|warning|caution)\b", quote):
+        return "requirement"
+    if claim.get("kind") in {"firmware_version", "software_version", "document_revision"}:
+        return "literal_value"
+    return "unknown"
 
 
 def _literal_compatible_model_column_claim_is_confirmed(
@@ -1786,16 +2185,123 @@ def _literal_compatible_model_column_claim_is_confirmed(
     )
 
 
+def _literal_source_native_identifier_claim_is_confirmed(
+    claim: dict[str, Any],
+) -> bool:
+    """Confirm only a neutral identifier mention copied from one source line."""
+    if (
+        claim.get("source_method") != "source_native_identifier"
+        or claim.get("kind") not in {"product_model", "part_number"}
+        or claim.get("relation") != "mentioned"
+        or claim.get("subject")
+        or claim.get("grounded") is not True
+    ):
+        return False
+    value = str(claim.get("value") or "")
+    quote = str(claim.get("source_quote") or "")
+    canonical = _canonical_routing_identifier(value, repeated_lines=set())
+    return bool(canonical) and _compact_identifier(canonical) in _compact_identifier(quote)
+
+
+def _canonical_source_native_claims(
+    filename: str,
+    selected_title: str,
+    segments: list[MetadataSourceSegment],
+) -> list[dict[str, Any]]:
+    """Return the deterministic persisted audit ledger for one document."""
+    expected_versions = _expected_version_kinds(segments)
+    versions = _deterministic_version_evidence(segments, expected_versions)
+    recovered_version_kinds = {str(item.get("kind") or "") for item in versions}
+    missing_version_kinds = expected_versions - recovered_version_kinds
+    if missing_version_kinds:
+        raise MetadataExtractionIncomplete(
+            "Source-native metadata ledger is missing grounded "
+            f"{sorted(missing_version_kinds)} evidence for {filename}"
+        )
+    claims = reconcile_metadata_claims(
+        _source_native_identifier_evidence(segments)
+        + _compatible_model_column_claims(segments)
+        + _opening_title_identifier_evidence(selected_title, segments)
+        + _filename_grounded_identifier_evidence(filename, segments)
+        + _deterministic_protocol_evidence(segments)
+        + versions
+    )
+    confirmed: list[dict[str, Any]] = []
+    for claim in claims:
+        literal = (
+            _literal_opening_title_claim_is_confirmed(claim)
+            or _literal_upload_identity_claim_is_confirmed(claim)
+            or _literal_protocol_mention_is_confirmed(claim)
+            or _literal_deterministic_version_claim_is_confirmed(claim)
+            or _literal_compatible_model_column_claim_is_confirmed(claim)
+            or _literal_source_native_identifier_claim_is_confirmed(claim)
+        )
+        if not literal and claim.get("source_method") in {
+            "opening_title_candidate",
+            "upload_identity_page_grounded",
+        }:
+            # Candidate discovery may canonicalize punctuation or encounter a
+            # filename prefix collision. Only literal candidates belong in the
+            # persisted source-native ledger.
+            continue
+        if not literal:
+            raise MetadataExtractionIncomplete(
+                "Source-native metadata ledger produced a nonliteral claim: "
+                f"{_claim_fingerprint(claim)!r}"
+            )
+        item = dict(claim)
+        item.setdefault("claim_type", _infer_claim_type(item))
+        item.setdefault(
+            "promotion",
+            "routing" if item.get("relation") in {"primary_product", "document_revision"}
+            else "evidence_only",
+        )
+        score = 0.80
+        if len(item.get("support_pages") or []) > 1:
+            score += 0.05
+        if item.get("subject") and _value_is_grounded(
+            str(item["subject"]), str(item.get("source_quote") or "")
+        ):
+            score += 0.05
+        if int(item.get("page_from") or 10**9) <= TITLE_PAGE_LIMIT:
+            score += 0.05
+        item["verification_status"] = "confirmed"
+        item["confidence"] = min(score, 1.0)
+        confirmed.append(MetadataClaim.model_validate(item).model_dump())
+    return confirmed
+
+
 def verify_metadata_claims(
     filename: str,
     claims: list[dict[str, Any]],
     segments: list[MetadataSourceSegment],
 ) -> list[dict[str, Any]]:
     """Independently verify typed relationships and derive confidence from evidence."""
+    def verify_batch(batch: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        local_segments = _segments_for_claims(batch, segments)
+        try:
+            extraction = _call_scoped_model(
+                filename,
+                _verification_prompt_messages(filename, batch, local_segments),
+                purpose="metadata_extraction.claim_verification",
+            )
+        except MetadataExtractionIncomplete as exc:
+            if len(batch) == 1:
+                raise MetadataExtractionIncomplete(
+                    f"Independent claim verification did not complete for {filename}: {exc}"
+                ) from exc
+            midpoint = len(batch) // 2
+            logger.warning(
+                "Bisecting incomplete verification batch for %s (%s claims)",
+                filename,
+                len(batch),
+            )
+            return verify_batch(batch[:midpoint]) + verify_batch(batch[midpoint:])
+        return _ground_scoped_candidates(extraction, local_segments)
+
     verified: list[dict[str, Any]] = []
     for offset in range(0, len(claims), CLAIM_VERIFICATION_BATCH_SIZE):
         batch = claims[offset : offset + CLAIM_VERIFICATION_BATCH_SIZE]
-        local_segments = _segments_for_claims(batch, segments)
         accepted: set[tuple[str, str, str, str, str]] = {
             _claim_fingerprint(claim)
             for claim in batch
@@ -1804,25 +2310,12 @@ def verify_metadata_claims(
             or _literal_protocol_mention_is_confirmed(claim)
             or _literal_deterministic_version_claim_is_confirmed(claim)
             or _literal_compatible_model_column_claim_is_confirmed(claim)
+            or _literal_source_native_identifier_claim_is_confirmed(claim)
         }
         verification_completed = False
-        try:
-            extraction = _call_scoped_model(
-                filename,
-                _verification_prompt_messages(filename, batch, local_segments),
-                purpose="metadata_extraction.claim_verification",
-            )
-            accepted_evidence = _ground_scoped_candidates(extraction, local_segments)
-            accepted.update(_claim_fingerprint(item) for item in accepted_evidence)
-            verification_completed = True
-        except MetadataExtractionIncomplete as exc:
-            # Verification is a publication gate, not a best-effort enrichment step.
-            # Persisting claims from a partially verified document can turn a transient
-            # model failure into authoritative routing metadata. Quarantine the entire
-            # document so a later run can retry it cleanly.
-            raise MetadataExtractionIncomplete(
-                f"Independent claim verification did not complete for {filename}: {exc}"
-            ) from exc
+        accepted_evidence = verify_batch(batch)
+        accepted.update(_claim_fingerprint(item) for item in accepted_evidence)
+        verification_completed = True
 
         # Deterministically harvested title/version claims are especially important to
         # routing and completeness. If a crowded verifier batch omits one, retry that
@@ -1991,7 +2484,7 @@ def _deterministic_protocol_evidence(
     seen: set[str] = set()
     for segment in segments:
         for raw_line in segment.text.splitlines():
-            quote = " ".join(raw_line.split()).strip()
+            quote = raw_line.strip()
             for match in PROTOCOL_PATTERN.finditer(quote):
                 protocol = _canonical_protocol(match.group(0))
                 if not protocol or protocol in seen:
@@ -2185,6 +2678,22 @@ def _values_for_routing(
             # searchable metadata, but they are not safe document-scope keys.
             continue
         if (
+            kind == "product_family"
+            and item.get("relation") == "primary_product"
+            and int(item.get("page_from") or 10**9) > 3
+        ):
+            # Deep compatibility/catalog mentions remain evidence, not
+            # document-scope routing keys.
+            continue
+        if (
+            kind == "device"
+            and item.get("relation") == "mentioned"
+            and int(item.get("page_from") or 10**9) > 3
+        ):
+            # A device mentioned in a deep manual section is searchable
+            # evidence, but not automatically applicable to this document.
+            continue
+        if (
             kind == "part_number"
             and not upload_identity
             and not opening_part_identity
@@ -2374,6 +2883,51 @@ def _opening_page_segments(segments: list[MetadataSourceSegment]) -> list[Metada
     return [segment for _index, segment in indexed]
 
 
+def _scoped_model_segments(
+    segments: list[MetadataSourceSegment],
+) -> list[MetadataSourceSegment]:
+    """Select source units that can contribute to model-classified routing claims.
+
+    The scoped model schema contains only entities and typed relationships; it
+    does not produce settings, parameters, menu labels, or document topics.
+    Those fields come from the opening-page base extraction.  Running the
+    scoped model over narrative pages with no identifier, protocol, or version
+    candidate therefore adds latency without adding a publishable claim.
+
+    Keep both opening physical pages for document identity, explicit version
+    statements, model tables, and later identifier lines that contain a typed
+    relationship cue. Repeated identical evidence needs one model decision;
+    the source-native ledger still retains every supporting page. Full source
+    segments remain in workflow state for that ledger, completeness checks,
+    quote grounding, and independent verification.
+    """
+    opening_ids = {id(segment) for segment in _opening_page_segments(segments)}
+    selected: list[MetadataSourceSegment] = []
+    seen_evidence: set[str] = set()
+    for segment in segments:
+        if id(segment) in opening_ids:
+            selected.append(segment)
+            continue
+        has_version = METADATA_VERSION_CANDIDATE_PATTERN.search(segment.text) is not None
+        has_model_table = bool(
+            _model_column_identifiers(segment)
+            or _compatible_model_column_claims([segment])
+        )
+        has_scoped_identifier = any(
+            IDENTIFIER_CANDIDATE_PATTERN.search(line)
+            and SCOPED_RELATION_CUE_PATTERN.search(line)
+            for line in segment.text.splitlines()
+        )
+        if not (has_version or has_model_table or has_scoped_identifier):
+            continue
+        fingerprint = " ".join(segment.text.casefold().split())
+        if fingerprint in seen_evidence:
+            continue
+        seen_evidence.add(fingerprint)
+        selected.append(segment)
+    return selected
+
+
 def _title_evidence(title: str, segments: list[MetadataSourceSegment]) -> dict[str, Any] | None:
     located = _quote_location(title, segments)
     if located is None:
@@ -2399,6 +2953,9 @@ def _select_document_title(
     segments: list[MetadataSourceSegment],
 ) -> tuple[str, dict[str, Any] | None]:
     def plausible_title(value: str) -> bool:
+        if "|" in value:
+            # Pipe-delimited text is a parsed table row, never a publication title.
+            return False
         if value.lstrip().startswith(("■", "●", "•", "・")):
             return False
         return not re.search(
@@ -2412,16 +2969,45 @@ def _select_document_title(
 
     opening_segments = _opening_page_segments(segments)
     opening_text = "\n\n".join(_segment_text(segment) for segment in opening_segments)[:TITLE_SOURCE_MAX_CHARS]
+    grounded_filename_identity_keys = {
+        _compact_identifier(str(item.get("value") or ""))
+        for item in _filename_grounded_identifier_evidence(filename, opening_segments)
+    }
     descriptive_candidates: list[tuple[int, int, str]] = []
     title_kind_pattern = re.compile(
         r"\b(?:user|instruction|configuration|installation|operation|reference|service)?\s*"
         r"(?:manual|guide|datasheet|data\s+sheet|catalog|brochure|handbook|specifications?)\b",
         re.IGNORECASE,
     )
+    product_type_pattern = re.compile(
+        r"\b(?:adapter|amplifier|bracket|camera|controller|encoder|laser|module|reader|scanner|"
+        r"sensor|system|unit)\b",
+        re.IGNORECASE,
+    )
     for segment in opening_segments:
         for raw_line in segment.text.splitlines():
             line = " ".join(raw_line.split()).strip(" |")
+            line = re.sub(
+                r"^(?:new\s+standard|new)\s*!?\s*",
+                "",
+                line,
+                flags=re.IGNORECASE,
+            ).strip()
             has_identifier = IDENTIFIER_CANDIDATE_PATTERN.search(line) is not None
+            line_identifier_keys = {
+                _compact_identifier(match.group(0))
+                for match in IDENTIFIER_CANDIDATE_PATTERN.finditer(line)
+            }
+            if (
+                grounded_filename_identity_keys
+                and line_identifier_keys
+                and not (grounded_filename_identity_keys & line_identifier_keys)
+                and not title_kind_pattern.search(line)
+            ):
+                # Covers often advertise a compatible accessory in a small
+                # callout. Do not let that competing identifier outrank the
+                # filename-grounded primary identity printed on the same page.
+                continue
             has_kind = title_kind_pattern.search(line) is not None
             has_series_identity = has_identifier and re.search(r"\bseries\b", line, re.IGNORECASE)
             page_one_identifier_heading = (
@@ -2430,8 +3016,20 @@ def _select_document_title(
                 and "|" not in raw_line
                 and 2 <= len(line.split()) <= 12
             )
+            page_one_product_heading = (
+                int(segment.page_from or 10**9) == 1
+                and bool(grounded_filename_identity_keys)
+                and product_type_pattern.search(line) is not None
+                and "|" not in raw_line
+                and not line.endswith(":")
+                and not re.search(r"\b(?:supported|compatible|applicable)\b", line, re.IGNORECASE)
+                and 3 <= len(line.split()) <= 12
+            )
             if not (12 <= len(line) <= 180) or not (
-                has_kind or has_series_identity or page_one_identifier_heading
+                has_kind
+                or has_series_identity
+                or page_one_identifier_heading
+                or page_one_product_heading
             ):
                 continue
             if re.search(r"\b(?:copyright|all rights reserved|https?://|www\.)\b", line, re.IGNORECASE):
@@ -2449,6 +3047,8 @@ def _select_document_title(
                 score += 2
             if page_one_identifier_heading:
                 score += 2
+            if page_one_product_heading:
+                score += 2
             score += max(0, 3 - int(segment.page_from or 3))
             descriptive_candidates.append((score, -len(line), line))
     if descriptive_candidates:
@@ -2457,25 +3057,79 @@ def _select_document_title(
         return deterministic_title, _title_evidence(deterministic_title, opening_segments)
     proposed = " ".join(proposed_title.split()).strip()
     proposed_has_identifier = IDENTIFIER_CANDIDATE_PATTERN.search(proposed) is not None
+    proposed_identifier_keys = {
+        _compact_identifier(match.group(0))
+        for match in IDENTIFIER_CANDIDATE_PATTERN.finditer(proposed)
+    }
+    proposed_identity_conflict = bool(
+        grounded_filename_identity_keys
+        and proposed_identifier_keys
+        and not (grounded_filename_identity_keys & proposed_identifier_keys)
+        and not title_kind_pattern.search(proposed)
+    )
     proposed_has_kind = title_kind_pattern.search(proposed) is not None
     proposed_has_series_identity = proposed_has_identifier and re.search(
         r"\bseries\b", proposed, re.IGNORECASE
     )
     if (
         proposed
+        and not proposed_identity_conflict
         and _value_is_grounded(proposed, opening_text)
         and plausible_title(proposed)
-        and (proposed_has_identifier or proposed_has_kind or proposed_has_series_identity)
+        and (
+            proposed_has_identifier
+            or proposed_has_kind
+            or proposed_has_series_identity
+            or (grounded_filename_identity_keys and product_type_pattern.search(proposed))
+        )
     ):
         return proposed, _title_evidence(proposed, opening_segments)
     printed_title = _extract_printed_title(opening_text) if opening_text else None
-    if printed_title and plausible_title(printed_title) and (
-        IDENTIFIER_CANDIDATE_PATTERN.search(printed_title)
-        or title_kind_pattern.search(printed_title)
-        or (len(printed_title) >= 20 and len(printed_title.split()) >= 4)
-    ):
-        return printed_title, _title_evidence(printed_title, opening_segments)
+    if printed_title:
+        printed_identifier_keys = {
+            _compact_identifier(match.group(0))
+            for match in IDENTIFIER_CANDIDATE_PATTERN.finditer(printed_title)
+        }
+        printed_identity_conflict = bool(
+            grounded_filename_identity_keys
+            and printed_identifier_keys
+            and not (grounded_filename_identity_keys & printed_identifier_keys)
+            and not title_kind_pattern.search(printed_title)
+        )
+        if not printed_identity_conflict and plausible_title(printed_title) and (
+            IDENTIFIER_CANDIDATE_PATTERN.search(printed_title)
+            or title_kind_pattern.search(printed_title)
+            or (len(printed_title) >= 20 and len(printed_title.split()) >= 4)
+        ):
+            return printed_title, _title_evidence(printed_title, opening_segments)
     return _normalize_title(filename), None
+
+
+def _demote_competing_cover_callouts(
+    evidence: list[dict[str, Any]], upload_identity: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Demote a competing short-series cover callout beside the upload identity."""
+    identity_keys = {
+        _compact_identifier(str(item.get("value") or ""))
+        for item in upload_identity
+        if re.fullmatch(r"[A-Za-z]{2,4}[-:][A-Za-z]{1,2}", str(item.get("value") or ""))
+    }
+    if not identity_keys:
+        return evidence
+    adjusted: list[dict[str, Any]] = []
+    for raw_item in evidence:
+        item = dict(raw_item)
+        value = str(item.get("value") or "")
+        if (
+            item.get("kind") in {"product_model", "product_family"}
+            and item.get("relation") == "primary_product"
+            and int(item.get("page_from") or 10**9) <= TITLE_PAGE_LIMIT
+            and re.fullmatch(r"[A-Za-z]{2,4}[-:][A-Za-z]{1,2}", value)
+            and _compact_identifier(value) not in identity_keys
+        ):
+            item["relation"] = "mentioned"
+        adjusted.append(item)
+    return adjusted
 
 
 def _materialize_verified_metadata(
@@ -2484,6 +3138,7 @@ def _materialize_verified_metadata(
     printed_title_evidence: dict[str, Any] | None,
     claims: list[dict[str, Any]],
     segments: list[MetadataSourceSegment],
+    filename: str = "",
 ) -> DocumentMetadata:
     scoped_evidence = claims
     evidence = _dedupe_evidence(
@@ -2568,6 +3223,11 @@ def _materialize_verified_metadata(
         or (opening_title_models[0] if opening_title_models else None)
         or (upload_identity_models[0] if upload_identity_models else None)
     )
+    canonical_claims = _canonical_source_native_claims(
+        filename,
+        selected_title,
+        segments,
+    )
     return replace(
         base,
         title=selected_title,
@@ -2592,7 +3252,7 @@ def _materialize_verified_metadata(
             applicable_subjects=routing_product_models + product_families,
         ),
         software_applicability=_applicability_records(scoped_evidence, "software_version"),
-        metadata_claims=scoped_evidence,
+        metadata_claims=canonical_claims,
         metadata_pipeline_version=METADATA_PIPELINE_VERSION,
     )
 
@@ -2634,14 +3294,19 @@ def _prepare_metadata_workflow(state: MetadataWorkflowState) -> dict[str, Any]:
     selected_title, printed_title_evidence = _select_document_title(
         state["filename"], base.title, segments
     )
+    batches = pack_metadata_source_segments(
+        _scoped_model_segments(segments), max_chars=state["max_segment_chars"]
+    )
+    logger.info(
+        "metadata_prepare filename=%s segments=%d model_batches=%d max_segment_chars=%d",
+        state["filename"], len(segments), len(batches), state["max_segment_chars"],
+    )
     return {
         "segments": segments,
         "base": base,
         "selected_title": selected_title,
         "printed_title_evidence": printed_title_evidence,
-        "batches": pack_metadata_source_segments(
-            segments, max_chars=state["max_segment_chars"]
-        ),
+        "batches": batches,
         "mapped_evidence": [],
     }
 
@@ -2654,6 +3319,11 @@ def _dispatch_metadata_batches(state: MetadataWorkflowState) -> list[Send]:
 
 
 def _map_metadata_batch(state: MetadataWorkflowState) -> dict[str, Any]:
+    pages = sorted({segment.page_from for segment in state["batch"] if segment.page_from is not None})
+    logger.info(
+        "metadata_batch_start filename=%s segments=%d pages=%s",
+        state["filename"], len(state["batch"]), pages[:2] + (["..."] if len(pages) > 2 else []),
+    )
     return {
         "mapped_evidence": _extract_scoped_metadata(state["filename"], state["batch"])
     }
@@ -2735,6 +3405,43 @@ def _compatible_model_column_claims(
     return _dedupe_evidence(evidence)
 
 
+def _verified_model_identifiers(claims: list[dict[str, Any]]) -> set[str]:
+    """Return every source model identifier retained by verified relations.
+
+    Catalog compatibility rows encode the catalog model as the relationship
+    subject and the compatible model as its value.  Both sides are explicit
+    source identifiers, even though only the value is eligible for the usual
+    value-based completeness scan.
+    """
+    found: set[str] = set()
+    for item in claims:
+        if item.get("verification_status") != "confirmed" or item.get("grounded") is not True:
+            continue
+        if item.get("kind") in {"product_model", "part_number"}:
+            found.add(_compact_identifier(str(item.get("value") or "")))
+        if item.get("relation") == "compatible_with" and item.get("subject"):
+            found.add(_compact_identifier(str(item["subject"])))
+    return {value for value in found if value}
+
+
+def _verified_upload_identity_identifiers(claims: list[dict[str, Any]]) -> set[str]:
+    """Return verified upload identities or stronger equivalent relationships."""
+    return {
+        _compact_identifier(str(item.get("value") or ""))
+        for item in claims
+        if item.get("verification_status") == "confirmed"
+        and item.get("grounded") is True
+        and item.get("kind") in {"product_model", "part_number"}
+        and (
+            (item.get("source_method") or item.get("source")) in {
+                "upload_identity_page_grounded", "opening_title_candidate",
+            }
+            or item.get("relation") in {"primary_product", "applies_to"}
+        )
+        and _compact_identifier(str(item.get("value") or ""))
+    }
+
+
 def _focused_model_column_claims(filename, segments):
     evidence = []
     for segment in segments:
@@ -2757,19 +3464,27 @@ def _reduce_metadata_claims(state: MetadataWorkflowState) -> dict[str, Any]:
         state.get("mapped_evidence", []),
         key=lambda item: (
             int(item.get("page_from") or 10**9),
+            int(item.get("page_to") or item.get("page_from") or 10**9),
             str(item.get("kind") or ""),
             _compact_identifier(str(item.get("value") or "")),
             str(item.get("relation") or ""),
+            _compact_identifier(str(item.get("subject") or "")),
+            " ".join(str(item.get("source_quote") or "").casefold().split()),
         ),
     )
-    evidence = _dedupe_evidence(
-        mapped
-        + _focused_model_column_claims(state["filename"], state["segments"])
-        + _compatible_model_column_claims(state["segments"])
-        + _opening_title_identifier_evidence(state["selected_title"], state["segments"])
-        + _filename_grounded_identifier_evidence(state["filename"], state["segments"])
-        + _deterministic_protocol_evidence(state["segments"])
-    )
+    upload_identity = _filename_grounded_identifier_evidence(state["filename"], state["segments"])
+    evidence = _dedupe_evidence([
+        _literalize_evidence_quote(item, state["segments"])
+        for item in (
+            mapped
+            + _focused_model_column_claims(state["filename"], state["segments"])
+            + _compatible_model_column_claims(state["segments"])
+            + _opening_title_identifier_evidence(state["selected_title"], state["segments"])
+            + upload_identity
+            + _deterministic_protocol_evidence(state["segments"])
+        )
+    ])
+    evidence = _demote_competing_cover_callouts(evidence, upload_identity)
     return {"claims": reconcile_metadata_claims(evidence)}
 
 
@@ -2804,10 +3519,19 @@ def _verify_metadata_workflow_claims(state: MetadataWorkflowState) -> dict[str, 
         _compact_identifier(str(item["value"]))
         for item in _compatible_model_column_claims(state["segments"])
     )
-    found_models = {_compact_identifier(item["value"]) for item in verified_claims
-                    if item.get("verification_status") == "confirmed" and item.get("kind") in {"product_model", "part_number"}}
+    found_models = _verified_model_identifiers(verified_claims)
     if expected_models - found_models:
         raise MetadataExtractionIncomplete(f"Verification lost model-column identifiers: {sorted(expected_models - found_models)}")
+    expected_upload_identity = {
+        _compact_identifier(str(item.get("value") or ""))
+        for item in _filename_grounded_identifier_evidence(state["filename"], state["segments"])
+    }
+    verified_upload_identity = _verified_upload_identity_identifiers(verified_claims)
+    if expected_upload_identity - verified_upload_identity:
+        raise MetadataExtractionIncomplete(
+            "Verification lost grounded upload-identity identifiers: "
+            f"{sorted(expected_upload_identity - verified_upload_identity)}"
+        )
     return {"verified_claims": verified_claims}
 
 
@@ -2819,6 +3543,7 @@ def _publish_metadata_workflow(state: MetadataWorkflowState) -> dict[str, Any]:
             state.get("printed_title_evidence"),
             state["verified_claims"],
             state["segments"],
+            filename=state["filename"],
         )
     }
 

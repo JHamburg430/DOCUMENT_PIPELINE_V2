@@ -10,6 +10,7 @@ from manuals_rag_parsers.metadata import (
     MetadataExtraction,
     MetadataSourceSegment,
     ScopedMetadataExtraction,
+    ScopedMetadataCandidate,
     _canonical_protocol,
     _canonical_routing_identifier,
     _bisect_metadata_segments,
@@ -19,7 +20,9 @@ from manuals_rag_parsers.metadata import (
     _expected_version_kinds,
     _family_identifiers_for_routing,
     _ground_scoped_candidates,
+    _ground_values,
     _plausible_company_name,
+    _scoped_model_segments,
     _values_for_routing,
     build_metadata_extraction_graph,
     harvest_metadata_candidates,
@@ -113,6 +116,35 @@ def test_infer_document_metadata_extracts_filter_terms(monkeypatch):
     assert "OP-88310" in metadata.part_numbers
     assert {"safety", "communications"}.issubset(set(metadata.document_topics))
     assert "configuration" not in metadata.document_topics
+
+
+def test_infer_document_metadata_rejects_ungrounded_primary_identity(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: (
+            {
+                "manufacturer": "AERA",
+                "companies": ["AERA"],
+                "product_model": "WRONG-9000",
+                "product_models": ["WRONG-9000"],
+                "product_family": "Wrong family",
+                "product_families": ["Wrong family"],
+                "document_kind": "manual",
+                "title": "Wrong Manual",
+            },
+            "{}",
+        ),
+    )
+
+    metadata = infer_document_metadata(
+        "AS_151433_XG-X_UM.pdf",
+        "KEYENCE XG-X Series User Manual. XG-X2700 configuration and safety.",
+    )
+
+    assert metadata.manufacturer == "Unknown"
+    assert metadata.companies == []
+    assert metadata.product_model is None
+    assert metadata.product_models == []
 
 
 def test_alphanumeric_family_is_promoted_when_model_field_is_empty(monkeypatch):
@@ -298,6 +330,23 @@ def test_metadata_segment_packing_covers_the_full_document():
     assert pages == list(range(1, 8))
 
 
+def test_scoped_model_segments_keep_opening_and_late_candidate_evidence():
+    segments = [
+        MetadataSourceSegment("Plain cover narrative", 1, 1),
+        MetadataSourceSegment("More opening-page narrative", 2, 2),
+        MetadataSourceSegment("Ordinary operating prose without routing metadata", 3, 3),
+        MetadataSourceSegment("CV-X482 appears in an ordinary example.", 79, 79),
+        MetadataSourceSegment("Use cable OP-42284 with CV-X482.", 80, 80),
+        MetadataSourceSegment("Use cable OP-42284 with CV-X482.", 81, 81),
+        MetadataSourceSegment("The firmware version is earlier than 2.0.", 120, 120),
+        MetadataSourceSegment("EtherCAT communication is supported.", 121, 121),
+    ]
+
+    selected = _scoped_model_segments(segments)
+
+    assert [segment.page_from for segment in selected] == [1, 2, 80, 120]
+
+
 def test_scoped_metadata_accepts_type_and_entity_aliases():
     extraction = ScopedMetadataExtraction.model_validate({"entities": [{
         "entity": "CV-X482",
@@ -389,6 +438,20 @@ def test_version_signal_does_not_cross_line_boundaries():
     assert _expected_version_kinds(segments) == set()
 
 
+def test_version_candidate_uses_single_type_key_for_hardware_or_software():
+    from manuals_rag_parsers.metadata import _ground_scoped_candidates
+
+    grounded = _ground_scoped_candidates(
+        ScopedMetadataExtraction(entities=[ScopedMetadataCandidate(
+            value="3.0", kind="version", type="hardware", subject="XG-X",
+            relation="mentioned", source_quote="XG-X firmware version 3.0",
+        )]),
+        [MetadataSourceSegment("XG-X firmware version 3.0", 1, 1)],
+    )
+    assert grounded[0]["kind"] == "firmware_version"
+    assert grounded[0]["type"] == "hardware"
+
+
 def test_version_completeness_detects_named_editor_and_runtime_statements():
     for text in (
         "Using the ExampleEditor(Ver.5.1.0020, Ver.4.2.0020 or later), upload settings.",
@@ -397,11 +460,67 @@ def test_version_completeness_detects_named_editor_and_runtime_statements():
         assert _expected_version_kinds([MetadataSourceSegment(text, 2, 2)]) == {"software_version"}
 
 
+def test_firmware_table_values_are_grounded_without_inventing_applicability():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    segment = MetadataSourceSegment(
+        "PLC model | Firmware version\nKV-3000 | Ver. 2 or later",
+        874,
+        874,
+    )
+    claims = _deterministic_version_evidence([segment], {"firmware_version"})
+    assert claims[0]["value"] == "2"
+    assert claims[0]["subject"] == "firmware"
+    assert claims[0]["relation"] == "applies_to"
+    assert claims[0]["claim_type"] == "applicability"
+    assert claims[0]["promotion"] == "evidence_only"
+
+
+def test_firmware_table_does_not_capture_adjacent_software_version():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    segment = MetadataSourceSegment(
+        "PLC | Firmware version | Software\n"
+        "nj101-9000 | - (built-in in PLC CPU unit) | 1.1.521 | Sysmac Studio | Ver.1.15",
+        120,
+        120,
+    )
+    claims = _deterministic_version_evidence([segment], {"firmware_version"})
+    assert not any(claim["value"] == "115" for claim in claims)
+
+
+def test_firmware_absence_and_ambiguous_mentions_do_not_create_version_claims():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    absent = MetadataSourceSegment("The controller firmware must be updated.", 1, 1)
+    ambiguous = MetadataSourceSegment("Firmware version is displayed on the status screen.", 2, 2)
+    assert _expected_version_kinds([absent]) == set()
+    assert _expected_version_kinds([ambiguous]) == set()
+    assert _deterministic_version_evidence([absent, ambiguous], set()) == []
+
+
+def test_function_suffix_is_not_a_software_version():
+    from manuals_rag_parsers.metadata import _deterministic_version_evidence
+
+    source = MetadataSourceSegment("convcrd2() | co-ordinate conversion 2 | page 3-39", 100, 100)
+    assert _deterministic_version_evidence([source], {"software_version"}) == []
+
+
 def test_plain_ethernet_is_harvested_without_collapsing_ethernet_ip():
     from manuals_rag_parsers.metadata import _deterministic_protocol_evidence
     claims = _deterministic_protocol_evidence([MetadataSourceSegment("Ethernet and EtherNet/IP", 1, 1)])
     assert {c["value"] for c in claims} == {"ethernet", "ethernet/ip"}
     assert all(c["relation"] == "mentioned" for c in claims)
+
+
+def test_deterministic_protocol_quote_is_a_literal_contiguous_source_span():
+    from manuals_rag_parsers.metadata import _deterministic_protocol_evidence
+
+    source = "  IO-Link   specification V.1.1/COM2 is supported.  "
+    claims = _deterministic_protocol_evidence([MetadataSourceSegment(source, 7, 7)])
+
+    assert claims[0]["source_quote"] == source.strip()
+    assert claims[0]["source_quote"] in source
 
 
 def test_software_version_gate_requires_each_explicit_value():
@@ -421,6 +540,107 @@ def test_grounding_preserves_late_identifier_in_full_table_quote():
     assert len(claims) == 1
     assert claims[0]["source_quote"] == text
     assert "ZX-2400" in claims[0]["source_quote"]
+
+
+def test_grounding_rebinds_normalized_quote_to_literal_source_span():
+    source = "Method 2: Using the XG VisionEditor(Ver.5.1.0020,  Ver.4.2.0020 or later)."
+    normalized_quote = "Method 2: Using the XG VisionEditor(Ver.5.1.0020, Ver.4.2.0020 or later)."
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "Ver.5.1.0020",
+        "kind": "software_version",
+        "relation": "applies_to",
+        "subject": "XG VisionEditor",
+        "source_quote": normalized_quote,
+        "confidence": 0.95,
+    }]})
+
+    claims = _ground_scoped_candidates(extracted, [MetadataSourceSegment(source, 3, 3)])
+
+    assert claims[0]["source_quote"] == source
+    assert claims[0]["source_quote"] in source
+
+
+def test_code_only_footer_cannot_become_primary_product_family():
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [
+        {
+            "value": "KA-US", "kind": "product_family", "relation": "primary_product",
+            "source_quote": "KA-US 2114-1 689034", "confidence": 0.95,
+        },
+        {
+            "value": "SZ-V", "kind": "product_family", "relation": "primary_product",
+            "source_quote": "SZ-V Series laser safety scanner", "confidence": 0.95,
+        },
+    ]})
+    segment = MetadataSourceSegment(
+        "SZ-V Series laser safety scanner\nKA-US 2114-1 689034", 2, 2
+    )
+
+    claims = _ground_scoped_candidates(extracted, [segment])
+
+    assert next(item for item in claims if item["value"] == "KA-US")["relation"] == "mentioned"
+    assert next(item for item in claims if item["value"] == "SZ-V")["relation"] == "primary_product"
+
+
+def test_option_combination_cannot_become_product_family():
+    text = "OP-87772 + OP-87775 + LR-TB2000/TB2000C/TB2000CL"
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": text,
+        "kind": "product_family",
+        "relation": "mentioned",
+        "source_quote": text,
+        "confidence": 0.9,
+    }]})
+
+    assert _ground_scoped_candidates(
+        extracted,
+        [MetadataSourceSegment(text, 21, 21)],
+    ) == []
+
+
+def test_slash_compressed_models_cannot_become_scoped_model_claims():
+    quote = "M12 connector type models: LR-TB2000C/TB2000CL"
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [
+        {
+            "value": "LR-TB2000C/TB2000CL",
+            "kind": "product_model",
+            "relation": "applies_to",
+            "source_quote": quote,
+            "confidence": 0.9,
+        },
+        {
+            "value": "TB2000CL",
+            "kind": "product_model",
+            "relation": "compatible_with",
+            "source_quote": quote,
+            "confidence": 0.9,
+        },
+    ]})
+
+    assert _ground_scoped_candidates(
+        extracted,
+        [MetadataSourceSegment(quote, 19, 19)],
+    ) == []
+
+
+def test_accessory_part_number_is_not_a_device():
+    text = "Use the OP-26751 mounting accessory."
+    assert _ground_values("devices", ["OP-26751"], "manual.pdf", text) == []
+    extracted = ScopedMetadataExtraction.model_validate({"entities": [{
+        "value": "OP-26751",
+        "kind": "device",
+        "relation": "mentioned",
+        "source_quote": text,
+        "confidence": 0.9,
+    }]})
+    assert _ground_scoped_candidates(
+        extracted,
+        [MetadataSourceSegment(text, 1, 1)],
+    ) == []
+
+
+@pytest.mark.parametrize("value", ["COM2", "M12", "IP67", "SUS304"])
+def test_specification_tokens_are_not_devices(value):
+    assert _ground_values("devices", [value], "manual.pdf", value) == []
 
 
 def test_model_column_coverage_excludes_compatible_products():
@@ -447,6 +667,72 @@ def test_model_column_coverage_excludes_compatible_products():
     assert " ".join(claims[3]["source_quote"].split()) == " ".join(segment.text.split())
     assert all(_literal_compatible_model_column_claim_is_confirmed(item) for item in claims)
     assert _model_column_identifiers(MetadataSourceSegment("Model name | ZX-15 | ZX-25\nRange | 5 | 10", 2, 2)) == ["ZX-15", "ZX-25"]
+
+
+def test_compatible_model_claims_can_be_rebound_to_literal_table_spacing():
+    from manuals_rag_parsers.metadata import (
+        _compatible_model_column_claims,
+        _literalize_evidence_quote,
+    )
+
+    source = (
+        "Model | Length | Recommended compatible models\n"
+        "ZX-1000 | 1000 | AB-20 / AB-40\n"
+        " |  | AB-60"
+    )
+    segment = MetadataSourceSegment(source, 2, 2)
+    claim = next(
+        item for item in _compatible_model_column_claims([segment])
+        if item["value"] == "AB-60"
+    )
+
+    rebound = _literalize_evidence_quote(claim, [segment])
+
+    assert rebound["source_quote"] in source
+    assert "\n |  | AB-60" in rebound["source_quote"]
+
+
+def test_verified_compatibility_subject_counts_for_model_column_coverage():
+    from manuals_rag_parsers.metadata import _verified_model_identifiers
+
+    claims = [{
+        "value": "GL-R191F",
+        "kind": "product_model",
+        "relation": "compatible_with",
+        "subject": "GL-FB2400",
+        "grounded": True,
+        "verification_status": "confirmed",
+    }]
+
+    assert _verified_model_identifiers(claims) == {"GLR191F", "GLFB2400"}
+
+
+def test_dedupe_preserves_grounded_upload_identity_provenance_for_routing():
+    from manuals_rag_parsers.metadata import _dedupe_evidence
+
+    model_claim = {
+        "value": "CA-EN100U", "kind": "product_model", "relation": "mentioned",
+        "subject": None, "page_from": 1, "source_method": "page_aware_model_extraction",
+    }
+    upload_claim = {
+        **model_claim, "source_method": "upload_identity_page_grounded", "confidence": 0.45,
+    }
+
+    assert _dedupe_evidence([model_claim, upload_claim])[0]["source_method"] == "upload_identity_page_grounded"
+
+
+def test_verified_upload_identity_requires_deterministic_provenance():
+    from manuals_rag_parsers.metadata import _verified_upload_identity_identifiers
+
+    common = {
+        "value": "CA-EN100U", "kind": "product_model", "relation": "mentioned",
+        "grounded": True, "verification_status": "confirmed",
+    }
+    assert _verified_upload_identity_identifiers([{**common, "source": "upload_identity_page_grounded"}]) == {"CAEN100U"}
+    assert _verified_upload_identity_identifiers([{**common, "source_method": "page_aware_model_extraction"}]) == set()
+    assert _verified_upload_identity_identifiers([{
+        **common, "relation": "primary_product", "source_method": "page_aware_model_extraction",
+    }]) == {"CAEN100U"}
 
 
 def test_compatibility_bullet_cannot_replace_catalog_title():
@@ -665,6 +951,107 @@ def test_title_selection_prefers_page_one_identifier_heading_over_preface(monkey
     assert metadata.routing_part_numbers == ["OP-88310", "OP-88381"]
 
 
+def test_title_selection_rejects_competing_accessory_callout(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(
+            document_kind="brochure", title="All-Purpose Laser Sensor",
+        ),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "AS_79692_LR-T_C_611C20_KA_US_2074_3_unlocked.pdf",
+        [MetadataSourceSegment(
+            "New Standard! All-Purpose Laser Sensor\n"
+            "Multi-Sensor Controller MU-N Series\nLR-T\nSERIES",
+            1,
+            1,
+        )],
+    )
+
+    assert metadata.title == "All-Purpose Laser Sensor"
+    assert metadata.product_model == "LR-T"
+    assert metadata.routing_product_models == ["LR-T"]
+
+
+def test_title_selection_recovers_split_cover_product_heading(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="brochure"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "AS_79692_LR-T_C_611C20_KA_US_2074_3_unlocked.pdf",
+        [
+            MetadataSourceSegment("New Standard!  All-Purpose Laser Sensor", 1, 1),
+            MetadataSourceSegment("Multi-Sensor Controller MU-N Series", 1, 1),
+            MetadataSourceSegment("LR-T", 1, 1),
+            MetadataSourceSegment("SERIES", 1, 1),
+        ],
+    )
+
+    assert metadata.title == "All-Purpose Laser Sensor"
+    title_evidence = [
+        item for item in metadata.metadata_evidence
+        if item["kind"] == "document_title"
+    ]
+    assert title_evidence == [{
+        "value": "All-Purpose Laser Sensor",
+        "kind": "document_title",
+        "relation": "printed_title",
+        "subject": None,
+        "source_quote": "All-Purpose Laser Sensor",
+        "page_from": 1,
+        "page_to": 1,
+        "section_path": [],
+        "confidence": 0.95,
+        "grounded": True,
+        "source": "opening_page_title",
+    }]
+
+
+def test_title_selection_rejects_competing_model_list_from_title_fallback(monkeypatch):
+    from manuals_rag_parsers.metadata import _select_document_title
+
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_printed_title",
+        lambda _text: "CA-HL02MX/04MX/08MX, CA-H048CX/MX, CA-H200CX/MX, CA-H500CX/MX",
+    )
+    title, evidence = _select_document_title(
+        "CA-S20D_Datasheet.pdf",
+        "CA-HL02MX/04MX/08MX, CA-H048CX/MX, CA-H200CX/MX, CA-H500CX/MX",
+        [MetadataSourceSegment(
+            "CA-S20D\nSupported camera models:\n"
+            "CA-HL02MX/04MX/08MX, CA-H048CX/MX, CA-H200CX/MX, CA-H500CX/MX",
+            1,
+            1,
+        )],
+    )
+
+    assert title == "CA-S20D Datasheet"
+    assert evidence is None
+
+
+def test_competing_short_series_cover_callout_is_not_primary():
+    from manuals_rag_parsers.metadata import _demote_competing_cover_callouts
+
+    evidence = [{
+        "value": "MU-N", "kind": "product_model", "relation": "primary_product",
+        "page_from": 1,
+    }]
+    identity = [{"value": "LR-T", "kind": "product_model", "relation": "mentioned"}]
+
+    assert _demote_competing_cover_callouts(evidence, identity)[0]["relation"] == "mentioned"
+
+
 def test_scalar_metadata_normalizes_array_shape_dates_and_kind_synonyms(monkeypatch):
     monkeypatch.setattr(
         "manuals_rag_parsers.metadata.chat_json",
@@ -828,7 +1215,7 @@ def test_version_bearing_batch_gets_focused_completeness_pass(monkeypatch):
     )
 
 
-def test_unresolved_critical_version_batch_fails_instead_of_silently_degrading(monkeypatch):
+def test_unscoped_firmware_version_is_preserved_as_literal_mention(monkeypatch):
     monkeypatch.setattr(
         "manuals_rag_parsers.metadata._extract_metadata_with_model",
         lambda filename, text: MetadataExtraction(document_kind="manual", title="Compatibility"),
@@ -838,11 +1225,46 @@ def test_unresolved_critical_version_batch_fails_instead_of_silently_degrading(m
         lambda **kwargs: ({"entities": []}, "{}"),
     )
 
-    with pytest.raises(MetadataExtractionIncomplete, match="missing grounded"):
-        infer_document_metadata_from_segments(
-            "compatibility.pdf",
-            [MetadataSourceSegment("Controller firmware version 5.0 or later is required.", 8, 8)],
-        )
+    metadata = infer_document_metadata_from_segments(
+        "compatibility.pdf",
+        [MetadataSourceSegment("Controller firmware version 5.0 or later is required.", 8, 8)],
+    )
+
+    claim = next(
+        item
+        for item in metadata.metadata_claims
+        if item["kind"] == "firmware_version" and item["value"] == "5.0"
+    )
+    assert claim["relation"] == "applies_to"
+    assert claim["claim_type"] == "applicability"
+    assert claim["promotion"] == "evidence_only"
+    assert claim["subject"] == "firmware"
+    assert claim["verification_status"] == "confirmed"
+    assert metadata.firmware_applicability == []
+
+
+def test_firmware_word_near_table_number_is_not_a_version_signal(monkeypatch):
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._extract_metadata_with_model",
+        lambda filename, text: MetadataExtraction(document_kind="manual", title="Error table"),
+    )
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata.chat_json",
+        lambda **kwargs: ({"entities": []}, "{}"),
+    )
+
+    metadata = infer_document_metadata_from_segments(
+        "errors.pdf",
+        [
+            MetadataSourceSegment(
+                "The firmware of the connected camera is obsolete. | Update the controller firmware. | 18",
+                1291,
+                1291,
+            )
+        ],
+    )
+
+    assert not any(item["kind"] == "firmware_version" for item in metadata.metadata_claims)
 
 
 def test_repeated_footer_document_code_cannot_become_routing_product(monkeypatch):
@@ -1523,6 +1945,86 @@ def test_metadata_rejects_garbage_source_before_model(monkeypatch):
         infer_document_metadata_from_segments('manual.pdf', [MetadataSourceSegment('q', n, n) for n in range(30)])
 
 
+def test_metadata_retry_seeds_are_stable_and_attempt_specific():
+    from manuals_rag_parsers.metadata import _metadata_seed
+
+    first = _metadata_seed("metadata_extraction.scoped_entities", 1)
+    assert first == _metadata_seed("metadata_extraction.scoped_entities", 1)
+    assert first != _metadata_seed("metadata_extraction.scoped_entities", 2)
+    assert first != _metadata_seed("metadata_extraction.claim_verification", 1)
+    assert 0 <= first <= 0x7FFFFFFF
+
+
+def test_source_native_identifier_ledger_is_literal_ordered_and_repeatable():
+    from manuals_rag_parsers.metadata import (
+        _source_native_identifier_evidence,
+        reconcile_metadata_claims,
+    )
+
+    segments = [
+        MetadataSourceSegment(
+            "  LR-TB2000 + OP-87772  \nM12 IP67 SUS304 COM2",
+            12,
+            12,
+            ("Accessories",),
+        ),
+        MetadataSourceSegment("OP-87770 for LR-TB2000", 11, 11, ("Accessories",)),
+    ]
+    first = reconcile_metadata_claims(_source_native_identifier_evidence(segments))
+    second = reconcile_metadata_claims(_source_native_identifier_evidence(segments))
+
+    assert json.dumps(first, sort_keys=True, separators=(",", ":")) == json.dumps(
+        second, sort_keys=True, separators=(",", ":")
+    )
+    assert [(item["page_from"], item["value"]) for item in first] == [
+        (11, "OP-87770"),
+        (11, "LR-TB2000"),
+        (12, "OP-87772"),
+    ]
+    assert next(item for item in first if item["value"] == "LR-TB2000")[
+        "support_pages"
+    ] == [11, 12]
+    source_lines = {line.strip() for segment in segments for line in segment.text.splitlines()}
+    assert all(item["source_quote"] in source_lines for item in first)
+    assert {item["value"] for item in first}.isdisjoint({"M12", "IP67", "SUS304", "COM2"})
+
+
+def test_source_native_identifier_claims_bypass_model_verifier(monkeypatch):
+    from manuals_rag_parsers.metadata import _canonical_source_native_claims
+
+    segment = MetadataSourceSegment("LR-TB2000 uses OP-87772", 7, 7, ("Accessories",))
+    monkeypatch.setattr(
+        "manuals_rag_parsers.metadata._call_scoped_model",
+        lambda *args, **kwargs: pytest.fail("literal source-native claims must not call the model"),
+    )
+
+    verified = _canonical_source_native_claims("LR-T.pdf", "LR-T", [segment])
+
+    assert len(verified) == 2
+    assert {item["verification_status"] for item in verified} == {"confirmed"}
+    assert {item["source_method"] for item in verified} == {"source_native_identifier"}
+
+
+def test_scoped_metadata_uses_deterministic_sampling_controls(monkeypatch):
+    from manuals_rag_parsers.metadata import _metadata_seed
+
+    observed = []
+
+    def fake_chat_json(**kwargs):
+        observed.append(kwargs)
+        return ({"entities": []}, "{}")
+
+    monkeypatch.setattr("manuals_rag_parsers.metadata.chat_json", fake_chat_json)
+    _call_scoped_model(
+        "manual.pdf",
+        [{"role": "user", "content": "Extract entities"}],
+        purpose="metadata_extraction.scoped_entities",
+    )
+
+    assert observed[0]["temperature"] == 0.0
+    assert observed[0]["seed"] == _metadata_seed("metadata_extraction.scoped_entities", 1)
+
+
 def test_claim_id_verdict_preserves_original_grounded_claim(monkeypatch):
     from manuals_rag_parsers.metadata import _verification_prompt_messages
     claim = dict(value='AB-200', kind='product_model', relation='applies_to', subject=None,
@@ -1546,11 +2048,61 @@ def test_claim_id_verdict_rejects_duplicate_decisions(monkeypatch):
         _call_scoped_model('manual.pdf',messages,purpose='metadata_extraction.claim_verification')
 
 
-def test_scoped_model_rejects_missing_collection(monkeypatch):
+def test_incomplete_verification_batch_is_bisected_fail_closed(monkeypatch):
+    claims = reconcile_metadata_claims([
+        {
+            "value": value,
+            "kind": "product_model",
+            "relation": "compatible_with",
+            "subject": "Controller",
+            "source_quote": quote,
+            "page_from": page,
+            "page_to": page,
+            "grounded": True,
+        }
+        for value, quote, page in (
+            ("AB-100", "Controller supports AB-100.", 1),
+            ("AB-200", "Controller supports AB-200.", 2),
+        )
+    ])
+    segments = [
+        MetadataSourceSegment(claim["source_quote"], claim["page_from"], claim["page_to"])
+        for claim in claims
+    ]
+    batch_sizes = []
+
+    def fake_chat_json(**kwargs):
+        content = kwargs["messages"][1]["content"]
+        candidates = json.loads(
+            content.split("CLAIMS TO VERIFY:\n", 1)[1].split("\n\n", 1)[0]
+        )
+        batch_sizes.append(len(candidates))
+        decisions = [
+            {
+                "claim_id": candidate["claim_id"],
+                "supported": True,
+                "reason": "The quoted evidence explicitly supports the relationship.",
+            }
+            for candidate in candidates[:1]
+        ]
+        return ({"decisions": decisions}, "{}")
+
+    monkeypatch.setattr("manuals_rag_parsers.metadata.chat_json", fake_chat_json)
+
+    verified = verify_metadata_claims("manual.pdf", claims, segments)
+
+    assert batch_sizes == [2, 2, 2, 1, 1]
+    assert len(verified) == 2
+    assert all(item["verification_status"] == "confirmed" for item in verified)
+
+
+def test_scoped_model_accepts_empty_object_as_empty_batch(monkeypatch):
     monkeypatch.setattr('manuals_rag_parsers.metadata.chat_json', lambda **kwargs: ({}, '{}'))
-    with pytest.raises(MetadataExtractionIncomplete, match='omitted its entities'):
-        _call_scoped_model('manual.pdf', [{'role':'user','content':'Extract entities'}],
-                           purpose='metadata_extraction.scoped_entities')
+    extraction = _call_scoped_model(
+        'manual.pdf', [{'role':'user','content':'Extract entities'}],
+        purpose='metadata_extraction.scoped_entities'
+    )
+    assert extraction.entities == []
 
 
 def test_runtime_version_does_not_become_firmware_without_firmware_evidence():
